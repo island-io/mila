@@ -1,0 +1,298 @@
+import SwiftUI
+import AppKit
+
+/// The set of recordings checked in a recordings list for a bulk action.
+///
+/// Separate from `SidebarSelection`, which is the one recording (or list)
+/// the detail pane shows. A plain click still opens a recording; ⌘-click
+/// toggles a row into this set and ⇧-click adds the range from the last
+/// toggled row. The list publishes its visible order through `setVisible`,
+/// so a row that leaves the list (deleted, moved, filtered out by search)
+/// drops out of the set too.
+@MainActor
+final class RecordingMultiSelection: ObservableObject {
+    @Published private(set) var ids: Set<UUID> = []
+    /// Ids a permanent delete is waiting on a confirmation for. `ContentView`
+    /// hosts the one dialog, so the bulk bar, the context menu and the
+    /// Delete key all ask through here.
+    @Published var pendingPermanentDelete: Set<UUID>?
+
+    /// Row order as the list shows it, top to bottom.
+    private(set) var visibleOrder: [UUID] = []
+    /// Where a ⇧-click range starts: the last row toggled with ⌘-click.
+    private(set) var anchor: UUID?
+
+    var isEmpty: Bool { ids.isEmpty }
+    var count: Int { ids.count }
+    func contains(_ id: UUID) -> Bool { ids.contains(id) }
+    var allVisibleSelected: Bool { !visibleOrder.isEmpty && ids.isSuperset(of: visibleOrder) }
+
+    func toggle(_ id: UUID) {
+        if ids.contains(id) { ids.remove(id) } else { ids.insert(id) }
+        anchor = id
+    }
+
+    /// Add every row between the anchor and `id`, inclusive. With no anchor
+    /// (or one that is no longer listed) it behaves like a ⌘-click.
+    func extend(to id: UUID) {
+        guard let anchor,
+              let from = visibleOrder.firstIndex(of: anchor),
+              let to = visibleOrder.firstIndex(of: id) else {
+            toggle(id)
+            return
+        }
+        ids.formUnion(visibleOrder[min(from, to)...max(from, to)])
+    }
+
+    func selectAllVisible() {
+        ids = Set(visibleOrder)
+    }
+
+    func clear() {
+        ids = []
+        anchor = nil
+    }
+
+    func setVisible(_ order: [UUID]) {
+        visibleOrder = order
+        let pruned = ids.intersection(order)
+        if pruned != ids { ids = pruned }
+        if let anchor, !order.contains(anchor) { self.anchor = nil }
+    }
+
+    func requestPermanentDelete(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        pendingPermanentDelete = ids
+    }
+}
+
+/// The keys the recordings lists respond to. Pure, so tests can pin which
+/// key and modifier combinations count.
+enum RecordingListKey: Equatable {
+    case delete
+    case selectAll
+    case clearSelection
+
+    static let deleteKeyCode: UInt16 = 51
+    static let forwardDeleteKeyCode: UInt16 = 117
+    static let aKeyCode: UInt16 = 0
+    static let escapeKeyCode: UInt16 = 53
+
+    static func classify(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> RecordingListKey? {
+        // Caps Lock, and the fn/keypad bits the forward-delete key carries on
+        // some keyboards, don't change what the user meant.
+        let mods = modifiers.intersection(.deviceIndependentFlagsMask)
+            .subtracting([.capsLock, .function, .numericPad])
+        switch keyCode {
+        case deleteKeyCode, forwardDeleteKeyCode:
+            return (mods.isEmpty || mods == .command) ? .delete : nil
+        case aKeyCode:
+            return mods == .command ? .selectAll : nil
+        case escapeKeyCode:
+            return mods.isEmpty ? .clearSelection : nil
+        default:
+            return nil
+        }
+    }
+}
+
+/// Installs a local key-down monitor while its window is key and hands the
+/// recordings-list keys to `handler`. The handler returns whether it used the
+/// key; an unused key goes on to the responder chain as usual.
+///
+/// Keys are left alone while the user types: when the first responder is an
+/// editable text view (a text field's field editor, the transcript editor),
+/// Delete and ⌘A belong to the text. A sheet or another window being key also
+/// leaves them alone.
+struct RecordingListKeyMonitor: NSViewRepresentable {
+    let handler: (RecordingListKey) -> Bool
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        context.coordinator.view = view
+        context.coordinator.install()
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.handler = handler
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.uninstall()
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(handler: handler) }
+
+    @MainActor
+    final class Coordinator {
+        var handler: (RecordingListKey) -> Bool
+        weak var view: NSView?
+        private var monitor: Any?
+
+        init(handler: @escaping (RecordingListKey) -> Bool) {
+            self.handler = handler
+        }
+
+        func install() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self else { return event }
+                return MainActor.assumeIsolated { self.handle(event) ? nil : event }
+            }
+        }
+
+        func uninstall() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+
+        private func handle(_ event: NSEvent) -> Bool {
+            guard let window = view?.window,
+                  event.window === window,
+                  window.isKeyWindow,
+                  window.attachedSheet == nil,
+                  !Self.isEditingText(window.firstResponder),
+                  let key = RecordingListKey.classify(keyCode: event.keyCode,
+                                                      modifiers: event.modifierFlags)
+            else { return false }
+            return handler(key)
+        }
+
+        static func isEditingText(_ responder: NSResponder?) -> Bool {
+            if let textView = responder as? NSTextView { return textView.isEditable }
+            if let field = responder as? NSTextField { return field.isEditable }
+            return false
+        }
+    }
+}
+
+/// Bottom bar over a recordings list while rows are checked: how many, and
+/// what can be done to all of them at once.
+struct RecordingBulkActionBar: View {
+    /// The list is "Recently Deleted": offer Restore and a permanent delete
+    /// instead of Move to Folder and Move to Trash.
+    let inTrash: Bool
+
+    @EnvironmentObject private var multi: RecordingMultiSelection
+    @EnvironmentObject private var store: RecordingStore
+
+    @State private var promptForNewFolder = false
+    @State private var newFolderDraft = ""
+
+    var body: some View {
+        // The sheet hangs off this always-present Group: filing into a new
+        // folder clears the selection, which removes the bar while the sheet
+        // is still closing.
+        Group {
+            if !multi.isEmpty { bar }
+        }
+        .sheet(isPresented: $promptForNewFolder) {
+            FolderNameSheet(
+                title: "New Folder",
+                confirmLabel: "Create",
+                name: $newFolderDraft,
+                onConfirm: {
+                    if let created = store.createFolder(newFolderDraft) {
+                        store.assign(ids: multi.ids, toFolder: created)
+                        multi.clear()
+                    }
+                    promptForNewFolder = false
+                },
+                onCancel: { promptForNewFolder = false }
+            )
+        }
+    }
+
+    private var bar: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 10) {
+                Text("\(multi.count) selected")
+                    .font(.callout.weight(.semibold))
+                    .monospacedDigit()
+                    .accessibilityIdentifier("bulk.count")
+                Button("Select All") { multi.selectAllVisible() }
+                    .buttonStyle(.link)
+                    .disabled(multi.allVisibleSelected)
+                    .help("Select every recording in this list (⌘A)")
+                    .accessibilityIdentifier("bulk.selectAll")
+                Spacer()
+                if inTrash {
+                    Button {
+                        store.restore(ids: multi.ids)
+                        multi.clear()
+                    } label: {
+                        Label("Restore", systemImage: "arrow.uturn.backward")
+                    }
+                    .accessibilityIdentifier("bulk.restore")
+                    Button(role: .destructive) {
+                        multi.requestPermanentDelete(multi.ids)
+                    } label: {
+                        Label("Delete Permanently…", systemImage: "trash.slash")
+                    }
+                    .accessibilityIdentifier("bulk.deletePermanently")
+                } else {
+                    Menu {
+                        BulkFolderMenuItems(ids: multi.ids) {
+                            newFolderDraft = ""
+                            promptForNewFolder = true
+                        }
+                    } label: {
+                        Label("Move to Folder", systemImage: "folder")
+                    }
+                    .fixedSize()
+                    .accessibilityIdentifier("bulk.moveToFolder")
+                    Button(role: .destructive) {
+                        store.softDelete(ids: multi.ids)
+                        multi.clear()
+                    } label: {
+                        Label("Move to Trash", systemImage: "trash")
+                    }
+                    .help("Move the selected recordings to the trash (⌫)")
+                    .accessibilityIdentifier("bulk.trash")
+                }
+                Button {
+                    multi.clear()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Clear the selection (Esc)")
+                .accessibilityIdentifier("bulk.clear")
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 10)
+        }
+        .background(.bar)
+    }
+}
+
+/// "None", every folder, then "New Folder…", applied to a set of recordings.
+/// Shared by the bulk bar's menu and the multi-row context menu.
+struct BulkFolderMenuItems: View {
+    let ids: Set<UUID>
+    let onNewFolder: () -> Void
+
+    @EnvironmentObject private var multi: RecordingMultiSelection
+    @EnvironmentObject private var store: RecordingStore
+
+    var body: some View {
+        Button("None") {
+            store.assign(ids: ids, toFolder: nil)
+            multi.clear()
+        }
+        if !store.folders.isEmpty {
+            Divider()
+            ForEach(store.folders, id: \.self) { folder in
+                Button(folder) {
+                    store.assign(ids: ids, toFolder: folder)
+                    multi.clear()
+                }
+            }
+        }
+        Divider()
+        Button("New Folder…", action: onNewFolder)
+    }
+}

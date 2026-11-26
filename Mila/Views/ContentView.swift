@@ -18,6 +18,8 @@ struct ContentView: View {
 
     @State private var selection: SidebarSelection? = .home
     @State private var search: String = ""
+    /// Rows checked in the visible recordings list for a bulk action.
+    @StateObject private var multiSelection = RecordingMultiSelection()
     /// Tracked so we can ping the AppKit chrome hack whenever the user
     /// toggles the sidebar. Without this, the sidebar's
     /// NSVisualEffectView is freshly added with default `.behindWindow`
@@ -90,6 +92,26 @@ struct ContentView: View {
                     }
                 }
             }
+        }
+        .environmentObject(multiSelection)
+        .background(RecordingListKeyMonitor(handler: handleListKey))
+        // Leaving a list (or opening a recording from it) drops the bulk
+        // selection, as switching folders does in Finder.
+        .onChange(of: selection) { _, _ in multiSelection.clear() }
+        .confirmationDialog(
+            permanentDeleteTitle,
+            isPresented: Binding(
+                get: { multiSelection.pendingPermanentDelete != nil },
+                set: { if !$0 { multiSelection.pendingPermanentDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Delete Permanently", role: .destructive) {
+                confirmPermanentDelete()
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("The audio files and any transcripts will be permanently deleted. This can't be undone.")
         }
         .searchable(text: $search, placement: .toolbar, prompt: "Search")
         .alert(
@@ -251,6 +273,93 @@ struct ContentView: View {
     private var isViewingTrash: Bool {
         if case .category(.recentlyDeleted) = selection { return true }
         return false
+    }
+
+    /// True while the detail pane is a recordings list that rows can be
+    /// checked in: a folder, a category, or Home showing search results.
+    private var isShowingRecordingList: Bool {
+        switch selection ?? .home {
+        case .category, .defaultFolder, .folder:
+            return true
+        case .home:
+            return !shouldShowLiveAIRecordingView
+                && !search.trimmingCharacters(in: .whitespaces).isEmpty
+        case .queue, .more, .recording:
+            return false
+        }
+    }
+
+    private var permanentDeleteTitle: String {
+        let ids = multiSelection.pendingPermanentDelete ?? []
+        if ids.count == 1, let rec = store.recordings.first(where: { ids.contains($0.id) }) {
+            return "Delete \u{201C}\(rec.title)\u{201D} permanently?"
+        }
+        return "Delete \(ids.count) recordings permanently?"
+    }
+
+    /// Delete / ⌘⌫, ⌘A and Esc for the recordings lists and the open
+    /// recording. Returns false for a key that does nothing here, so it
+    /// reaches the rest of the app.
+    private func handleListKey(_ key: RecordingListKey) -> Bool {
+        switch key {
+        case .selectAll:
+            guard isShowingRecordingList, !multiSelection.visibleOrder.isEmpty else { return false }
+            multiSelection.selectAllVisible()
+            return true
+        case .clearSelection:
+            guard isShowingRecordingList, !multiSelection.isEmpty else { return false }
+            multiSelection.clear()
+            return true
+        case .delete:
+            return deleteFromKeyboard()
+        }
+    }
+
+    /// Checked rows in a list go to the trash (or, in the trash, ask to be
+    /// deleted for good). With nothing checked, the open recording does the
+    /// same, and the pane falls back to the folder it was filed in.
+    private func deleteFromKeyboard() -> Bool {
+        if isShowingRecordingList {
+            guard !multiSelection.isEmpty else { return false }
+            if isViewingTrash {
+                multiSelection.requestPermanentDelete(multiSelection.ids)
+            } else {
+                store.softDelete(ids: multiSelection.ids)
+                multiSelection.clear()
+            }
+            return true
+        }
+        guard let id = selectedRecordingID,
+              let rec = store.recordings.first(where: { $0.id == id }) else { return false }
+        if rec.isTrashed {
+            multiSelection.requestPermanentDelete([id])
+        } else {
+            store.softDelete(rec)
+            if let folder = rec.folder, store.folders.contains(folder) {
+                selection = .folder(folder)
+            } else {
+                selection = .defaultFolder
+            }
+        }
+        return true
+    }
+
+    private func confirmPermanentDelete() {
+        guard let ids = multiSelection.pendingPermanentDelete else { return }
+        multiSelection.pendingPermanentDelete = nil
+        // An open trashed recording that is about to vanish: land on the
+        // trash list rather than the "Recording not found" placeholder.
+        if let id = selectedRecordingID, ids.contains(id) {
+            selection = .category(.recentlyDeleted)
+        }
+        store.permanentlyDelete(ids: ids)
+        multiSelection.clear()
+    }
+
+    /// The recording id the sidebar selection currently points at, if any.
+    private var selectedRecordingID: UUID? {
+        if case .recording(let id)? = selection { return id }
+        return nil
     }
 
     /// True iff the detail pane is currently rendering `LiveAIRecordingView`

@@ -34,6 +34,7 @@ private struct RecordingContextMenu: ViewModifier {
     @EnvironmentObject private var liveAI: LiveAISettings
     @EnvironmentObject private var speakerProfileStore: SpeakerProfileStore
     @EnvironmentObject private var voiceRecognition: VoiceRecognitionSettings
+    @EnvironmentObject private var multi: RecordingMultiSelection
 
     @State private var renameRequest: String?
     /// Non-nil while the `.milashare` export sheet (voice-profile opt-in) is
@@ -47,6 +48,9 @@ private struct RecordingContextMenu: ViewModifier {
     /// accidental loss of recordings was the #1 user complaint (same
     /// rationale as the rename sheet's Discard confirm).
     @State private var confirmingPermanentDelete = false
+    /// The rows "New Folder…" files into: this one, or the whole bulk
+    /// selection when the menu was opened on a checked row.
+    @State private var newFolderTargets: Set<UUID> = []
 
     func body(content: Content) -> some View {
         content
@@ -71,7 +75,12 @@ private struct RecordingContextMenu: ViewModifier {
                     name: $newFolderDraft,
                     onConfirm: {
                         if let created = store.createFolder(newFolderDraft) {
-                            store.assign(recording, toFolder: created)
+                            if newFolderTargets.count > 1 {
+                                store.assign(ids: newFolderTargets, toFolder: created)
+                                multi.clear()
+                            } else {
+                                store.assign(recording, toFolder: created)
+                            }
                         }
                         promptForNewFolder = false
                     },
@@ -97,8 +106,52 @@ private struct RecordingContextMenu: ViewModifier {
             }
     }
 
+    /// Right-clicking one of several checked rows acts on all of them, as in
+    /// Finder. Right-clicking an unchecked row keeps the single-row menu.
+    private var bulkIDs: Set<UUID>? {
+        guard multi.count > 1, multi.contains(recording.id) else { return nil }
+        return multi.ids
+    }
+
     @ViewBuilder
     private var menuItems: some View {
+        if let ids = bulkIDs {
+            bulkMenuItems(ids)
+        } else {
+            singleMenuItems
+        }
+    }
+
+    @ViewBuilder
+    private func bulkMenuItems(_ ids: Set<UUID>) -> some View {
+        if recording.isTrashed {
+            Button("Restore \(ids.count) Recordings") {
+                store.restore(ids: ids)
+                multi.clear()
+            }
+            Divider()
+            Button("Delete \(ids.count) Recordings Permanently…", role: .destructive) {
+                multi.requestPermanentDelete(ids)
+            }
+        } else {
+            Menu("Move \(ids.count) Recordings to Folder") {
+                BulkFolderMenuItems(ids: ids) {
+                    newFolderTargets = ids
+                    newFolderDraft = ""
+                    promptForNewFolder = true
+                }
+            }
+            Divider()
+            Button("Move \(ids.count) Recordings to Trash", role: .destructive) {
+                store.softDelete(ids: ids)
+                multi.clear()
+            }
+            .keyboardShortcut(.delete, modifiers: .command)
+        }
+    }
+
+    @ViewBuilder
+    private var singleMenuItems: some View {
         if recording.isTrashed {
             Button("Restore") { store.restore(recording) }
             Divider()
@@ -123,6 +176,7 @@ private struct RecordingContextMenu: ViewModifier {
                 }
                 Divider()
                 Button("New Folder…") {
+                    newFolderTargets = [recording.id]
                     newFolderDraft = ""
                     promptForNewFolder = true
                 }

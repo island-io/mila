@@ -1704,6 +1704,32 @@ final class RecordingStore: ObservableObject {
         }
     }
 
+    /// Bulk form of `assign(_:toFolder:)` for a multi-selection: same folder
+    /// normalization, one persist for the whole batch. Trashed rows are
+    /// skipped, as a trashed row has no "Move to Folder" either. Returns how
+    /// many recordings were filed.
+    @discardableResult
+    func assign(ids: Set<UUID>, toFolder folderName: String?) -> Int {
+        let normalized = folderName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = (normalized?.isEmpty ?? true) ? nil : normalized
+        let target: String? = trimmed.map { input in
+            folders.first { $0.caseInsensitiveCompare(input) == .orderedSame } ?? input
+        }
+        var count = 0
+        for idx in recordings.indices where ids.contains(recordings[idx].id) && !recordings[idx].isTrashed {
+            recordings[idx].folder = target
+            count += 1
+        }
+        guard count > 0 else { return 0 }
+        if let target, !folders.contains(target) {
+            folders.append(target)
+            folders.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+            persistFolders()
+        }
+        persist()
+        return count
+    }
+
     /// Persist (or clear) the `.txt` sidecar for a recording. Empty text
     /// removes the file so we never leave a stale transcript around after a
     /// re-transcription that came up silent.
@@ -1865,6 +1891,33 @@ final class RecordingStore: ObservableObject {
         persist()
     }
 
+    /// Bulk soft-delete for a multi-selection: one persist for the batch.
+    /// Rows already in the trash keep their original `deletedAt`. Returns how
+    /// many recordings moved to the trash.
+    @discardableResult
+    func softDelete(ids: Set<UUID>) -> Int {
+        let now = Date()
+        var count = 0
+        for idx in recordings.indices where ids.contains(recordings[idx].id) && !recordings[idx].isTrashed {
+            recordings[idx].deletedAt = now
+            count += 1
+        }
+        if count > 0 { persist() }
+        return count
+    }
+
+    /// Bulk restore from "Recently Deleted". Returns how many were restored.
+    @discardableResult
+    func restore(ids: Set<UUID>) -> Int {
+        var count = 0
+        for idx in recordings.indices where ids.contains(recordings[idx].id) && recordings[idx].isTrashed {
+            recordings[idx].deletedAt = nil
+            count += 1
+        }
+        if count > 0 { persist() }
+        return count
+    }
+
     /// Remove the metadata + every on-disk file for a recording: the audio
     /// plus all sidecars (`.txt` transcript, `.summary.txt`, `.srt`
     /// subtitles). Missing files are ignored — each is best-effort so one
@@ -1906,7 +1959,17 @@ final class RecordingStore: ObservableObject {
     /// skips persisting when the trash is already empty.
     @discardableResult
     func emptyTrash() -> Int {
-        let trashed = recordings.filter { $0.isTrashed }
+        permanentlyDelete(ids: Set(recordings.filter { $0.isTrashed }.map(\.id)))
+    }
+
+    /// Permanently delete the given recordings in one pass, with the same
+    /// per-recording cleanup as `permanentlyDelete(_:)` and one store and
+    /// tombstone write for the batch. Only trashed rows are removed: a live
+    /// recording has to go through the trash first, so a stray id can never
+    /// skip the undo step. Returns the number of recordings removed.
+    @discardableResult
+    func permanentlyDelete(ids: Set<UUID>) -> Int {
+        let trashed = recordings.filter { $0.isTrashed && ids.contains($0.id) }
         guard !trashed.isEmpty else { return 0 }
 
         var tombstonedAny = false
