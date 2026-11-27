@@ -35,35 +35,111 @@ actor StubWhisperEngine: TranscribingEngine {
 
     // MARK: - Recorded outputs
 
+    /// Last model handed to `loadIfNeeded`. Kept after `unload()` on purpose:
+    /// tests assert which MODEL a path routed to, not whether it is still
+    /// resident — `isModelLoaded` / `unloadCount` carry that.
     private(set) var loadedModel: URL?
+    /// Number of `loadIfNeeded` calls, and of those that actually loaded
+    /// (i.e. the idempotent early-return was NOT taken). Mirrors
+    /// `WhisperEngine`, where a same-path load is a no-op, so a batch of
+    /// queued recordings can be checked for one real load.
+    private(set) var loadRequestCount = 0
     private(set) var loadCallCount = 0
+    private(set) var isModelLoaded = false
+    private(set) var unloadCount = 0
     private(set) var transcribeCalls: [(samples: [Float], language: String, audioCtx: Int32?)] = []
     private(set) var concurrentInFlight = 0
     private(set) var maxConcurrentInFlight = 0
+    private(set) var transcribeEnteredCount = 0
     private(set) var shutdownCount = 0
+
+    // MARK: - Transcribe gate
+
+    /// Lets a test hold `transcribe` calls at a known point. Used to prove
+    /// that an idle model release waits for in-flight work and cannot land
+    /// between a load and its transcribe.
+    private var unloadGateClosed = false
+    private var unloadGateWaiters: [CheckedContinuation<Void, Never>] = []
+    private(set) var unloadEnteredCount = 0
+    private var transcribeGateClosed = false
+    private var transcribeGateWaiters: [CheckedContinuation<Void, Never>] = []
+    private var transcribeEntryWaiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    // MARK: - Load gate
+
+    /// Lets a test hold a REAL load (not the same-path early return) mid-way,
+    /// e.g. to end a dictation's model hold, or press its hotkey again, while
+    /// the preload is still running. `WhisperEngine.loadIfNeeded` never
+    /// suspends, so on the real actor a second load or an unload cannot start
+    /// until the load in progress has returned. While a gated load is held,
+    /// the stub makes every other `loadIfNeeded`, `transcribe`, `unload` and
+    /// `shutdown` wait for it the same way, so the gate does not invent
+    /// interleavings the app can't have.
+    private var loadGateClosed = false
+    private var loadGateWaiters: [CheckedContinuation<Void, Never>] = []
+    private var heldLoadInFlight = false
+    private var behindHeldLoad: [CheckedContinuation<Void, Never>] = []
+    /// `unload()` calls that arrived while a gated load was in flight. On the
+    /// real engine that unload runs right after the load and frees the model
+    /// its caller had just asked for — the straddle the service's lifetime
+    /// rules exist to prevent. A correct service keeps this at 0.
+    private(set) var unloadsDuringLoad = 0
+    /// Engine calls currently queued behind a held load.
+    var callsWaitingBehindHeldLoad: Int { behindHeldLoad.count }
 
     // MARK: - Preparation observer
 
     private var preparationObserver: (@Sendable (Bool, String?) -> Void)?
 
-    func setPreparationObserver(_ observer: (@Sendable (Bool, String?) -> Void)?) {
+    /// `async`, as on `WhisperEngine`: a synchronous version loses overload
+    /// resolution to the protocol's async no-op default when called on a
+    /// `StubWhisperEngine` value from async code.
+    func setPreparationObserver(_ observer: (@Sendable (Bool, String?) -> Void)?) async {
         self.preparationObserver = observer
     }
 
     // MARK: - TranscribingEngine
 
     func loadIfNeeded(modelURL: URL, displayName: String) async throws {
-        loadCallCount += 1
+        await waitBehindHeldLoad()
+        loadRequestCount += 1
+        let previousPath = loadedModel
         loadedModel = modelURL
+        // A test-injected failure targets the NEXT load attempt even when a
+        // model is already resident: the real engine would return early after
+        // a successful same-path load, but tests use `loadError` to drive the
+        // service's load-failure path and expect the attempt to run.
+        if let err = loadError {
+            loadError = nil
+            loadCallCount += 1
+            if loadDelay > 0 {
+                preparationObserver?(true, loadPreparationStatus)
+                try? await Task.sleep(nanoseconds: UInt64(loadDelay * 1_000_000_000))
+                preparationObserver?(false, nil)
+            }
+            isModelLoaded = false
+            throw err
+        }
+        // Mirror `WhisperEngine`: a same-path load of an already-loaded model
+        // returns without touching the context. Only a real load counts.
+        guard !isModelLoaded || previousPath != modelURL else { return }
+        loadCallCount += 1
+        if loadGateClosed {
+            heldLoadInFlight = true
+            await withCheckedContinuation { loadGateWaiters.append($0) }
+            isModelLoaded = true
+            heldLoadInFlight = false
+            let waiting = behindHeldLoad
+            behindHeldLoad.removeAll()
+            waiting.forEach { $0.resume() }
+            return
+        }
         if loadDelay > 0 {
             preparationObserver?(true, loadPreparationStatus)
             try? await Task.sleep(nanoseconds: UInt64(loadDelay * 1_000_000_000))
             preparationObserver?(false, nil)
         }
-        if let err = loadError {
-            loadError = nil
-            throw err
-        }
+        isModelLoaded = true
     }
 
     func transcribe(samples: [Float],
@@ -71,6 +147,7 @@ actor StubWhisperEngine: TranscribingEngine {
                     audioCtx: Int32?,
                     progress: (@Sendable (Float) -> Void)?,
                     isCancelled: (@Sendable () -> Bool)?) async throws -> [TranscriptSegment] {
+        await waitBehindHeldLoad()
         if let err = nextError {
             nextError = nil
             throw err
@@ -81,6 +158,10 @@ actor StubWhisperEngine: TranscribingEngine {
         defer { concurrentInFlight -= 1 }
 
         transcribeCalls.append((samples: samples, language: language, audioCtx: audioCtx))
+        transcribeEnteredCount += 1
+        resumeEntryWaiters()
+        await waitAtTranscribeGate()
+        if isCancelled?() == true { throw CancellationError() }
 
         let delay = delayQueue.isEmpty ? defaultDelay : delayQueue.removeFirst()
         if delay > 0 {
@@ -101,9 +182,24 @@ actor StubWhisperEngine: TranscribingEngine {
         return segments
     }
 
+    func unload() async {
+        if heldLoadInFlight { unloadsDuringLoad += 1 }
+        await waitBehindHeldLoad()
+        guard isModelLoaded else { return }
+        unloadCount += 1
+        unloadEnteredCount += 1
+        if unloadGateClosed {
+            await withCheckedContinuation { unloadGateWaiters.append($0) }
+        }
+        isModelLoaded = false
+    }
+
     func shutdown() async {
+        // Counted on entry: a shutdown that arrives while a gated load is
+        // held shows up here before that load has finished.
         shutdownCount += 1
-        loadedModel = nil
+        await waitBehindHeldLoad()
+        isModelLoaded = false
     }
 
     // MARK: - Test helpers
@@ -116,11 +212,78 @@ actor StubWhisperEngine: TranscribingEngine {
     func setLoadDelay(_ d: Double) { loadDelay = d }
     func setLoadError(_ e: Error?) { loadError = e }
     func setLoadPreparationStatus(_ s: String?) { loadPreparationStatus = s }
+
+    /// Hold every subsequent real load at the gate until `openLoadGate`.
+    func closeLoadGate() { loadGateClosed = true }
+
+    func openLoadGate() {
+        loadGateClosed = false
+        let waiters = loadGateWaiters
+        loadGateWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
+    private func waitBehindHeldLoad() async {
+        while heldLoadInFlight {
+            await withCheckedContinuation { behindHeldLoad.append($0) }
+        }
+    }
+
+    func closeUnloadGate() { unloadGateClosed = true }
+
+    func openUnloadGate() {
+        unloadGateClosed = false
+        let waiters = unloadGateWaiters
+        unloadGateWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
+    /// Hold every subsequent `transcribe` at the gate until `openTranscribeGate`.
+    func closeTranscribeGate() {
+        transcribeGateClosed = true
+    }
+
+    /// Resume up to `count` gated `transcribe` calls, in entry order, and open
+    /// the gate once no waiter is left.
+    func openTranscribeGate(count: Int = .max) {
+        var remaining = count
+        while remaining > 0, !transcribeGateWaiters.isEmpty {
+            transcribeGateWaiters.removeFirst().resume()
+            remaining -= 1
+        }
+        transcribeGateClosed = !transcribeGateWaiters.isEmpty
+    }
+
+    /// Await until `count` `transcribe` calls have entered (recorded + held at
+    /// the gate if it is closed).
+    func waitUntilTranscribeEntered(_ count: Int) async {
+        guard transcribeEnteredCount < count else { return }
+        await withCheckedContinuation { continuation in
+            transcribeEntryWaiters.append((target: count, continuation: continuation))
+        }
+    }
+
+    private func waitAtTranscribeGate() async {
+        guard transcribeGateClosed else { return }
+        await withCheckedContinuation { transcribeGateWaiters.append($0) }
+    }
+
+    private func resumeEntryWaiters() {
+        let satisfied = transcribeEntryWaiters.filter { transcribeEnteredCount >= $0.target }
+        transcribeEntryWaiters.removeAll { transcribeEnteredCount >= $0.target }
+        satisfied.forEach { $0.continuation.resume() }
+    }
+
     func resetRecording() {
+        loadRequestCount = 0
         loadCallCount = 0
         loadedModel = nil
+        isModelLoaded = false
+        unloadCount = 0
+        unloadsDuringLoad = 0
         transcribeCalls.removeAll()
         concurrentInFlight = 0
         maxConcurrentInFlight = 0
+        transcribeEnteredCount = 0
     }
 }
