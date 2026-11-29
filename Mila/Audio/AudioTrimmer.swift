@@ -33,11 +33,29 @@ enum AudioTrimmer {
         }.value
     }
 
-    /// Synchronous body of `writePrefix`. A separate function so the output
+    /// Write everything from `seconds` to the end of `source` to
+    /// `destination` — the second half of "Split Conversation Here". Returns
+    /// the written length in seconds, or nil (writing nothing) when `seconds`
+    /// is at or past the end of the audio.
+    static func writeSuffix(of source: URL, from seconds: Double, to destination: URL) async throws -> Double? {
+        try await Task.detached(priority: .userInitiated) {
+            try AudioTrimmer.writeRangeSync(of: source, from: seconds, until: nil, to: destination)
+        }.value
+    }
+
+    private static func writePrefixSync(of source: URL, seconds: Double, to destination: URL) throws -> Double? {
+        guard seconds.isFinite, seconds > 0 else { throw TrimError.unsupportedFormat }
+        return try writeRangeSync(of: source, from: 0, until: seconds, to: destination)
+    }
+
+    /// Synchronous body of the writers above: `[start, end)` of `source`, or
+    /// `[start, EOF)` when `end` is nil. A separate function so the output
     /// `AVAudioFile` is released — which is what finalises its header — before
     /// the caller moves the file into place.
-    private static func writePrefixSync(of source: URL, seconds: Double, to destination: URL) throws -> Double? {
-        guard supports(source), seconds.isFinite, seconds > 0 else { throw TrimError.unsupportedFormat }
+    private static func writeRangeSync(of source: URL, from start: Double, until end: Double?,
+                                       to destination: URL) throws -> Double? {
+        guard supports(source), start.isFinite, start >= 0 else { throw TrimError.unsupportedFormat }
+        if let end { guard end.isFinite, end > start else { throw TrimError.unsupportedFormat } }
         // A WAV recovered after a crash can still carry an unfinalized header
         // (`data` size 0), which AVAudioFile reads as an empty file — the cut
         // would then look like "nothing to trim". Repair it first, as the
@@ -48,11 +66,20 @@ enum AudioTrimmer {
         let input = try AVAudioFile(forReading: source)
         let format = input.processingFormat
         guard format.sampleRate > 0 else { throw TrimError.unsupportedFormat }
-        let requested = (seconds * format.sampleRate).rounded(.down)
-        // The audio, as decoded, already ends at or before `seconds`. The
-        // caller reports this to the user rather than treating it as done.
-        guard requested < Double(input.length) else { return nil }
-        let endFrame = AVAudioFramePosition(requested)
+        let startFrame = AVAudioFramePosition((start * format.sampleRate).rounded(.down))
+        let endFrame: AVAudioFramePosition
+        if let end {
+            let requested = (end * format.sampleRate).rounded(.down)
+            // The audio, as decoded, already ends at or before `end`. The
+            // caller reports this to the user rather than treating it as done.
+            guard requested < Double(input.length) else { return nil }
+            endFrame = AVAudioFramePosition(requested)
+        } else {
+            endFrame = input.length
+        }
+        // Nothing left past `start`.
+        guard startFrame < endFrame else { return nil }
+        input.framePosition = startFrame
 
         let settings: [String: Any]
         if source.pathExtension.lowercased() == "m4a" {
