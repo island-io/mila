@@ -145,12 +145,28 @@ extension Recording {
     /// re-transcription state, and the AI summary, which describes the whole
     /// original. Live-AI action items stamped past `newStart` move with their
     /// lines; untranscribed spans past it move too, clipped and shifted.
+    ///
+    /// The transcription status is carried WITH what explains it: a stopped
+    /// live draft (`.failed` + `transcriptionDeferredAt`) splits into two
+    /// stopped drafts. Dropping the marker alone would turn the second part
+    /// into a "failed" transcription the user never had.
+    ///
+    /// nil for a recording in Recently Deleted: the result is a live row, so
+    /// it would bring trashed content back (`RecordingStore.splitConversation`
+    /// refuses first; this keeps the rule true for any other caller).
+    ///
+    /// `createdAt` moves on by `newStart` but never past `now`: it is when a
+    /// Voice Memo STARTED but when a live capture STOPPED (the row is stamped
+    /// on save), so for a live recording split soon after it ended the offset
+    /// alone would date the second part in the future.
     func splittingOff(from segmentID: TranscriptSegment.ID,
                       newStart: Double,
                       newID: UUID = UUID(),
                       audioFileName: String,
-                      duration: Double) -> Recording? {
-        guard let index = segments.firstIndex(where: { $0.id == segmentID }), index > 0 else { return nil }
+                      duration: Double,
+                      now: Date = Date()) -> Recording? {
+        guard !isTrashed,
+              let index = segments.firstIndex(where: { $0.id == segmentID }), index > 0 else { return nil }
         let moved = segments[index...].map { seg in
             TranscriptSegment(start: max(0, seg.start - newStart),
                               end: max(0, seg.end - newStart),
@@ -160,16 +176,14 @@ extension Recording {
         var copy = self
         copy.id = newID
         copy.title = Self.nextPartTitle(after: title)
-        copy.createdAt = createdAt.addingTimeInterval(newStart)
+        copy.createdAt = min(createdAt.addingTimeInterval(newStart), max(createdAt, now))
         copy.duration = duration
         copy.audioFileName = audioFileName
         copy.segments = moved
         copy.fullText = TranscriptFormatter.joinedFullText(segments: moved)
         copy.summary = nil
-        copy.deletedAt = nil
         copy.voiceMemoUniqueID = nil
         copy.retranscriptionPriorState = nil
-        copy.transcriptionDeferredAt = nil
         if let items = actionItems {
             copy.actionItems = items
                 .filter { $0.timestampSeconds > newStart }

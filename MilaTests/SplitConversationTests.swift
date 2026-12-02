@@ -76,7 +76,8 @@ final class SplitConversationTests: XCTestCase {
         let rec = recording(segments: segs,
                             actionItems: [item("early", at: 1), item("late", at: 7)])
         let second = try XCTUnwrap(rec.splittingOff(from: segs[2].id, newStart: 4,
-                                                    audioFileName: "p2.wav", duration: 4))
+                                                    audioFileName: "p2.wav", duration: 4,
+                                                    now: rec.createdAt.addingTimeInterval(3600)))
         XCTAssertNotEqual(second.id, rec.id)
         XCTAssertEqual(second.title, "Call (part 2)")
         XCTAssertEqual(second.segments.map(\.start), [0, 2])
@@ -90,6 +91,47 @@ final class SplitConversationTests: XCTestCase {
     func test_part_titles_count_up_instead_of_stacking() {
         XCTAssertEqual(Recording.nextPartTitle(after: "Call"), "Call (part 2)")
         XCTAssertEqual(Recording.nextPartTitle(after: "Call (part 2)"), "Call (part 3)")
+    }
+
+    /// A live capture is stamped when it STOPS, so "created + offset" alone
+    /// would date the second part of a just-finished recording in the future.
+    func test_second_part_is_never_dated_after_the_split() throws {
+        let segs = fourLines()
+        let rec = recording(segments: segs)
+        let soon = rec.createdAt.addingTimeInterval(1)
+        let early = try XCTUnwrap(rec.splittingOff(from: segs[2].id, newStart: 4,
+                                                   audioFileName: "p2.wav", duration: 4, now: soon))
+        XCTAssertEqual(early.createdAt, soon, "clamped to the moment of the split")
+        XCTAssertGreaterThan(early.createdAt, rec.createdAt, "still sorts above the first part")
+
+        let later = rec.createdAt.addingTimeInterval(3600)
+        let late = try XCTUnwrap(rec.splittingOff(from: segs[2].id, newStart: 4,
+                                                  audioFileName: "p2.wav", duration: 4, now: later))
+        XCTAssertEqual(late.createdAt.timeIntervalSince(rec.createdAt), 4, accuracy: 0.001)
+    }
+
+    /// The "stopped" marker explains a `.failed` status; carrying the status
+    /// without it would show a failure the user never had.
+    func test_a_stopped_draft_splits_into_two_stopped_drafts() throws {
+        let segs = fourLines()
+        var rec = recording(segments: segs)
+        let stoppedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        rec.status = .failed
+        rec.transcriptionDeferredAt = stoppedAt
+        let second = try XCTUnwrap(rec.splittingOff(from: segs[2].id, newStart: 4,
+                                                    audioFileName: "p2.wav", duration: 4))
+        XCTAssertEqual(second.status, .failed)
+        XCTAssertEqual(second.transcriptionDeferredAt, stoppedAt)
+        XCTAssertTrue(second.isTranscriptionDeferred)
+    }
+
+    /// The second part is a live row, so a trashed source must not produce one.
+    func test_a_trashed_recording_has_no_second_part() {
+        let segs = fourLines()
+        var rec = recording(segments: segs)
+        rec.deletedAt = Date()
+        XCTAssertNil(rec.splittingOff(from: segs[2].id, newStart: 4,
+                                      audioFileName: "p2.wav", duration: 4))
     }
 
     // MARK: - Store
@@ -137,5 +179,162 @@ final class SplitConversationTests: XCTestCase {
         XCTAssertNil(outcome)
         XCTAssertEqual(store.recordings.count, 1)
         XCTAssertEqual(store.recordings.first?.segments.count, 4)
+    }
+
+    // MARK: - Deleted or changed while the split runs
+
+    /// A store holding `fourLines()` over 8 s of audio.
+    private func storeWithEightSecondCall() throws -> (RecordingStore, Recording, [TranscriptSegment]) {
+        let store = RecordingStore(rootDirectory: tempRoot)
+        let segs = fourLines()
+        let rec = recording(segments: segs)
+        try TestSupport.writeSineWav(at: store.recordingsDirectory.appendingPathComponent(rec.audioFileName),
+                                     durationSeconds: 8)
+        store.add(rec)
+        return (store, rec, segs)
+    }
+
+    /// Audio files in the library folder, hidden temp files included.
+    private func audioFiles(in store: RecordingStore) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: store.recordingsDirectory.path)
+            .filter { ["wav", "m4a"].contains(($0 as NSString).pathExtension.lowercased()) }
+            .sorted()
+    }
+
+    private func audioSeconds(_ url: URL) throws -> Double {
+        let file = try AVAudioFile(forReading: url)
+        return Double(file.length) / file.processingFormat.sampleRate
+    }
+
+    /// Splitting a recording in Recently Deleted would create a LIVE second
+    /// part from content the user deleted.
+    func test_split_of_a_recording_in_recently_deleted_is_refused() async throws {
+        let (store, rec, segs) = try storeWithEightSecondCall()
+        store.softDelete(rec)
+
+        let outcome = await store.splitConversation(atSegment: segs[2].id, recordingID: rec.id)
+
+        XCTAssertNil(outcome)
+        XCTAssertEqual(store.recordings.count, 1, "no second part")
+        let original = try XCTUnwrap(store.recordings.first)
+        XCTAssertTrue(original.isTrashed)
+        XCTAssertEqual(original.segments.map(\.id), segs.map(\.id), "the trashed original is not trimmed")
+        XCTAssertEqual(try audioSeconds(store.audioURL(for: original)), 8, accuracy: 0.01)
+        XCTAssertEqual(try audioFiles(in: store), [rec.audioFileName])
+    }
+
+    /// The delete arrives while the second part's audio is being written: the
+    /// re-check after the write must see it, not save a live second part.
+    func test_split_is_abandoned_when_the_recording_is_trashed_while_the_audio_is_written() async throws {
+        let (store, rec, segs) = try storeWithEightSecondCall()
+        store.splitAudioWriter = { [weak store] source, start, destination in
+            let length = try await AudioTrimmer.writeSuffix(of: source, from: start, to: destination)
+            store?.softDelete(rec)
+            return length
+        }
+
+        let outcome = await store.splitConversation(atSegment: segs[2].id, recordingID: rec.id)
+
+        XCTAssertNil(outcome)
+        XCTAssertEqual(store.recordings.count, 1, "no second part")
+        let original = try XCTUnwrap(store.recordings.first)
+        XCTAssertTrue(original.isTrashed, "still in Recently Deleted")
+        XCTAssertEqual(original.segments.map(\.id), segs.map(\.id), "the trashed original is not trimmed")
+        XCTAssertEqual(try audioSeconds(store.audioURL(for: original)), 8, accuracy: 0.01)
+        XCTAssertEqual(try audioFiles(in: store), [rec.audioFileName], "the written audio is discarded")
+        XCTAssertFalse(store.audioTrimPendingIDs.contains(rec.id))
+
+        let relaunched = RecordingStore(rootDirectory: tempRoot)
+        XCTAssertEqual(relaunched.recordings.map(\.id), [rec.id])
+    }
+
+    func test_split_is_abandoned_when_the_recording_is_deleted_for_good_while_the_audio_is_written() async throws {
+        let (store, rec, segs) = try storeWithEightSecondCall()
+        store.splitAudioWriter = { [weak store] source, start, destination in
+            let length = try await AudioTrimmer.writeSuffix(of: source, from: start, to: destination)
+            store?.permanentlyDelete(rec)
+            return length
+        }
+
+        let outcome = await store.splitConversation(atSegment: segs[2].id, recordingID: rec.id)
+
+        XCTAssertNil(outcome)
+        XCTAssertEqual(store.recordings, [])
+        XCTAssertEqual(try audioFiles(in: store), [], "neither the deleted audio nor the written part survives")
+    }
+
+    /// Lines edited during the write: the part already written describes a
+    /// transcript that no longer exists.
+    func test_split_is_abandoned_when_lines_change_while_the_audio_is_written() async throws {
+        let (store, rec, segs) = try storeWithEightSecondCall()
+        store.splitAudioWriter = { [weak store] source, start, destination in
+            let length = try await AudioTrimmer.writeSuffix(of: source, from: start, to: destination)
+            store?.deleteSegments([segs[3].id], recordingID: rec.id)
+            return length
+        }
+
+        let outcome = await store.splitConversation(atSegment: segs[2].id, recordingID: rec.id)
+
+        XCTAssertNil(outcome)
+        XCTAssertEqual(store.recordings.count, 1)
+        XCTAssertEqual(store.recordings.first?.segments.map(\.id), [segs[0].id, segs[1].id, segs[2].id])
+        XCTAssertNotNil(store.trimNotice)
+        XCTAssertEqual(try audioFiles(in: store), [rec.audioFileName])
+    }
+
+    /// A compression turned away while the write held the file must still
+    /// run when the split gives up, or the recording stays an uncompressed
+    /// WAV until the next "Compress existing recordings".
+    func test_a_compression_turned_away_during_an_abandoned_split_still_runs() async throws {
+        let (store, rec, segs) = try storeWithEightSecondCall()
+        store.splitAudioWriter = { [weak store] source, start, destination in
+            let length = try await AudioTrimmer.writeSuffix(of: source, from: start, to: destination)
+            await store?.compressRecordingAudio(id: rec.id)
+            XCTAssertEqual(store?.recordings.first?.audioFileName, rec.audioFileName,
+                           "the compression must wait for the write")
+            store?.deleteSegments([segs[3].id], recordingID: rec.id)
+            return length
+        }
+
+        let outcome = await store.splitConversation(atSegment: segs[2].id, recordingID: rec.id)
+        XCTAssertNil(outcome)
+
+        var waits = 0
+        while store.recordings.first?.audioFileName.hasSuffix(".m4a") != true, waits < 200 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            waits += 1
+        }
+        XCTAssertEqual(store.recordings.first.map { ($0.audioFileName as NSString).pathExtension }, "m4a")
+    }
+
+    /// The part's audio file name comes from the title, which is the user's
+    /// text: a "/" must not name a missing folder, "../" must not leave the
+    /// library, and a leading "." must not hide the file (".mila-trim-" would
+    /// even be swept as a trim leftover at the next launch).
+    func test_a_title_that_is_not_a_safe_file_name_still_splits_inside_the_library() async throws {
+        for title in ["Q3 1/2: sync", "../../escape", ".mila-trim-call"] {
+            let root = tempRoot.appendingPathComponent(UUID().uuidString)
+            let store = RecordingStore(rootDirectory: root)
+            let segs = fourLines()
+            var rec = recording(segments: segs)
+            rec.title = title
+            try TestSupport.writeSineWav(at: store.recordingsDirectory.appendingPathComponent(rec.audioFileName),
+                                         durationSeconds: 8)
+            store.add(rec)
+
+            let outcome = await store.splitConversation(atSegment: segs[2].id, recordingID: rec.id)
+            let result = try XCTUnwrap(outcome, "split of \(title)")
+
+            let part = result.newRecording
+            XCTAssertEqual(part.title, Recording.nextPartTitle(after: title), "the title itself is kept")
+            XCTAssertFalse(part.audioFileName.contains("/"), title)
+            XCTAssertFalse(part.audioFileName.hasPrefix("."), title)
+            XCTAssertEqual(try audioSeconds(store.audioURL(for: part)), 4, accuracy: 0.01)
+
+            let relaunched = RecordingStore(rootDirectory: root)
+            let reloaded = try XCTUnwrap(relaunched.recordings.first { $0.id == part.id })
+            XCTAssertTrue(FileManager.default.fileExists(atPath: relaunched.audioURL(for: reloaded).path),
+                          "\(title): the part's audio survives a relaunch")
+        }
     }
 }

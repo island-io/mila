@@ -657,7 +657,7 @@ struct RecordingDetailView: View {
                             // playback), so each one may only do O(1) work.
                             let rowMenu = RowMenuContext(
                                 canTrim: canEditTranscript,
-                                canSplit: canEditTranscript && store.canTrimAudio(for: recording),
+                                canSplit: canSplit,
                                 firstID: recording.segments.first?.id,
                                 lastID: recording.segments.last?.id,
                                 lineCount: recording.segments.count,
@@ -873,11 +873,19 @@ struct RecordingDetailView: View {
             && store.canEditTranscriptNow(recording)
     }
 
+    /// Whether "Split Conversation Here" can run: an editable transcript,
+    /// audio this build can cut, and NOT a recording in Recently Deleted —
+    /// the second part is a new live recording, so splitting a trashed one
+    /// would bring what the user deleted back. The store refuses it too.
+    private var canSplit: Bool {
+        canEditTranscript && !recording.isTrashed && store.canTrimAudio(for: recording)
+    }
+
     /// Everything a row's context menu needs that is the same for every row,
     /// resolved once per render.
     struct RowMenuContext {
         let canTrim: Bool
-        /// Splitting also needs audio this build can cut.
+        /// See `canSplit`.
         let canSplit: Bool
         let firstID: TranscriptSegment.ID?
         let lastID: TranscriptSegment.ID?
@@ -973,7 +981,7 @@ struct RecordingDetailView: View {
 
     private func requestSplit(at segmentID: TranscriptSegment.ID) {
         let moved = TranscriptTrim.linesMoved(from: segmentID, in: recording.segments)
-        guard canEditTranscript, moved > 0, store.canTrimAudio(for: recording),
+        guard canSplit, moved > 0,
               let point = TranscriptTrim.splitPoint(at: segmentID, in: recording.segments) else {
             NSSound.beep()
             return

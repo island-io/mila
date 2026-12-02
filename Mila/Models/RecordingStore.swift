@@ -1242,10 +1242,18 @@ final class RecordingStore: ObservableObject {
     /// Requires audio this build can cut (`canTrimAudio`); without it a
     /// second part would have no audio, so the split is not offered.
     ///
+    /// Never on a recording in Recently Deleted: the second part is a new,
+    /// LIVE row, so splitting a trashed recording would bring the moved
+    /// lines and their audio back out of the trash
+    /// (`bugbot-rules/deleted-data-stays-deleted.md`). Checked up front and
+    /// again after the off-main audio write, because a delete can arrive
+    /// while it runs.
+    ///
     /// Returns nil when nothing was created.
     @discardableResult
     func splitConversation(atSegment segmentID: UUID, recordingID: UUID) async -> SplitConversationResult? {
         guard let live = recordings.first(where: { $0.id == recordingID }),
+              !live.isTrashed,
               canEditTranscriptNow(live),
               !audioTrimPendingIDs.contains(recordingID),
               canTrimAudio(for: live),
@@ -1253,7 +1261,14 @@ final class RecordingStore: ObservableObject {
         // Same lock as `endConversation`: no re-transcription may start until
         // both halves are written.
         audioTrimPendingIDs.insert(recordingID)
-        defer { audioTrimPendingIDs.remove(recordingID) }
+        defer {
+            audioTrimPendingIDs.remove(recordingID)
+            // A compression turned away while the second part's audio was
+            // being written. The success path's `trimAudio` re-runs it; every
+            // early return would otherwise leave the recording an
+            // uncompressed WAV until the next "Compress existing recordings".
+            resumeCompressionDeferredByTrim(recordingID)
+        }
 
         // Let a post-transcription compression land first (it renames the
         // audio), as `performAudioTrim` does.
@@ -1265,6 +1280,7 @@ final class RecordingStore: ObservableObject {
         guard !compressingIDs.contains(recordingID),
               !trimmingAudioIDs.contains(recordingID),
               let rec = recordings.first(where: { $0.id == recordingID }),
+              !rec.isTrashed,
               canEditTranscriptNow(rec),
               canTrimAudio(for: rec),
               let point = TranscriptTrim.splitPoint(at: segmentID, in: rec.segments) else {
@@ -1280,7 +1296,7 @@ final class RecordingStore: ObservableObject {
         trimmingAudioIDs.insert(recordingID)
         let length: Double?
         do {
-            length = try await AudioTrimmer.writeSuffix(of: source, from: point.newStart, to: temp)
+            length = try await splitAudioWriter(source, point.newStart, temp)
         } catch {
             trimmingAudioIDs.remove(recordingID)
             try? fileManager.removeItem(at: temp)
@@ -1296,8 +1312,12 @@ final class RecordingStore: ObservableObject {
         }
 
         // 2. Re-check the row after the off-main write, then save the new
-        //    recording.
+        //    recording. Deleted (or moved to Recently Deleted), re-queued,
+        //    renamed by a compression, or its lines edited meanwhile: the
+        //    audio just written no longer describes anything the user still
+        //    wants split.
         guard let now = recordings.first(where: { $0.id == recordingID }),
+              !now.isTrashed,
               now.audioFileName == rec.audioFileName,
               now.segments == rec.segments,
               canEditTranscriptNow(now) else {
@@ -1305,8 +1325,15 @@ final class RecordingStore: ObservableObject {
             trimNotice = "Mila couldn't split the recording because it changed while the audio was being cut. Nothing was changed."
             return nil
         }
+        // The title is the user's text, and `freshAudioURL` appends what it is
+        // given as a path component: a "/" would name a folder that does not
+        // exist (the move fails) and a "../" one outside the library, and a
+        // leading "." would hide the file — `.mila-trim-…` would even be swept
+        // as a leftover at the next launch. `directoryComponent` rules out all
+        // three; an empty result falls back to "Recording".
         let partTitle = Recording.nextPartTitle(after: now.title)
-        let finalURL = freshAudioURL(suggestedName: partTitle)
+        let stem = ObsidianPathSanitizer.directoryComponent(partTitle)
+        let finalURL = freshAudioURL(suggestedName: stem.isEmpty ? nil : stem)
             .deletingPathExtension().appendingPathExtension(ext)
         do {
             try fileManager.moveItem(at: temp, to: finalURL)
@@ -1522,14 +1549,30 @@ final class RecordingStore: ObservableObject {
     /// "Compress existing recordings".
     func trimAudio(recordingID: UUID, toSeconds seconds: Double) async -> AudioTrimOutcome {
         let outcome = await performAudioTrim(recordingID: recordingID, toSeconds: seconds)
-        if compressionDeferredByTrim.remove(recordingID) != nil {
-            Task { [weak self] in await self?.compressRecordingAudio(id: recordingID) }
-        }
+        resumeCompressionDeferredByTrim(recordingID)
         return outcome
     }
 
     /// Compressions that arrived while a trim held the audio file.
     private var compressionDeferredByTrim: Set<UUID> = []
+
+    /// Re-run a compression that `compressRecordingAudio` turned away while
+    /// a trim (or a split's audio write) held the file. No-op when none was.
+    private func resumeCompressionDeferredByTrim(_ recordingID: UUID) {
+        if compressionDeferredByTrim.remove(recordingID) != nil {
+            Task { [weak self] in await self?.compressRecordingAudio(id: recordingID) }
+        }
+    }
+
+    /// Writes the second part's audio for `splitConversation`: everything
+    /// from `start` seconds to the end of `source`, into `destination`.
+    /// Returns the written length, or nil when the audio ends at or before
+    /// `start`. A seam so tests can delete, trash or edit the row while the
+    /// write is in flight — the window `splitConversation`'s re-check exists
+    /// for, which a real write is too quick to hit reliably.
+    var splitAudioWriter: @MainActor (_ source: URL, _ start: Double, _ destination: URL) async throws -> Double? = {
+        try await AudioTrimmer.writeSuffix(of: $0, from: $1, to: $2)
+    }
 
     /// File-name prefix of the in-progress trim output. Hidden (leading dot)
     /// so orphan recovery skips it; swept at load by

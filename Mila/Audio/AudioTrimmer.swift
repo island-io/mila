@@ -2,10 +2,11 @@ import Foundation
 import AVFoundation
 
 /// Writes the leading part of a recording's audio to a new file — the audio
-/// half of "End Conversation Here" (island-io/mila#357). The caller
-/// (`RecordingStore.trimAudio`) writes to a temporary file next to the
-/// original and swaps it in only once this has succeeded, so a failure here
-/// never touches the recording's audio.
+/// half of "End Conversation Here" (island-io/mila#357) — or the trailing
+/// part, for the second recording "Split Conversation Here" creates (#443).
+/// The callers (`RecordingStore.trimAudio`, `splitConversation`) write to a
+/// temporary file next to the original and use it only once this has
+/// succeeded, so a failure here never touches the recording's audio.
 ///
 /// Only the two formats Mila itself stores are rewritten: the live-capture
 /// `.wav` and the compressed `.m4a` (`AudioCompressor`). Anything else is
