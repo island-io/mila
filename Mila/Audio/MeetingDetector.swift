@@ -198,7 +198,11 @@ final class MeetingDetector: ObservableObject {
         // see the 10-second auto-dismissing prompt for a clip. Accepted for
         // the same reason the Meet entry accepts its browser ambiguity — the
         // user really is talking into Slack — and the prompt can be silenced
-        // per app.
+        // per app. The clip ending is a "meeting ended" too: if Mila is
+        // recording something else at that moment, the user gets the stop
+        // prompt for it, because that prompt is not tied to the app the
+        // recording came from (`MeetingPromptCoordinator`). It times out to
+        // "keep recording", so ignoring it is safe.
         //
         // A huddle in Slack *in a browser* still reads as Google Meet (see
         // the type doc); this entry only claims the desktop app.

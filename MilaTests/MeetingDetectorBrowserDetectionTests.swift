@@ -223,12 +223,14 @@ final class MeetingDetectorBrowserDetectionTests: XCTestCase {
 
     /// A Slack huddle in the desktop app is detected whether Core Audio
     /// reports the capture under Slack's own ID or its Electron helper's —
-    /// and it is attributed to Slack alone, not to any other entry.
+    /// and it is attributed to Slack alone, not to any other entry. Slack's
+    /// helper bundles (Slack Helper, and its GPU, Plugin and Renderer
+    /// variants) all declare the same `com.tinyspeck.slackmacgap.helper`
+    /// identifier, so these two IDs are the ones current Slack builds report.
     func test_slack_huddle_is_detected_by_the_desktop_apps_capture() throws {
         let slack = try supportedApp(Self.slackID)
         for capturingBundleID in ["com.tinyspeck.slackmacgap",
-                                  "com.tinyspeck.slackmacgap.helper",
-                                  "com.tinyspeck.slackmacgap.helper (Renderer)"] {
+                                  "com.tinyspeck.slackmacgap.helper"] {
             XCTAssertTrue(
                 MeetingDetector.micCaptureIndicatesMeeting(
                     slack, capturing: [capturingBundleID]),

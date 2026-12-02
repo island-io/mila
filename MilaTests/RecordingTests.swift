@@ -142,6 +142,31 @@ final class RecordingTests: XCTestCase {
         XCTAssertNil(unrelated.detectedMeetingApp)
     }
 
+    /// A Slack app-audio capture is badged from its bundle ID. A meeting
+    /// recording whose title merely mentions Slack is not — the prompt and
+    /// the Record button save no app identity, so the title fallback is all
+    /// such a row has, and "slack" alone is too common a word in a title.
+    func test_detected_meeting_app_detects_slack_by_bundle_id_not_by_a_title_mention() {
+        let slackCapture = Recording(
+            title: "Recording · Apr 1",
+            source: .meeting,
+            audioFileName: "x.wav",
+            appName: "Slack",
+            appBundleID: "com.tinyspeck.slackmacgap"
+        )
+        XCTAssertEqual(slackCapture.detectedMeetingApp, .slack)
+
+        for title in ["Slack bot rollout", "Cutting some slack on Q3"] {
+            let mentionsSlack = Recording(
+                title: title,
+                source: .meeting,
+                audioFileName: "x.wav"
+            )
+            XCTAssertNil(mentionsSlack.detectedMeetingApp,
+                         "\(title) is a meeting about Slack, not a Slack recording")
+        }
+    }
+
     func test_detected_meeting_app_detects_teams_by_app_name() {
         let teamsByApp = Recording(
             title: "Standup · Apr 1",
