@@ -2923,20 +2923,22 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                 await actions.stopBecauseOfSleep()
             }
         }
-        await dictationTeardown?.value
+        await dictationTeardown?()
     }
 
     /// The dictation half of the sleep and lock guards, done FIRST and
     /// without waiting: stopping a meeting recording can take seconds, and a
     /// dictation cancelled only after that could open its microphone or
     /// paste into the lock screen meanwhile (#437). Everything the cancel
-    /// does to the dictation happens before this returns; the task it hands
-    /// back is the microphone teardown, for the guard to await last.
+    /// does to the dictation happens before this returns. What it hands back
+    /// is the microphone teardown, not yet started: the guard runs it last,
+    /// once the meeting recording is stopped, and must run it (see
+    /// `DictationController.beginCancelInFlight`).
     ///
     /// A dictation still starting reads `.idle`, so this asks `isInFlight`,
     /// not the state. `.transcribing` counts too: the pass cannot be
     /// stopped, but its paste must be (see `DictationController.cancelInFlight`).
-    private func beginDictationCancel(_ message: String) -> Task<Void, Never>? {
+    private func beginDictationCancel(_ message: String) -> (@MainActor () async -> Void)? {
         guard let dictation, dictation.isInFlight else { return nil }
         print(message)
         return dictation.beginCancelInFlight()
@@ -2988,7 +2990,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                 await actions.stopRecording()
             }
         }
-        await dictationTeardown?.value
+        await dictationTeardown?()
     }
 
     private func gracefulShutdown() async {
@@ -3009,10 +3011,10 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         // `beginShutdown()` above tripped its bring-up, so the mic does not
         // come on. If it came up anyway, the start begins stopping it, and
         // the exit is the backstop when that teardown has not returned by
-        // then. A stop still tearing the recorder down is left to finish:
-        // when it resumes it saves its clip without a final pass, whether
-        // that is before this cancel (which then finds `.idle`) or after it
-        // (#437).
+        // then. A stop still tearing the recorder down saves its clip
+        // without a final pass when it resumes. If it has not resumed yet,
+        // this waits for it (bounded by the same deadline), so the exit does
+        // not lose that clip (#437).
         await dictation?.cancelInFlight()
         // Tear down the URLSession <-> ModelManager retain cycle and cancel
         // in-flight downloads.

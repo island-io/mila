@@ -435,7 +435,8 @@ final class DictationControllerTests: XCTestCase {
     /// dictation branch, so with no quick-actions controller a lock never
     /// cancelled a dictation (#437).
     func test_the_lock_guard_cancels_a_dictation_without_a_quick_actions_controller() async {
-        let (controller, live) = makeController(stopRecorder: {})
+        let teardowns = Counter()
+        let (controller, live) = makeController(stopRecorder: { teardowns.count += 1 })
         controller.beginRecordingForTesting(.dictateEnglish)
         let delegate = MilaAppDelegate()
         delegate.dictation = controller
@@ -444,6 +445,11 @@ final class DictationControllerTests: XCTestCase {
         await delegate.pauseForScreenLock(reason: "test")
         XCTAssertEqual(controller.state, .idle, "the lock dropped the dictation")
         XCTAssertFalse(live.isRunning)
+        // The guard runs the microphone teardown that `beginCancelInFlight()`
+        // hands back. Skipping it would leave the mic open and every press
+        // ignored until relaunch.
+        XCTAssertEqual(teardowns.count, 1, "the guard stopped the microphone")
+        XCTAssertEqual(controller.pressOutcome(for: .dictateEnglish), .start)
     }
 
     /// `start(action:)`'s first quit guard: a quit that begins while the
@@ -552,9 +558,10 @@ final class DictationControllerTests: XCTestCase {
     /// With no meeting recording, the quit's `session.cancelAll()` returns at
     /// once, so the quit's dictation cancel usually arrives while a stop the
     /// user just made is still tearing the recorder down. It must leave the
-    /// dictation to that stop, which saves the clip; dropping the capture
-    /// there would throw the clip away (#437 review).
-    func test_the_quit_cancel_during_a_stop_leaves_the_clip_to_the_stop() async {
+    /// dictation to that stop, which saves the clip (dropping the capture
+    /// there would throw the clip away), and it must wait for that save:
+    /// the quit exits soon after its cancel returns (#437 review).
+    func test_the_quit_cancel_during_a_stop_waits_for_the_stop_to_save_the_clip() async {
         let teardown = HeldTeardown()
         let (controller, live) = makeController(stopRecorder: teardown.run)
         controller.beginRecordingForTesting(.dictateHebrew,
@@ -567,36 +574,60 @@ final class DictationControllerTests: XCTestCase {
             return XCTFail("setup: the stop never reached the recorder teardown")
         }
         controller.beginShutdown()
-        await controller.cancelInFlight()
-        XCTAssertFalse(teardown.didFinish, "the quit's cancel did not wait for the stop's teardown")
+        XCTAssertFalse(controller.isInFlight,
+                       "nothing left for a sleep or lock cancel to stop: the stop pastes nothing")
+
+        let quitReturned = Flag()
+        let quit = Task { @MainActor in
+            await controller.cancelInFlight()
+            quitReturned.isSet = true
+        }
+        // It cannot return before the teardown is released; this only gives
+        // a wrong implementation the time to show it.
+        let returnedEarly = await eventually({ quitReturned.isSet }, timeout: 0.3)
+        XCTAssertFalse(returnedEarly, "the quit's cancel waits for the stop")
         XCTAssertFalse(live.isRunning, "the stop stopped the live transcriber before its teardown")
+        XCTAssertTrue(store.recordings.isEmpty, "setup: nothing saved yet")
 
         teardown.finish()
+        await quit.value
+        XCTAssertEqual(store.recordings.count, 1,
+                       "the clip the user stopped is saved by the time the quit's cancel returns")
+        XCTAssertEqual(store.recordings.first?.fullText, "")
         await stop.value
         XCTAssertEqual(controller.state, .idle)
         let transcribed = await stub.transcribeCalls.count
         XCTAssertEqual(transcribed, 0, "no final pass")
-        XCTAssertEqual(store.recordings.count, 1, "the clip the user stopped is saved")
-        XCTAssertEqual(store.recordings.first?.fullText, "")
     }
 
     /// The sleep and lock guards cancel the dictation before they stop a
-    /// meeting recording, which can take seconds. That relies on
-    /// `beginCancelInFlight()` doing everything to the dictation before it
-    /// returns, with only the microphone teardown left in its task.
+    /// meeting recording, which can take seconds, and tear its microphone
+    /// down after that stop. That relies on `beginCancelInFlight()` doing
+    /// everything to the dictation before it returns, and handing back the
+    /// microphone teardown without starting it.
     func test_begin_cancel_acts_on_the_dictation_before_it_returns() async {
-        // A capture: dropped by the time it returns, teardown still to come.
+        // A capture: dropped by the time it returns, teardown left to the caller.
         let teardown = HeldTeardown()
         let (controller, live) = makeController(stopRecorder: teardown.run)
         controller.beginRecordingForTesting(.dictateEnglish)
-        let teardownTask = controller.beginCancelInFlight()
+        let teardownLeft = controller.beginCancelInFlight()
         XCTAssertEqual(controller.state, .idle, "dropped before beginCancelInFlight returns")
         XCTAssertFalse(live.isRunning)
-        XCTAssertNotNil(teardownTask, "the microphone teardown is left to the task")
+        XCTAssertNotNil(teardownLeft, "the microphone teardown is left to the caller")
+        let startedOnItsOwn = await eventually({ teardown.isRunning }, timeout: 0.3)
+        XCTAssertFalse(startedOnItsOwn, "the teardown waits until the caller runs it")
+        XCTAssertEqual(controller.pressOutcome(for: .dictateEnglish), .ignore,
+                       "no new dictation until that teardown has run")
+        let running = Task { @MainActor in await teardownLeft?() }
+        guard await eventually({ teardown.isRunning }) else {
+            teardown.finish()
+            await running.value
+            return XCTFail("running what beginCancelInFlight handed back never tore the microphone down")
+        }
         XCTAssertEqual(controller.pressOutcome(for: .dictateEnglish), .ignore,
                        "no new dictation while that teardown runs")
         teardown.finish()
-        await teardownTask?.value
+        await running.value
         XCTAssertEqual(controller.pressOutcome(for: .dictateEnglish), .start)
 
         // A start: abandoned by the time it returns, nothing to wait for.
