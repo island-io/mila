@@ -2998,9 +2998,10 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         // already set the state to `.idle`, and then this returns at once. A
         // dictation still starting when the quit began is not waited for:
         // `beginShutdown()` above tripped its bring-up, so the mic does not
-        // come on, and if it came up anyway the start stops it itself before
-        // the process exits, or the exit releases it. A stop that resumes in
-        // the `cancelAll` above drops its dictation itself (#437).
+        // come on. If it came up anyway, the start begins stopping it, and
+        // the exit is the backstop when that teardown has not returned by
+        // then. A stop that resumes in the `cancelAll` above saves its clip
+        // without a final pass, and this then finds `.idle` (#437).
         await dictation?.cancelInFlight()
         // Tear down the URLSession <-> ModelManager retain cycle and cancel
         // in-flight downloads.

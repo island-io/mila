@@ -333,6 +333,8 @@ final class DictationControllerTests: XCTestCase {
         await controller.cancelInFlight()
         XCTAssertEqual(bringUp.tokens.first?.isCancelled, true,
                        "the cancel reaches into the bring-up, which has not opened capture yet")
+        XCTAssertFalse(controller.isInFlight,
+                       "an abandoned start leaves a second guard nothing to cancel")
         // Closing the lid sends the lock guard and then the sleep guard here.
         await controller.cancelInFlight()
 
@@ -510,12 +512,14 @@ final class DictationControllerTests: XCTestCase {
     /// A stop whose recorder teardown is still running when the quit begins
     /// resumes before the quit's own cancel, which waits behind the
     /// recording session's. It used to go on to a final pass that
-    /// `transcription.shutdown()` then cut short; it now drops the dictation
-    /// as that cancel would (#437).
+    /// `transcription.shutdown()` then cut short; it now skips that pass and
+    /// the paste, and saves the clip to History without text, as the cut-short
+    /// pass always did (#437).
     func test_a_stop_that_resumes_after_the_quit_began_runs_no_final_pass() async {
         let teardown = HeldTeardown()
         let (controller, live) = makeController(stopRecorder: teardown.run)
-        controller.beginRecordingForTesting(.dictateEnglish)
+        controller.beginRecordingForTesting(.dictateEnglish,
+                                            samples: [Float](repeating: 0.05, count: 16_000))
         var states: [DictationController.State] = []
         let observation = controller.$state.sink { states.append($0) }
         defer { observation.cancel() }
@@ -532,10 +536,13 @@ final class DictationControllerTests: XCTestCase {
 
         XCTAssertFalse(states.contains(.transcribing(.dictateEnglish)),
                        "no final pass once the quit has begun")
-        XCTAssertEqual(controller.state, .idle, "the stop dropped the dictation itself")
+        XCTAssertEqual(controller.state, .idle, "the stop ended the dictation itself")
         XCTAssertFalse(live.isRunning)
         let transcribed = await stub.transcribeCalls.count
         XCTAssertEqual(transcribed, 0)
+        XCTAssertEqual(store.recordings.count, 1, "the clip the user stopped is still saved")
+        XCTAssertEqual(store.recordings.first?.fullText, "", "without text: there was no final pass")
+        XCTAssertEqual(store.recordings.first?.source, .microphone)
         // The quit's cancel then finds nothing left to do.
         XCTAssertFalse(controller.isInFlight)
         await controller.cancelInFlight()

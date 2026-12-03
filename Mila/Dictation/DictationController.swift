@@ -72,9 +72,9 @@ final class DictationController: ObservableObject {
     private var isTearingDown: Bool { isStopping || cancelsTearingDown > 0 }
     /// Set by `beginShutdown()` when Mila starts quitting, and never cleared.
     /// Presses do nothing from then on, a start in flight is abandoned, and a
-    /// stop treats it like a cancel: the quit's own cancel comes later, after
-    /// the recording session's, and a stop or start that resumes in between
-    /// must not go on (#437).
+    /// stop runs no final pass and pastes nothing: the quit's own cancel comes
+    /// later, after the recording session's, and a stop or start that resumes
+    /// in between must not go on (#437).
     private var isShuttingDown = false
     /// The first press during a quit is logged; the rest are not.
     private var loggedPressWhileQuitting = false
@@ -227,23 +227,33 @@ final class DictationController: ObservableObject {
     ///
     /// It also trips a start that is still bringing the microphone up, so
     /// that bring-up stops short of opening capture instead of turning the
-    /// mic on behind the quit. The quit does not wait for that start: it
-    /// stops its own mic if the mic came up anyway, and the exit releases it
-    /// if the process is gone first. A stop still waiting for its recorder
-    /// teardown drops the dictation when it resumes (see `stopAndTranscribe`).
+    /// mic on behind the quit. The quit does not wait for that start: if the
+    /// mic came up anyway, the start begins stopping it, and the exit is the
+    /// backstop when the process is gone before that teardown returns. A stop
+    /// still waiting for its recorder teardown skips its final pass when it
+    /// resumes (see `stopAndTranscribe`).
     func beginShutdown() {
         isShuttingDown = true
         startCancellation?.cancel()
     }
 
     /// Whether `cancelInFlight()` has anything to act on: a start still
-    /// bringing the microphone up, a capture, or a final pass whose paste
-    /// must not happen. The sleep and screen-lock guards ask this, not
-    /// `state != .idle`: a start reads `.idle` until the microphone is up,
-    /// which can take ~12 s on Bluetooth, and a guard that skipped it let the
-    /// mic and the live transcriber come up behind the lock screen (#437).
+    /// asking for or bringing up the microphone that nothing has abandoned
+    /// yet, a capture, or a final pass whose paste must not happen. The sleep
+    /// and screen-lock guards ask this, not `state != .idle`: a start reads
+    /// `.idle` until the microphone is up, which can take ~12 s on Bluetooth,
+    /// and a guard that skipped it let the mic and the live transcriber come
+    /// up behind the lock screen (#437).
     var isInFlight: Bool {
-        Self.cancelEffect(for: state, isStarting: isStarting) != .none
+        Self.cancelEffect(for: state, isStarting: hasStartToAbandon) != .none
+    }
+
+    /// A start is in flight and no sleep, lock or quit has abandoned it yet.
+    /// A start already abandoned is still in flight until it returns, but a
+    /// second cancel has nothing left to do to it.
+    private var hasStartToAbandon: Bool {
+        guard isStarting, let startCancellation else { return false }
+        return !startCancellation.isCancelled
     }
 
     /// What a press of `action`'s hotkey does. Kept pure so the routing can
@@ -388,15 +398,14 @@ final class DictationController: ObservableObject {
     /// control, and presses meet its `isStarting` guard until it returns.
     /// This mirrors `QuickActionsController.abandonStartingRecording` (#321).
     func cancelInFlight() async {
-        switch Self.cancelEffect(for: state, isStarting: isStarting) {
+        // A second cancel (the lid close's sleep after its lock) finds the
+        // start already abandoned, and `.none`.
+        switch Self.cancelEffect(for: state, isStarting: hasStartToAbandon) {
         case .none:
             return
         case .abandonStart:
-            // A second cancel (the lid close's sleep after its lock) finds
-            // the token already tripped.
-            guard let startCancellation, !startCancellation.isCancelled else { return }
-            startCancellation.cancel()
-            dictationLog.log("dictation start will be abandoned: the microphone is still coming up")
+            startCancellation?.cancel()
+            dictationLog.log("dictation start in flight will be abandoned: it has not opened capture yet")
         case .suppressPaste:
             cancelGeneration += 1
             dictationLog.log("dictation cancelled during its final pass: its text will not be pasted")
@@ -449,8 +458,9 @@ final class DictationController: ObservableObject {
     #if DEBUG
     /// Tests only: leave the controller as a successful `start(action:)`
     /// does — `.recording(action)` with the live transcriber running —
-    /// without a microphone.
-    func beginRecordingForTesting(_ action: HotkeyAction) {
+    /// without a microphone, with `samples` already captured.
+    func beginRecordingForTesting(_ action: HotkeyAction, samples: [Float] = []) {
+        self.samples = samples
         state = .recording(action)
         liveTranscriber.start(language: action.languageCode)
     }
@@ -471,6 +481,28 @@ final class DictationController: ObservableObject {
         if isShuttingDown { return .quitting }
         if cancellation.isCancelled { return .sleepOrLock }
         return nil
+    }
+
+    /// The beep for a dictation that ended without what the user expected
+    /// (no start, no paste), unless nobody is there to hear it: the screen
+    /// is locked, or Mila is quitting.
+    private func beepUnlessUnattended() {
+        if !Self.isScreenLocked && !isShuttingDown { NSSound.beep() }
+    }
+
+    /// A bring-up failure, named publicly for the log: the bridged code of a
+    /// Swift enum with payloads does not follow declaration order, so
+    /// "MicrophoneError 0" alone misleads. The device name stays in the
+    /// error's private description.
+    private static func bringUpFailureKind(_ error: Error) -> String {
+        switch error as? MicrophoneError {
+        case .noInputDevice?: return "no input device"
+        case .bringUpTimedOut(_, let timeout)?: return "bring-up timed out after \(timeout) s"
+        case .tapInstallFailed?: return "input tap refused"
+        case nil:
+            let ns = error as NSError
+            return "\(ns.domain) \(ns.code)"
+        }
     }
 
     private func start(action: HotkeyAction) async {
@@ -526,12 +558,13 @@ final class DictationController: ObservableObject {
 
         let granted = await requestAccessNow()
         // A sleep, screen lock or quit during the permission prompt: no
-        // preload, no mic. Checked before the answer, and without a beep:
-        // behind a lock or after a quit nobody is there to hear it, and
-        // after a sleep it would come out of nowhere on wake.
+        // preload, no mic. Checked before the answer. The beep tells a user
+        // who unlocked and then clicked Allow that this press started
+        // nothing; behind a lock or during a quit it is skipped.
         if let abort = startAbort(cancellation) {
             dictationLog.log("dictation not started: \(abort.rawValue, privacy: .public) while microphone access was being requested")
             targetApp = nil
+            beepUnlessUnattended()
             return
         }
         guard granted else {
@@ -559,30 +592,27 @@ final class DictationController: ObservableObject {
         do {
             try await startRecorderNow(cancellation)
         } catch {
-            // Checked before the failure itself, and without a beep, for the
-            // same reasons as after the permission request. A bring-up that
-            // honoured the token throws `CaptureStartCancellation.Cancelled`;
-            // one that failed on its own meanwhile is not worth a beep either.
+            // A bring-up that honoured the token throws
+            // `CaptureStartCancellation.Cancelled`. One that failed on its own
+            // while a sleep, lock or quit abandoned it still has its failure
+            // logged (a #291 timeout is what diagnoses a stuck Bluetooth
+            // device), but it ends like any abandoned start.
             if let abort = startAbort(cancellation) {
-                dictationLog.log("dictation not started: \(abort.rawValue, privacy: .public) while the microphone was coming up")
+                if error is CaptureStartCancellation.Cancelled {
+                    dictationLog.log("dictation not started: \(abort.rawValue, privacy: .public) while the microphone was coming up")
+                } else {
+                    dictationLog.error("""
+                        dictation not started: \(abort.rawValue, privacy: .public) while the microphone was \
+                        coming up, and the bring-up failed (\(Self.bringUpFailureKind(error), privacy: .public)): \
+                        \(error.localizedDescription, privacy: .private)
+                        """)
+                }
                 targetApp = nil
+                beepUnlessUnattended()
                 return
             }
-            // Name the failure publicly: the bridged code of a Swift enum
-            // with payloads does not follow declaration order, so
-            // "MicrophoneError 0" alone misleads. The device name stays in
-            // the private description.
-            let kind: String
-            switch error as? MicrophoneError {
-            case .noInputDevice?: kind = "no input device"
-            case .bringUpTimedOut(_, let timeout)?: kind = "bring-up timed out after \(timeout) s"
-            case .tapInstallFailed?: kind = "input tap refused"
-            case nil:
-                let ns = error as NSError
-                kind = "\(ns.domain) \(ns.code)"
-            }
             dictationLog.error("""
-                dictation not started: mic bring-up failed (\(kind, privacy: .public)): \
+                dictation not started: mic bring-up failed (\(Self.bringUpFailureKind(error), privacy: .public)): \
                 \(error.localizedDescription, privacy: .private)
                 """)
             targetApp = nil
@@ -598,6 +628,7 @@ final class DictationController: ObservableObject {
         if let abort = startAbort(cancellation) {
             dictationLog.log("dictation not started: \(abort.rawValue, privacy: .public) as the microphone came up; stopping it")
             targetApp = nil
+            beepUnlessUnattended()
             await stopRecorder(for: "start abandoned")
             return
         }
@@ -677,12 +708,17 @@ final class DictationController: ObservableObject {
             if generation == cancelGeneration {
                 // Mila began quitting during the teardown, and the quit's
                 // cancel has not reached this dictation yet (it waits behind
-                // the recording session's). Drop the capture here, as that
-                // cancel would: a final pass started now only runs into
-                // `transcription.shutdown()`. The quit's cancel then finds
-                // `.idle` (#437).
-                dictationLog.log("dictation stop resumed after Mila began quitting: dropped without a final pass")
+                // the recording session's). Skip the final pass, which would
+                // only run into `transcription.shutdown()`, and the paste. But
+                // keep the clip: the user stopped this dictation, and it was
+                // always saved to History when the quit cut its pass short,
+                // with no text. It is saved the same way here, before any
+                // await, after `dropCapture()` has set `.idle` for the quit's
+                // cancel to find (#437).
+                let captured = samples
                 dropCapture()
+                dictationLog.log("dictation stop resumed after Mila began quitting: saved without a final pass")
+                await persistDictation(samples: captured, text: "", action: action)
             }
             return
         }
@@ -740,7 +776,7 @@ final class DictationController: ObservableObject {
             // screen nobody is there to hear it, and after a quit Mila is on
             // its way out.
             targetApp = nil
-            if !Self.isScreenLocked && !isShuttingDown { NSSound.beep() }
+            beepUnlessUnattended()
             dictationLog.log("dictation finished after a sleep, screen lock or quit: not pasted")
         }
 
