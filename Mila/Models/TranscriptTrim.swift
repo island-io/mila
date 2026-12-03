@@ -146,6 +146,14 @@ extension Recording {
     /// original. Live-AI action items stamped past `newStart` move with their
     /// lines; untranscribed spans past it move too, clipped and shifted.
     ///
+    /// A Voice Memo's folder origin (`voiceMemoFolderUUID`) is KEPT while its
+    /// memo id is dropped: the second part is half of that memo, so
+    /// un-selecting the folder (`RecordingStore.softDeleteVoiceMemos`) moves
+    /// both halves to Recently Deleted rather than leave one behind. Neither
+    /// half comes back on a re-sync — the importer skips the memo as long as
+    /// the first part holds its id, trashed or not — and both can be restored
+    /// from Recently Deleted.
+    ///
     /// The transcription status is carried WITH what explains it: a stopped
     /// live draft (`.failed` + `transcriptionDeferredAt`) splits into two
     /// stopped drafts. Dropping the marker alone would turn the second part

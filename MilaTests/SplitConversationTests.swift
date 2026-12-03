@@ -307,6 +307,62 @@ final class SplitConversationTests: XCTestCase {
         XCTAssertEqual(store.recordings.first.map { ($0.audioFileName as NSString).pathExtension }, "m4a")
     }
 
+    /// Segment times are persisted data: a finite but huge one must come back
+    /// as "nothing to cut", not overflow the frame position and trap.
+    func test_a_huge_start_time_writes_nothing_instead_of_crashing() async throws {
+        let source = tempRoot.appendingPathComponent("long.wav")
+        try TestSupport.writeSineWav(at: source, durationSeconds: 2)
+        let destination = tempRoot.appendingPathComponent("out.wav")
+        for start in [1e15, 1e18, 1e300] {
+            let written = try await AudioTrimmer.writeSuffix(of: source, from: start, to: destination)
+            XCTAssertNil(written, "start \(start)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path), "start \(start)")
+        }
+    }
+
+    func test_split_with_huge_timestamps_is_refused_and_changes_nothing() async throws {
+        let store = RecordingStore(rootDirectory: tempRoot)
+        let segs = fourLines().map {
+            TranscriptSegment(start: $0.start + 1e15, end: $0.end + 1e15, text: $0.text, speaker: $0.speaker)
+        }
+        let rec = recording(segments: segs)
+        try TestSupport.writeSineWav(at: store.recordingsDirectory.appendingPathComponent(rec.audioFileName),
+                                     durationSeconds: 8)
+        store.add(rec)
+
+        let outcome = await store.splitConversation(atSegment: segs[2].id, recordingID: rec.id)
+
+        XCTAssertNil(outcome)
+        XCTAssertEqual(store.recordings.count, 1)
+        XCTAssertEqual(store.recordings.first?.segments.map(\.id), segs.map(\.id))
+        XCTAssertNotNil(store.trimNotice)
+        XCTAssertEqual(try audioFiles(in: store), [rec.audioFileName])
+    }
+
+    /// The second part is half of an imported memo: un-selecting its Voice
+    /// Memos folder moves BOTH halves to Recently Deleted, not just one.
+    func test_unselecting_the_voice_memo_folder_removes_both_parts() async throws {
+        let store = RecordingStore(rootDirectory: tempRoot)
+        let segs = fourLines()
+        var rec = recording(segments: segs)
+        rec.source = .voiceMemo
+        rec.voiceMemoUniqueID = "memo-1"
+        rec.voiceMemoFolderUUID = "folder-A"
+        try TestSupport.writeSineWav(at: store.recordingsDirectory.appendingPathComponent(rec.audioFileName),
+                                     durationSeconds: 8)
+        store.add(rec)
+
+        let outcome = await store.splitConversation(atSegment: segs[2].id, recordingID: rec.id)
+        let result = try XCTUnwrap(outcome)
+        XCTAssertNil(result.newRecording.voiceMemoUniqueID, "the memo id stays with the first part")
+        XCTAssertEqual(result.newRecording.voiceMemoFolderUUID, "folder-A")
+        XCTAssertEqual(Set(store.voiceMemoRecordings(fromFolderID: "folder-A").map(\.id)),
+                       [rec.id, result.newRecording.id])
+
+        XCTAssertEqual(store.softDeleteVoiceMemos(fromFolderID: "folder-A"), 2)
+        XCTAssertTrue(store.recordings.allSatisfy(\.isTrashed))
+    }
+
     /// The part's audio file name comes from the title, which is the user's
     /// text: a "/" must not name a missing folder, "../" must not leave the
     /// library, and a leading "." must not hide the file (".mila-trim-" would

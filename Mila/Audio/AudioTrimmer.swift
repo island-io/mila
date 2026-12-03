@@ -67,19 +67,28 @@ enum AudioTrimmer {
         let input = try AVAudioFile(forReading: source)
         let format = input.processingFormat
         guard format.sampleRate > 0 else { throw TrimError.unsupportedFormat }
-        let startFrame = AVAudioFramePosition((start * format.sampleRate).rounded(.down))
-        let endFrame: AVAudioFramePosition
+        // Bounded as Doubles BEFORE either becomes a frame position: the
+        // times come from persisted segments, and a finite but huge one
+        // (`1e18` s) overflows `AVAudioFramePosition` — a trap no `catch`
+        // sees, where it should be "nothing to cut"
+        // (`bugbot-rules/untrusted-persisted-data.md`).
+        let fileLength = Double(input.length)
+        let startPosition = (start * format.sampleRate).rounded(.down)
+        let endPosition: Double
         if let end {
             let requested = (end * format.sampleRate).rounded(.down)
             // The audio, as decoded, already ends at or before `end`. The
             // caller reports this to the user rather than treating it as done.
-            guard requested < Double(input.length) else { return nil }
-            endFrame = AVAudioFramePosition(requested)
+            guard requested < fileLength else { return nil }
+            endPosition = requested
         } else {
-            endFrame = input.length
+            endPosition = fileLength
         }
-        // Nothing left past `start`.
-        guard startFrame < endFrame else { return nil }
+        // Nothing left past `start` (which is also what keeps a huge `start`
+        // from reaching the conversion below).
+        guard startPosition < endPosition else { return nil }
+        let startFrame = AVAudioFramePosition(startPosition)
+        let endFrame = AVAudioFramePosition(endPosition)
         input.framePosition = startFrame
 
         let settings: [String: Any]

@@ -1933,6 +1933,9 @@ final class RecordingStore: ObservableObject {
     /// `.voiceMemo` recordings with a matching recorded origin are returned —
     /// legacy imports (nil origin) and the user's own recordings are excluded,
     /// so the un-select cleanup can never sweep up something it didn't import.
+    /// A part split off an import ("Split Conversation Here") keeps the
+    /// folder origin and is included: it is half of that imported memo
+    /// (see `Recording.splittingOff`).
     func voiceMemoRecordings(fromFolderID folderID: String) -> [Recording] {
         recordings.filter {
             !$0.isTrashed
