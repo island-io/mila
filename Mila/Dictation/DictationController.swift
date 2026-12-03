@@ -63,8 +63,9 @@ final class DictationController: ObservableObject {
     private var isStopping = false
     /// The quit's cancel, waiting for a stop that was tearing the recorder
     /// down when it arrived to save its clip (see `beginCancelInFlight`).
-    /// Resumed by `finishStopping()`; bounded by the stop's own
-    /// `recorderTeardownDeadline`.
+    /// Resumed by `finishStopping()`, once the stop's teardown wait (bounded
+    /// by `recorderTeardownDeadline`) and its save are over. The save has no
+    /// deadline of its own; see `beginCancelInFlight` for why none is needed.
     private var stopSettledWaiters: [CheckedContinuation<Void, Never>] = []
     /// Cancels waiting for the recorder they stopped. Such a cancel has
     /// already set `.idle`, and a press in that wait must not start a new
@@ -438,8 +439,19 @@ final class DictationController: ObservableObject {
             // that clip away, and a second recorder stop would return at once
             // anyway: the first one already took the recorder down. The quit
             // waits for the stop instead, so it does not exit before the clip
-            // is saved; the stop's teardown wait is bounded by
-            // `recorderTeardownDeadline`, so this is too.
+            // is saved.
+            //
+            // How long that is: the stop's teardown wait, bounded by
+            // `recorderTeardownDeadline`, then the save. The save
+            // (`persistDictation`: the WAV and `store.add`) has no deadline,
+            // but it has no suspension point either: it runs in one
+            // main-actor turn, and the quit runs on the main actor too, so a
+            // slow disk holds the quit up for exactly as long whether or not
+            // it waits here. A timeout on this wait could not fire before the
+            // save returns; it could only make the quit exit before a stop
+            // that has not resumed yet saves its clip. If the save ever gains
+            // an await (moves off the main actor), give this wait its own
+            // bound then.
             dictationLog.log("dictation quit during a stop: waiting for the stop to save the clip without a final pass")
             return Task { @MainActor [self] in await stopSettled() }
         }
@@ -769,7 +781,9 @@ final class DictationController: ObservableObject {
             // over the leftovers, no "no audio" error, and above all no paste.
             if let hold { transcription.endLocalModelHold(hold) }
             // Cleared only once the clip below is saved: a quit's cancel
-            // waits for that (`stopSettled()`).
+            // waits for that (`stopSettled()`). The save runs without
+            // suspending, so nothing else on the main actor runs before it
+            // returns either.
             defer { finishStopping() }
             if generation == cancelGeneration {
                 // Mila began quitting during the teardown. The quit's cancel

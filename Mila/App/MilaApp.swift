@@ -3012,7 +3012,9 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         // the exit is the backstop when that teardown has not returned by
         // then. A stop still tearing the recorder down saves its clip
         // without a final pass when it resumes. If it has not resumed yet,
-        // this waits for it (bounded by the same deadline), so the exit does
+        // this waits for it: the same teardown deadline, then the save, a
+        // synchronous main-actor write that would hold this up anyway (see
+        // `DictationController.beginCancelInFlight`), so the exit does
         // not lose that clip (#437).
         await dictation?.cancelInFlight()
         // Tear down the URLSession <-> ModelManager retain cycle and cancel
