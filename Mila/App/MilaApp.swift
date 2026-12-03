@@ -1024,6 +1024,21 @@ struct MilaApp: App {
         dictationController.storageSettings = storage
         _dictation = StateObject(wrappedValue: dictationController)
 
+        // Hand the delegate what its quit, sleep and screen-lock paths stop
+        // NOW, not when the main window first appears (`wireDelegate()`, which
+        // sets the same objects again). The dictation hotkeys are registered
+        // above, so a dictation can start before any window exists, and a
+        // quit then skipped `beginShutdown()` and the dictation cancel, and
+        // left the Whisper context for `exit()` to tear down (#437). The
+        // delegate holds these weakly; the `@StateObject`s above own them.
+        // The importers stay with `wireDelegate()`, which drains the opens
+        // buffered until the window is up.
+        appDelegate.transcription = svc
+        appDelegate.session = session
+        appDelegate.dictation = dictationController
+        appDelegate.modelManager = mgr
+        appDelegate.actions = actions
+
         // Seed the local-model retention BEFORE any `.task` can call
         // `prewarm`. Live transcription needs the weights warm; a batch-only
         // session must not load them at launch. A remote-backend user has no
@@ -1343,7 +1358,9 @@ struct MilaApp: App {
         appDelegate.configImporter = configImporter
         appDelegate.shareImporter = shareImporter
         appDelegate.flushBufferedOpens()
+        // Normally already done at launch; a no-op then.
         appDelegate.startScreenLockObserversIfNeeded()
+        appDelegate.startWindowChromeObserversIfNeeded()
     }
 
     /// Start the meeting-detection background poll + bind it to the
@@ -2566,6 +2583,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
 
     private var didShutDown = false
     private var screenLockObserversInstalled = false
+    private var windowChromeObserversInstalled = false
     /// `.milaconfig` / `.milashare` URLs delivered by a cold launch
     /// (double-click while Mila was not running) before `wireDelegate()`
     /// connected the importers. Drained by `flushBufferedOpens()`.
@@ -2624,6 +2642,12 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         route(configURLs: configURLs, shareURLs: shareURLs)
     }
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // From launch, not from the main window's first appearance — see
+        // `startScreenLockObserversIfNeeded`.
+        startScreenLockObserversIfNeeded()
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if didShutDown { return .terminateNow }
         didShutDown = true
@@ -2673,9 +2697,14 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// because there is no recipient app to paste into once the screen is
     /// locked.
     ///
-    /// Idempotent — `wireDelegate()` fires every time SwiftUI re-runs
-    /// `.onAppear`, and we MUST NOT register two observers for the same
-    /// event.
+    /// Installed at launch (`applicationDidFinishLaunching`), not when the
+    /// main window first appears: the dictation hotkeys work from launch and
+    /// a recording can start from the menu bar, so a lock or sleep before any
+    /// window is open must still stop them (#437).
+    ///
+    /// Idempotent — `wireDelegate()` also calls it, every time SwiftUI
+    /// re-runs `.onAppear`, and we MUST NOT register two observers for the
+    /// same event.
     func startScreenLockObserversIfNeeded() {
         guard !screenLockObserversInstalled else { return }
         screenLockObserversInstalled = true
@@ -2704,6 +2733,14 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
             name: NSNotification.Name("com.apple.screenIsLocked"),
             object: nil
         )
+    }
+
+    /// The window-chrome observers. Wired with the main window
+    /// (`wireDelegate()`), as before, so the first pass below still finds
+    /// that window. Idempotent for the same reason as the lock observers.
+    func startWindowChromeObserversIfNeeded() {
+        guard !windowChromeObserversInstalled else { return }
+        windowChromeObserversInstalled = true
 
         // Kill the inconsistent toolbar separator (a thin hairline that
         // appears under the toolbar in the detail pane but not in the
@@ -2869,24 +2906,41 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// abandoned and never becomes a recording, instead of coming up after
     /// the wake and running unattended (#321). Nothing to flush, so no await.
     @objc private func handleWillSleep(_ notification: Notification) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            if let actions = self.actions {
-                if actions.isStartingRecording {
-                    print("Sleep guard: abandoning the recording that is still starting")
-                    actions.abandonStartingRecording(reason: .systemSleep)
-                } else if actions.isRecording {
-                    print("Sleep guard: stopping recording before system sleeps")
-                    await actions.stopBecauseOfSleep()
-                }
-            }
-            // `.transcribing` too: the pass cannot be stopped, but its paste
-            // must be (see `DictationController.cancelInFlight`).
-            if let dictation = self.dictation, dictation.state != .idle {
-                print("Sleep guard: cancelling dictation before system sleeps")
-                await dictation.cancelInFlight()
+        Task { @MainActor [weak self] in await self?.pauseForSleep() }
+    }
+
+    /// The body of `handleWillSleep`. Internal so tests can drive the guard
+    /// without posting a real sleep notification.
+    func pauseForSleep() async {
+        let dictationTeardown = beginDictationCancel(
+            "Sleep guard: cancelling dictation before system sleeps")
+        if let actions {
+            if actions.isStartingRecording {
+                print("Sleep guard: abandoning the recording that is still starting")
+                actions.abandonStartingRecording(reason: .systemSleep)
+            } else if actions.isRecording {
+                print("Sleep guard: stopping recording before system sleeps")
+                await actions.stopBecauseOfSleep()
             }
         }
+        await dictationTeardown?.value
+    }
+
+    /// The dictation half of the sleep and lock guards, done FIRST and
+    /// without waiting: stopping a meeting recording can take seconds, and a
+    /// dictation cancelled only after that could open its microphone or
+    /// paste into the lock screen meanwhile (#437). Everything the cancel
+    /// does to the dictation happens before this returns. The task it hands
+    /// back is the microphone teardown, already running (off the main actor,
+    /// alongside the meeting stop), for the guard to await last.
+    ///
+    /// A dictation still starting reads `.idle`, so this asks `isInFlight`,
+    /// not the state. `.transcribing` counts too: the pass cannot be
+    /// stopped, but its paste must be (see `DictationController.cancelInFlight`).
+    private func beginDictationCancel(_ message: String) -> Task<Void, Never>? {
+        guard let dictation, dictation.isInFlight else { return nil }
+        print(message)
+        return dictation.beginCancelInFlight()
     }
 
     /// System woke. Nudge the controller so its `sleepInterruption`
@@ -2913,22 +2967,29 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// firing, so reaching here means the user explicitly locked the screen.
     ///
     /// A recording still being started is abandoned rather than stopped —
-    /// same reasoning as in `handleWillSleep` (#321).
-    private func pauseForScreenLock(reason: String) async {
-        guard let actions else { return }
-        if actions.isStartingRecording {
-            print("Screen-lock guard: abandoning the recording that is still starting (\(reason))")
-            actions.abandonStartingRecording(reason: .screenLock)
-        } else if actions.isRecording {
-            print("Screen-lock guard: stopping active recording (\(reason))")
-            await actions.stopRecording()
+    /// same reasoning as in `handleWillSleep` (#321). So is a dictation
+    /// (#437).
+    ///
+    /// Internal so tests can drive the guard without a real screen lock.
+    func pauseForScreenLock(reason: String) async {
+        // The dictation first: see `beginDictationCancel`. A final pass
+        // still running when the screen locks would otherwise paste into the
+        // lock screen once it finishes.
+        let dictationTeardown = beginDictationCancel(
+            "Screen-lock guard: cancelling active dictation (\(reason))")
+        // `if let`, not a `guard let actions` at the top: that used to skip
+        // the dictation, so a lock with no quick-actions controller wired
+        // never cancelled one (#437).
+        if let actions {
+            if actions.isStartingRecording {
+                print("Screen-lock guard: abandoning the recording that is still starting (\(reason))")
+                actions.abandonStartingRecording(reason: .screenLock)
+            } else if actions.isRecording {
+                print("Screen-lock guard: stopping active recording (\(reason))")
+                await actions.stopRecording()
+            }
         }
-        // `.transcribing` too: a pass still running when the screen locks
-        // would otherwise paste into the lock screen once it finishes.
-        if let dictation, dictation.state != .idle {
-            print("Screen-lock guard: cancelling active dictation (\(reason))")
-            await dictation.cancelInFlight()
-        }
+        await dictationTeardown?.value
     }
 
     private func gracefulShutdown() async {
@@ -2945,9 +3006,16 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         // teardown, for at most `DictationController.recorderTeardownDeadline`.
         // A sleep or screen-lock cancel still waiting for the microphone has
         // already set the state to `.idle`, and then this returns at once. A
-        // dictation still starting when the quit began reads `.idle` too and
-        // is not cancelled here, nor waited for: it stops its own mic if that
-        // comes up before the process exits, and the exit releases it if not.
+        // dictation still starting when the quit began is not waited for:
+        // `beginShutdown()` above tripped its bring-up, so the mic does not
+        // come on. If it came up anyway, the start begins stopping it, and
+        // the exit is the backstop when that teardown has not returned by
+        // then. A stop still tearing the recorder down saves its clip
+        // without a final pass when it resumes. If it has not resumed yet,
+        // this waits for it: the same teardown deadline, then the save, a
+        // synchronous main-actor write that would hold this up anyway (see
+        // `DictationController.beginCancelInFlight`), so the exit does
+        // not lose that clip (#437).
         await dictation?.cancelInFlight()
         // Tear down the URLSession <-> ModelManager retain cycle and cancel
         // in-flight downloads.

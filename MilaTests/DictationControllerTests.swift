@@ -29,23 +29,43 @@ final class DictationControllerTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        // A test that fails while a start holds the model would leave the
+        // hold's task parked; shutdown ends every hold, and is idempotent.
+        await service?.shutdown()
         if let tempRoot { try? FileManager.default.removeItem(at: tempRoot) }
         defaultsSuite.removePersistentDomain(forName: "DictationControllerTests")
         try await super.tearDown()
     }
 
-    /// A controller that leaves the host app's global hotkeys alone and
-    /// tears its recorder down through `stopRecorder`.
-    private func makeController(stopRecorder: @escaping @MainActor () async -> Void,
-                                teardownDeadline: TimeInterval = 30) -> (DictationController, LiveTranscriber) {
+    /// A controller that leaves the host app's global hotkeys and the
+    /// Accessibility prompt alone, asks for the microphone through
+    /// `requestMicAccess`, brings it up through `startRecorder` and tears it
+    /// down through `stopRecorder`. The defaults fail the test if a start
+    /// reaches the real microphone.
+    private func makeController(
+        requestMicAccess: (@MainActor () async -> Bool)? = nil,
+        startRecorder: (@MainActor (CaptureStartCancellation) async throws -> Void)? = nil,
+        stopRecorder: @escaping @MainActor () async -> Void,
+        teardownDeadline: TimeInterval = 30
+    ) -> (DictationController, LiveTranscriber) {
         let live = LiveTranscriber(transcription: service)
-        let controller = DictationController(store: store,
-                                             transcription: service,
-                                             hotkeySettings: hotkeys,
-                                             liveTranscriber: live,
-                                             registersHotkeys: false,
-                                             stopRecorder: stopRecorder,
-                                             teardownDeadline: teardownDeadline)
+        let controller = DictationController(
+            store: store,
+            transcription: service,
+            hotkeySettings: hotkeys,
+            liveTranscriber: live,
+            registersHotkeys: false,
+            promptsForAccessibility: false,
+            requestMicAccess: requestMicAccess ?? {
+                XCTFail("a start asked for the real microphone permission")
+                return false
+            },
+            startRecorder: startRecorder ?? { _ in
+                XCTFail("a start reached the real microphone")
+                throw CaptureStartCancellation.Cancelled()
+            },
+            stopRecorder: stopRecorder,
+            teardownDeadline: teardownDeadline)
         return (controller, live)
     }
 
@@ -124,10 +144,12 @@ final class DictationControllerTests: XCTestCase {
     /// dictation is still saved to History, so the text is not lost.
     func test_a_cancel_during_the_final_pass_stops_only_the_paste() {
         let english = HotkeyAction.dictateEnglish
-        XCTAssertEqual(DictationController.cancelEffect(for: .idle), .none)
-        XCTAssertEqual(DictationController.cancelEffect(for: .recording(english)), .dropCapture)
-        XCTAssertEqual(DictationController.cancelEffect(for: .transcribing(english)), .suppressPaste,
-                       "a cancel during the final pass must not be a no-op")
+        XCTAssertEqual(DictationController.cancelEffect(for: .idle, isStarting: false), .none)
+        XCTAssertEqual(DictationController.cancelEffect(for: .idle, isStarting: true), .abandonStart,
+                       "a start reads .idle until the mic is up, and must not be a no-op (#437)")
+        XCTAssertEqual(DictationController.cancelEffect(for: .recording(english), isStarting: false), .dropCapture)
+        XCTAssertEqual(DictationController.cancelEffect(for: .transcribing(english), isStarting: false),
+                       .suppressPaste, "a cancel during the final pass must not be a no-op")
 
         XCTAssertEqual(DictationController.finalPassOutcome(text: "hello", cancelledDuringPass: false), .paste)
         XCTAssertEqual(DictationController.finalPassOutcome(text: "", cancelledDuringPass: false), .beep)
@@ -280,6 +302,350 @@ final class DictationControllerTests: XCTestCase {
         XCTAssertGreaterThan(DictationController.recorderTeardownDeadline, 0)
     }
 
+    // MARK: - Sleep, lock and quit while a start is in flight (#437)
+
+    /// A start reads `.idle` until the microphone is up, which can take ~12 s
+    /// on Bluetooth, and the sleep and lock guards skipped `.idle`: close the
+    /// lid right after the hotkey, and the mic and the live transcriber came
+    /// up behind the lock screen. A cancel now trips the start's token, which
+    /// the bring-up checks before it opens capture, and the start returns
+    /// without capturing, handing back its model hold.
+    func test_a_sleep_or_lock_while_the_mic_comes_up_abandons_the_start() async {
+        service.retainsLocalModel = false   // so the start takes a model hold
+        let usersBefore = service.localModelUserCountForTesting
+        let bringUp = HeldBringUp()
+        let teardowns = Counter()
+        let (controller, live) = makeController(requestMicAccess: { true },
+                                                startRecorder: bringUp.run,
+                                                stopRecorder: { teardowns.count += 1 })
+
+        let press = Task { @MainActor in await controller.toggle(action: .dictateEnglish) }
+        guard await eventually({ bringUp.isWaiting }) else {
+            bringUp.finish()
+            await press.value
+            return XCTFail("setup: the start never reached the microphone bring-up")
+        }
+        XCTAssertEqual(controller.state, .idle, "setup: a start reads .idle until the mic is up")
+        XCTAssertTrue(controller.isInFlight, "the sleep and lock guards must see a start in flight")
+        XCTAssertEqual(service.localModelUserCountForTesting, usersBefore + 1,
+                       "setup: the start holds the model while the mic comes up")
+
+        await controller.cancelInFlight()
+        XCTAssertEqual(bringUp.tokens.first?.isCancelled, true,
+                       "the cancel reaches into the bring-up, which has not opened capture yet")
+        XCTAssertFalse(controller.isInFlight,
+                       "an abandoned start leaves a second guard nothing to cancel")
+        // Closing the lid sends the lock guard and then the sleep guard here.
+        await controller.cancelInFlight()
+
+        bringUp.finish()
+        await press.value
+        XCTAssertEqual(bringUp.opened, 0, "the microphone never opened")
+        XCTAssertEqual(teardowns.count, 0, "nothing came up, so there is nothing to tear down")
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertFalse(live.isRunning, "the live transcriber never started")
+        XCTAssertFalse(controller.isInFlight)
+        let handedBack = await eventually({ self.service.localModelUserCountForTesting == usersBefore })
+        XCTAssertTrue(handedBack, "the abandoned start hands its model hold back")
+
+        // The next start gets a token of its own: the old cancel cannot reach
+        // it. Its bring-up fails on its own, so it never reaches capture.
+        XCTAssertEqual(controller.pressOutcome(for: .dictateEnglish), .start, "presses work again")
+        bringUp.failure = MicrophoneError.noInputDevice
+        await controller.toggle(action: .dictateEnglish)
+        XCTAssertEqual(bringUp.tokens.count, 2)
+        XCTAssertEqual(bringUp.tokens.last?.isCancelled, false,
+                       "a new start must not inherit the abandoned start's cancel")
+        XCTAssertFalse(controller.isInFlight)
+    }
+
+    /// A cancel can arrive after the bring-up's last check, and the mic then
+    /// comes up anyway. The start stops it again instead of capturing behind
+    /// the lock screen, and while that teardown runs no press can start a
+    /// second bring-up on the same recorder.
+    func test_a_mic_that_came_up_after_the_cancel_is_stopped_again() async {
+        let bringUp = HeldBringUp(opensDespiteCancel: true)
+        let teardown = HeldTeardown()
+        let (controller, live) = makeController(requestMicAccess: { true },
+                                                startRecorder: bringUp.run,
+                                                stopRecorder: teardown.run)
+
+        let press = Task { @MainActor in await controller.toggle(action: .dictateHebrew) }
+        guard await eventually({ bringUp.isWaiting }) else {
+            bringUp.finish()
+            teardown.finish()
+            await press.value
+            return XCTFail("setup: the start never reached the microphone bring-up")
+        }
+        await controller.cancelInFlight()
+        bringUp.finish()
+        guard await eventually({ teardown.isRunning }) else {
+            teardown.finish()
+            await press.value
+            return XCTFail("the start did not stop the microphone that came up after the cancel")
+        }
+        XCTAssertEqual(bringUp.opened, 1, "setup: the mic came up despite the cancel")
+        XCTAssertEqual(controller.state, .idle, "the start never became a recording")
+        XCTAssertFalse(live.isRunning, "the live transcriber never started")
+
+        await controller.toggle(action: .dictateEnglish)
+        XCTAssertEqual(bringUp.tokens.count, 1, "no second bring-up beside the teardown")
+
+        teardown.finish()
+        await press.value
+        XCTAssertTrue(teardown.didFinish)
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertFalse(controller.isInFlight)
+    }
+
+    /// The sleep and screen-lock guards themselves, not just the controller:
+    /// both used to skip a dictation in `.idle`, which is what a start reads.
+    func test_the_sleep_and_lock_guards_abandon_a_dictation_still_starting() async {
+        for guardName in ["sleep", "screen lock"] {
+            let bringUp = HeldBringUp()
+            let (controller, live) = makeController(requestMicAccess: { true },
+                                                    startRecorder: bringUp.run,
+                                                    stopRecorder: {})
+            let delegate = MilaAppDelegate()
+            delegate.dictation = controller
+
+            let press = Task { @MainActor in await controller.toggle(action: .dictateEnglish) }
+            guard await eventually({ bringUp.isWaiting }) else {
+                bringUp.finish()
+                await press.value
+                return XCTFail("setup (\(guardName)): the start never reached the bring-up")
+            }
+            if guardName == "sleep" {
+                await delegate.pauseForSleep()
+            } else {
+                await delegate.pauseForScreenLock(reason: "test")
+            }
+            XCTAssertEqual(bringUp.tokens.first?.isCancelled, true,
+                           "the \(guardName) guard abandons a dictation that is still starting")
+
+            bringUp.finish()
+            await press.value
+            XCTAssertEqual(bringUp.opened, 0, "\(guardName): the microphone never opened")
+            XCTAssertEqual(controller.state, .idle)
+            XCTAssertFalse(live.isRunning)
+        }
+    }
+
+    /// The screen-lock guard returned on `guard let actions` before its
+    /// dictation branch, so with no quick-actions controller a lock never
+    /// cancelled a dictation (#437).
+    func test_the_lock_guard_cancels_a_dictation_without_a_quick_actions_controller() async {
+        let teardowns = Counter()
+        let (controller, live) = makeController(stopRecorder: { teardowns.count += 1 })
+        controller.beginRecordingForTesting(.dictateEnglish)
+        let delegate = MilaAppDelegate()
+        delegate.dictation = controller
+        XCTAssertNil(delegate.actions, "setup: no quick-actions controller")
+
+        await delegate.pauseForScreenLock(reason: "test")
+        XCTAssertEqual(controller.state, .idle, "the lock dropped the dictation")
+        XCTAssertFalse(live.isRunning)
+        // The guard returns once the microphone is torn down, and presses
+        // work again.
+        XCTAssertEqual(teardowns.count, 1, "the guard stopped the microphone")
+        XCTAssertEqual(controller.pressOutcome(for: .dictateEnglish), .start)
+    }
+
+    /// `start(action:)`'s first quit guard: a quit that begins while the
+    /// start waits for microphone permission. No model hold, no bring-up.
+    func test_a_quit_while_mic_access_is_requested_starts_nothing() async {
+        service.retainsLocalModel = false   // a hold would show in the count
+        let usersBefore = service.localModelUserCountForTesting
+        let access = HeldAccess()
+        let bringUp = HeldBringUp()
+        let (controller, live) = makeController(requestMicAccess: access.run,
+                                                startRecorder: bringUp.run,
+                                                stopRecorder: {})
+
+        let press = Task { @MainActor in await controller.toggle(action: .dictateHebrew) }
+        guard await eventually({ access.isWaiting }) else {
+            access.answer(true)
+            bringUp.finish()
+            await press.value
+            return XCTFail("setup: the start never asked for microphone access")
+        }
+        controller.beginShutdown()
+        access.answer(true)
+        await press.value
+
+        XCTAssertTrue(bringUp.tokens.isEmpty, "no bring-up after the quit began")
+        XCTAssertEqual(service.localModelUserCountForTesting, usersBefore, "and no model hold")
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertFalse(live.isRunning)
+        XCTAssertFalse(controller.isInFlight)
+        XCTAssertEqual(controller.pressOutcome(for: .dictateHebrew), .quitting)
+    }
+
+    /// `start(action:)`'s second quit guard: a quit that begins while the mic
+    /// is coming up. `beginShutdown()` trips the bring-up, so the mic stays
+    /// off; and if it came up anyway, the start stops it.
+    func test_a_quit_while_the_mic_comes_up_leaves_it_off() async {
+        for opensAnyway in [false, true] {
+            let bringUp = HeldBringUp(opensDespiteCancel: opensAnyway)
+            let teardowns = Counter()
+            let (controller, live) = makeController(requestMicAccess: { true },
+                                                    startRecorder: bringUp.run,
+                                                    stopRecorder: { teardowns.count += 1 })
+
+            let press = Task { @MainActor in await controller.toggle(action: .dictateEnglish) }
+            guard await eventually({ bringUp.isWaiting }) else {
+                bringUp.finish()
+                await press.value
+                return XCTFail("setup: the start never reached the microphone bring-up")
+            }
+            controller.beginShutdown()
+            XCTAssertEqual(bringUp.tokens.first?.isCancelled, true,
+                           "the quit reaches into the bring-up, before its first await")
+
+            bringUp.finish()
+            await press.value
+            XCTAssertEqual(teardowns.count, bringUp.opened,
+                           "opensAnyway=\(opensAnyway): every mic that came up is stopped again")
+            XCTAssertEqual(controller.state, .idle)
+            XCTAssertFalse(live.isRunning, "no live transcriber calls into the service the quit shuts down")
+            // The quit's own cancel follows and finds nothing to do.
+            await controller.cancelInFlight()
+            XCTAssertEqual(teardowns.count, bringUp.opened)
+        }
+    }
+
+    /// A stop whose recorder teardown is still running when the quit begins
+    /// resumes before the quit's own cancel, which waits behind the
+    /// recording session's. It used to go on to a final pass that
+    /// `transcription.shutdown()` then cut short; it now skips that pass and
+    /// the paste, and saves the clip to History without text, as the cut-short
+    /// pass always did (#437).
+    func test_a_stop_that_resumes_after_the_quit_began_runs_no_final_pass() async {
+        let teardown = HeldTeardown()
+        let (controller, live) = makeController(stopRecorder: teardown.run)
+        controller.beginRecordingForTesting(.dictateEnglish,
+                                            samples: [Float](repeating: 0.05, count: 16_000))
+        var states: [DictationController.State] = []
+        let observation = controller.$state.sink { states.append($0) }
+        defer { observation.cancel() }
+
+        let stop = Task { @MainActor in await controller.toggle(action: .dictateEnglish) }
+        guard await eventually({ teardown.isRunning }) else {
+            teardown.finish()
+            await stop.value
+            return XCTFail("setup: the stop never reached the recorder teardown")
+        }
+        controller.beginShutdown()
+        teardown.finish()
+        await stop.value
+
+        XCTAssertFalse(states.contains(.transcribing(.dictateEnglish)),
+                       "no final pass once the quit has begun")
+        XCTAssertEqual(controller.state, .idle, "the stop ended the dictation itself")
+        XCTAssertFalse(live.isRunning)
+        let transcribed = await stub.transcribeCalls.count
+        XCTAssertEqual(transcribed, 0)
+        XCTAssertEqual(store.recordings.count, 1, "the clip the user stopped is still saved")
+        XCTAssertEqual(store.recordings.first?.fullText, "", "without text: there was no final pass")
+        XCTAssertEqual(store.recordings.first?.source, .microphone)
+        // The quit's cancel then finds nothing left to do.
+        XCTAssertFalse(controller.isInFlight)
+        await controller.cancelInFlight()
+        XCTAssertEqual(controller.state, .idle)
+    }
+
+    /// With no meeting recording, the quit's `session.cancelAll()` returns at
+    /// once, so the quit's dictation cancel usually arrives while a stop the
+    /// user just made is still tearing the recorder down. It must leave the
+    /// dictation to that stop, which saves the clip (dropping the capture
+    /// there would throw the clip away), and it must wait for that save:
+    /// the quit exits soon after its cancel returns (#437 review).
+    func test_the_quit_cancel_during_a_stop_waits_for_the_stop_to_save_the_clip() async {
+        let teardown = HeldTeardown()
+        let (controller, live) = makeController(stopRecorder: teardown.run)
+        controller.beginRecordingForTesting(.dictateHebrew,
+                                            samples: [Float](repeating: 0.05, count: 16_000))
+
+        let stop = Task { @MainActor in await controller.toggle(action: .dictateHebrew) }
+        guard await eventually({ teardown.isRunning }) else {
+            teardown.finish()
+            await stop.value
+            return XCTFail("setup: the stop never reached the recorder teardown")
+        }
+        controller.beginShutdown()
+        XCTAssertFalse(controller.isInFlight,
+                       "nothing left for a sleep or lock cancel to stop: the stop pastes nothing")
+
+        let quitReturned = Flag()
+        let quit = Task { @MainActor in
+            await controller.cancelInFlight()
+            quitReturned.isSet = true
+        }
+        // It cannot return before the teardown is released; this only gives
+        // a wrong implementation the time to show it.
+        let returnedEarly = await eventually({ quitReturned.isSet }, timeout: 0.3)
+        XCTAssertFalse(returnedEarly, "the quit's cancel waits for the stop")
+        XCTAssertFalse(live.isRunning, "the stop stopped the live transcriber before its teardown")
+        XCTAssertTrue(store.recordings.isEmpty, "setup: nothing saved yet")
+
+        teardown.finish()
+        await quit.value
+        XCTAssertEqual(store.recordings.count, 1,
+                       "the clip the user stopped is saved by the time the quit's cancel returns")
+        XCTAssertEqual(store.recordings.first?.fullText, "")
+        await stop.value
+        XCTAssertEqual(controller.state, .idle)
+        let transcribed = await stub.transcribeCalls.count
+        XCTAssertEqual(transcribed, 0, "no final pass")
+    }
+
+    /// The sleep and lock guards cancel the dictation before they stop a
+    /// meeting recording, which can take seconds, and only then await the
+    /// dictation's microphone teardown. That relies on
+    /// `beginCancelInFlight()` doing everything to the dictation before it
+    /// returns, and on the teardown running without being awaited: held
+    /// until after the meeting stop, it would keep the microphone open and
+    /// every press ignored for as long as that stop takes.
+    func test_begin_cancel_acts_on_the_dictation_before_it_returns() async {
+        // A capture: dropped by the time it returns, teardown in its task.
+        let teardown = HeldTeardown()
+        let (controller, live) = makeController(stopRecorder: teardown.run)
+        controller.beginRecordingForTesting(.dictateEnglish)
+        let teardownTask = controller.beginCancelInFlight()
+        XCTAssertEqual(controller.state, .idle, "dropped before beginCancelInFlight returns")
+        XCTAssertFalse(live.isRunning)
+        XCTAssertNotNil(teardownTask, "the microphone teardown is left to the task")
+        // Nothing awaits the task here, as a guard stopping a meeting
+        // recording does not yet: the microphone goes off all the same.
+        guard await eventually({ teardown.isRunning }) else {
+            teardown.finish()
+            await teardownTask?.value
+            return XCTFail("the microphone teardown waited for its task to be awaited")
+        }
+        XCTAssertEqual(controller.pressOutcome(for: .dictateEnglish), .ignore,
+                       "no new dictation while that teardown runs")
+        teardown.finish()
+        await teardownTask?.value
+        XCTAssertEqual(controller.pressOutcome(for: .dictateEnglish), .start)
+
+        // A start: abandoned by the time it returns, nothing to wait for.
+        let bringUp = HeldBringUp()
+        let (starting, _) = makeController(requestMicAccess: { true },
+                                           startRecorder: bringUp.run,
+                                           stopRecorder: {})
+        let press = Task { @MainActor in await starting.toggle(action: .dictateEnglish) }
+        guard await eventually({ bringUp.isWaiting }) else {
+            bringUp.finish()
+            await press.value
+            return XCTFail("setup: the start never reached the microphone bring-up")
+        }
+        XCTAssertNil(starting.beginCancelInFlight())
+        XCTAssertEqual(bringUp.tokens.first?.isCancelled, true, "abandoned before it returns")
+        bringUp.finish()
+        await press.value
+        XCTAssertEqual(bringUp.opened, 0)
+    }
+
     /// The TranscriptionService must forward `shutdown` to the engine. This
     /// is the fix path for the on-quit `ggml_abort` crash documented in the
     /// AppDelegate — without it, libc++ destroys the metal-device vector at
@@ -319,4 +685,72 @@ private final class HeldTeardown {
 @MainActor
 private final class Flag {
     var isSet = false
+}
+
+@MainActor
+private final class Counter {
+    var count = 0
+}
+
+/// A microphone bring-up that does not return until the test says so. Like
+/// `MicrophoneRecorder.start(cancellation:)`, it throws
+/// `CaptureStartCancellation.Cancelled` instead of opening capture when its
+/// token was tripped meanwhile — unless `opensDespiteCancel`, which stands
+/// for a cancel that arrived after the real bring-up's last check.
+@MainActor
+private final class HeldBringUp {
+    /// Every token a start handed over, in order.
+    private(set) var tokens: [CaptureStartCancellation] = []
+    /// How many bring-ups opened capture.
+    private(set) var opened = 0
+    /// Thrown instead of opening capture, once released: a bring-up that
+    /// fails on its own.
+    var failure: Error?
+    private let opensDespiteCancel: Bool
+    private var released = false
+    private var release: CheckedContinuation<Void, Never>?
+
+    init(opensDespiteCancel: Bool = false) {
+        self.opensDespiteCancel = opensDespiteCancel
+    }
+
+    /// A bring-up is parked, waiting for `finish()`.
+    var isWaiting: Bool { release != nil }
+
+    func run(_ token: CaptureStartCancellation) async throws {
+        tokens.append(token)
+        if !released {
+            await withCheckedContinuation { release = $0 }
+        }
+        if token.isCancelled, !opensDespiteCancel { throw CaptureStartCancellation.Cancelled() }
+        if let failure { throw failure }
+        opened += 1
+    }
+
+    /// Lets every bring-up through from now on, including the parked one.
+    func finish() {
+        released = true
+        release?.resume()
+        release = nil
+    }
+}
+
+/// A microphone permission request that waits for the test's answer.
+@MainActor
+private final class HeldAccess {
+    private(set) var isWaiting = false
+    private var given: Bool?
+    private var waiter: CheckedContinuation<Bool, Never>?
+
+    func run() async -> Bool {
+        isWaiting = true
+        if let given { return given }
+        return await withCheckedContinuation { waiter = $0 }
+    }
+
+    func answer(_ granted: Bool) {
+        given = granted
+        waiter?.resume(returning: granted)
+        waiter = nil
+    }
 }
