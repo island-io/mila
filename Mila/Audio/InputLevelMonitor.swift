@@ -63,7 +63,13 @@ final class InputLevelMonitor: ObservableObject {
                 self.meter.level = lvl
             }
         }
-        let built: AVAudioEngine? = await Task.detached(priority: .utility) {
+        // On a thread of its own, not the cooperative pool: every call here
+        // can block on the CoreAudio HAL queue, for good on a wedged Bluetooth
+        // device, and a pool thread parked there is one fewer for the rest of
+        // the app (#436, see `BlockingWork`).
+        let built: AVAudioEngine? = await BlockingWork.run(
+            named: Self.bringUpThreadName, qualityOfService: .utility
+        ) { () -> AVAudioEngine? in
             let engine = AVAudioEngine()
             let input = engine.inputNode
             if let device = AudioDeviceManager.preferredInputDevice(preferredUID: preferredUID) {
@@ -96,7 +102,7 @@ final class InputLevelMonitor: ObservableObject {
                 input.removeTap(onBus: 0)
                 return nil
             }
-        }.value
+        }
         guard let built else {
             if generation == myGeneration { self.meter.level = 0 }
             return
@@ -122,12 +128,17 @@ final class InputLevelMonitor: ObservableObject {
         await Self.teardown(toTeardown)
     }
 
+    /// Same reasoning as the bring-up: `removeTap` and `stop()` can block on
+    /// the HAL queue, so they get a thread of their own.
     private static func teardown(_ engine: AVAudioEngine) async {
-        await Task.detached(priority: .utility) {
+        await BlockingWork.run(named: teardownThreadName, qualityOfService: .utility) {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
-        }.value
+        }
     }
+
+    nonisolated static let bringUpThreadName = "io.island.mila.level-meter.bring-up"
+    nonisolated static let teardownThreadName = "io.island.mila.level-meter.teardown"
 
     /// Tear down and bring up against whatever `preferredUID` is currently
     /// set to. Used when the user changes the input device on the home

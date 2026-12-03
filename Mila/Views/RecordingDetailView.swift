@@ -657,6 +657,8 @@ struct RecordingDetailView: View {
                             // playback), so each one may only do O(1) work.
                             let rowMenu = RowMenuContext(
                                 canTrim: canEditTranscript,
+                                canSplit: canSplit,
+                                firstID: recording.segments.first?.id,
                                 lastID: recording.segments.last?.id,
                                 lineCount: recording.segments.count,
                                 selectionCount: selection.ids.count)
@@ -827,6 +829,11 @@ struct RecordingDetailView: View {
             /// Remove every line after this one and cut the audio at
             /// `audioCut` (nil when this file's audio cannot be trimmed).
             case endHere(TranscriptSegment.ID, audioCut: Double?)
+            /// Move this line and every line after it into a new recording
+            /// whose audio starts at `newStart`; this recording's audio is
+            /// cut at `audioCut`. The two differ only when the lines on
+            /// either side overlap (`TranscriptTrim.splitPoint`).
+            case split(TranscriptSegment.ID, audioCut: Double, newStart: Double)
         }
         let kind: Kind
         /// How many lines the edit removes.
@@ -839,6 +846,8 @@ struct RecordingDetailView: View {
                 return lineCount == 1 ? "Delete this line?" : "Delete \(lineCount) lines?"
             case .endHere:
                 return "End the conversation here?"
+            case .split:
+                return "Split the conversation here?"
             }
         }
 
@@ -846,6 +855,7 @@ struct RecordingDetailView: View {
             switch kind {
             case .delete: return "Delete"
             case .endHere: return "End Here"
+            case .split: return "Split"
             }
         }
     }
@@ -865,10 +875,27 @@ struct RecordingDetailView: View {
             && store.canEditTranscriptNow(recording)
     }
 
+    /// Whether "Split Conversation Here" is offered: an editable transcript,
+    /// audio in a format this build can cut, and NOT a recording in Recently
+    /// Deleted — the second part is a new live recording, so splitting a
+    /// trashed one would bring what the user deleted back. The store refuses
+    /// it too.
+    ///
+    /// Format only, no file check: this is read on every render (≈30 Hz
+    /// during playback), and a stat per render on a network-mounted library
+    /// would stall the main thread. `requestSplit` checks the file is there.
+    private var canSplit: Bool {
+        canEditTranscript && !recording.isTrashed
+            && AudioTrimmer.supports(store.audioURL(for: recording))
+    }
+
     /// Everything a row's context menu needs that is the same for every row,
     /// resolved once per render.
     struct RowMenuContext {
         let canTrim: Bool
+        /// See `canSplit`.
+        let canSplit: Bool
+        let firstID: TranscriptSegment.ID?
         let lastID: TranscriptSegment.ID?
         let lineCount: Int
         let selectionCount: Int
@@ -911,6 +938,8 @@ struct RecordingDetailView: View {
         // any other line acts on itself (`deletionTarget`).
         let count = selection.contains(segmentID) ? context.selectionCount : 1
         let deleteLabel: String = count > 1 ? "Delete \(count) Segments" : "Delete Segment"
+        Button("Split Conversation Here") { requestSplit(at: segmentID) }
+            .disabled(!context.canSplit || segmentID == context.firstID)
         Button("End Conversation Here") { requestEndConversation(after: segmentID) }
             .disabled(!context.canTrim || segmentID == context.lastID)
         Button(deleteLabel) {
@@ -958,6 +987,20 @@ struct RecordingDetailView: View {
                                             lineCount: removed)
     }
 
+    private func requestSplit(at segmentID: TranscriptSegment.ID) {
+        let moved = TranscriptTrim.linesMoved(from: segmentID, in: recording.segments)
+        // `canSplit` checks the format only; the file itself is checked here,
+        // once per click rather than once per render.
+        guard canSplit, moved > 0, store.canTrimAudio(for: recording),
+              let point = TranscriptTrim.splitPoint(at: segmentID, in: recording.segments) else {
+            NSSound.beep()
+            return
+        }
+        pendingTrim = PendingTranscriptEdit(kind: .split(segmentID, audioCut: point.cut,
+                                                         newStart: point.newStart),
+                                            lineCount: moved)
+    }
+
     /// Whether a trim should regenerate the AI summary + action items: only
     /// when there is one to replace and the user has summaries on. Otherwise
     /// the confirmation says the summary is left as it is.
@@ -980,6 +1023,9 @@ struct RecordingDetailView: View {
             } else {
                 parts.append("\(lines) removed. This recording's audio can't be trimmed, so it is kept in full.")
             }
+        case .split(_, let cut, let newStart):
+            let lines = edit.lineCount == 1 ? "This line moves" : "This line and the \(edit.lineCount - 1) after it move"
+            parts.append("\(lines) into a new recording, \"\(Recording.nextPartTitle(after: recording.title))\", with its own audio from \(formatDuration(newStart)) on. This recording keeps everything before it, and its audio is cut at \(formatDuration(cut)).")
         }
         if hasOverviewToCopy {
             parts.append(trimRegeneratesOverview
@@ -1011,6 +1057,19 @@ struct RecordingDetailView: View {
                 guard let result = await store.endConversation(afterSegment: segmentID,
                                                                recordingID: recordingID) else { return }
                 if regenerate { summarizer.regenerate(result.recording) }
+            }
+        case .split(let segmentID, _, _):
+            selection = TranscriptSelection()
+            let summarizeNew = llmSettings.isConfigured && llmSettings.summaryEnabled
+            Task { @MainActor in
+                guard let result = await store.splitConversation(atSegment: segmentID,
+                                                                 recordingID: recordingID) else { return }
+                if regenerate { summarizer.regenerate(result.original) }
+                // The second part never had a summary of its own; give it one
+                // when the user has summaries on.
+                if summarizeNew {
+                    summarizer.regenerate(result.newRecording)
+                }
             }
         }
     }

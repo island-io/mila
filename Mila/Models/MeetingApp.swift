@@ -10,6 +10,7 @@ enum MeetingApp: String, CaseIterable {
     case zoom
     case teams
     case googleMeet
+    case slack
 
     struct Info {
         let displayName: String
@@ -70,6 +71,29 @@ enum MeetingApp: String, CaseIterable {
                 // which persists no app identity at all.
                 bundleIDPrefixes: ["meet.google.com"],
                 matchSubstring: "meet.google.com"
+            )
+        case .slack:
+            return Info(
+                // "Slack", not "Slack Huddle": the bundle ID below badges
+                // every capture of the Slack app, and an app-audio capture
+                // of Slack is often not a huddle (a clip, a video message).
+                // The live detector's own entry keeps "Slack Huddle", which
+                // names what it prompts for.
+                displayName: "Slack",
+                badgeColor: Color(red: 0.290, green: 0.082, blue: 0.294), // #4A154B
+                // The desktop app; its Electron helpers share the prefix.
+                bundleIDPrefixes: ["com.tinyspeck.slackmacgap"],
+                // Deliberately not the bare "slack", for the same reason
+                // Teams is "microsoft teams" and not "teams": the title
+                // fallback runs on every meeting recording that saved no
+                // app identity (every one started from the meeting prompt
+                // or the Record button), and "slack" is an everyday word in
+                // meeting titles ("Slack bot rollout", "cut some slack") —
+                // each would be badged a Slack recording. The cost is that a
+                // legacy row whose only signal is the app name "Slack" (a
+                // capture saved before `appBundleID` existed) gets the
+                // generic icon instead, which it always had.
+                matchSubstring: "slack huddle"
             )
         }
     }
