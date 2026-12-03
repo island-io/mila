@@ -411,7 +411,7 @@ final class DictationController: ObservableObject {
     /// control, and presses meet its `isStarting` guard until it returns.
     /// This mirrors `QuickActionsController.abandonStartingRecording` (#321).
     func cancelInFlight() async {
-        await beginCancelInFlight()?()
+        await beginCancelInFlight()?.value
     }
 
     /// `cancelInFlight()` split at its first await, for the sleep and lock
@@ -419,15 +419,16 @@ final class DictationController: ObservableObject {
     /// wait delay this: everything the cancel does to the dictation happens
     /// before this returns, synchronously (#437).
     ///
-    /// What is left is returned, not started: the recorder's teardown, or
-    /// the quit's wait for a stop (nil when there is nothing to wait for).
-    /// The caller MUST call it exactly once — until it has run, presses are
-    /// ignored — and calls it when it is ready to wait. The guards call it
-    /// after stopping a meeting recording, so the two audio engines are not
-    /// torn down at the same time as the meeting's audio is flushed to disk.
-    /// The dictation's audio is already discarded by then; only the
-    /// microphone stays open a little longer, as it did before #437.
-    func beginCancelInFlight() -> (@MainActor () async -> Void)? {
+    /// The returned task is what is left, already running: the recorder's
+    /// teardown, or the quit's wait for a stop (nil when there is nothing to
+    /// wait for). Awaiting it is up to the caller. It starts at once on
+    /// purpose. The teardown runs off the main actor, so it does not hold up
+    /// a meeting stop the guard runs meanwhile; held back until after that
+    /// stop, it would keep the microphone open, and every press ignored, for
+    /// as long as the meeting's live drain takes, past the
+    /// `recorderTeardownDeadline` that bounds that wait (#437 review).
+    @discardableResult
+    func beginCancelInFlight() -> Task<Void, Never>? {
         if isShuttingDown && isStopping {
             // The quit's cancel, while a stop the user made is still tearing
             // the recorder down. That stop has already stopped the live
@@ -440,7 +441,7 @@ final class DictationController: ObservableObject {
             // is saved; the stop's teardown wait is bounded by
             // `recorderTeardownDeadline`, so this is too.
             dictationLog.log("dictation quit during a stop: waiting for the stop to save the clip without a final pass")
-            return { [self] in await stopSettled() }
+            return Task { @MainActor [self] in await stopSettled() }
         }
         // A second cancel (the lid close's sleep after its lock) finds the
         // start already abandoned, and `.none`.
@@ -460,10 +461,10 @@ final class DictationController: ObservableObject {
             // its own teardown sees this cancel when it resumes.
             cancelGeneration += 1
             // Counted before `.idle` lets a press through, and released only
-            // by the returned teardown, which always runs to the end.
+            // by the teardown task, which always runs to the end.
             cancelsTearingDown += 1
             dropCapture()
-            return { [self] in
+            return Task { @MainActor [self] in
                 await stopRecorder(for: "cancel")
                 cancelsTearingDown -= 1
             }
@@ -782,7 +783,11 @@ final class DictationController: ObservableObject {
                 // (#437).
                 let captured = samples
                 dropCapture()
-                dictationLog.log("dictation stop resumed after Mila began quitting: saved without a final pass")
+                if captured.isEmpty {
+                    dictationLog.log("dictation stop resumed after Mila began quitting: no audio to save")
+                } else {
+                    dictationLog.log("dictation stop resumed after Mila began quitting: saving the clip without a final pass")
+                }
                 await persistDictation(samples: captured, text: "", action: action)
             }
             return
