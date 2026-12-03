@@ -89,10 +89,12 @@ final class BlockingWorkTests: XCTestCase {
         XCTAssertEqual(blocked.withLock { $0 }, count,
                        "every body should be blocked on a thread of its own at the same time")
 
+        // Generous for a loaded runner, and still far below the 30 s the
+        // broken pattern would make the probe wait (until the gate times out).
         let probeStart = Date()
         let value = await Task.detached(priority: .userInitiated) { 1 + 1 }.value
         XCTAssertEqual(value, 2)
-        XCTAssertLessThan(Date().timeIntervalSince(probeStart), 1.0,
+        XCTAssertLessThan(Date().timeIntervalSince(probeStart), 10.0,
                           "an unrelated task must not queue behind the wedged bodies")
 
         for _ in 0..<count { gate.signal() }

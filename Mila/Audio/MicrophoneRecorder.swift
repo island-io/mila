@@ -414,7 +414,9 @@ final class MicrophoneRecorder: ObservableObject {
         // (defensive — `stop()` should have done this, but a partially-started
         // session that threw mid-way could leak engine/tap state). Cheap, so
         // on the main actor — except the engine itself, whose teardown can
-        // block on the HAL queue (see `OpenCapture.shutDown`).
+        // block on the HAL queue (see `OpenCapture.shutDown`). Not waited
+        // for: this sits outside the bring-up timeout, so a wedged leftover
+        // must not be able to hang the start with no error.
         watchdogTask?.cancel()
         watchdogTask = nil
         if let observer = configChangeObserver {
@@ -424,7 +426,7 @@ final class MicrophoneRecorder: ObservableObject {
         configurationChangeSource = nil
         if let existing = openCapture {
             openCapture = nil
-            await existing.shutDown()
+            existing.shutDownWithoutWaiting()
         }
         audioContinuation.finish()
 
@@ -687,6 +689,15 @@ final class MicrophoneRecorder: ObservableObject {
             // notification handler: both `removeTap` and `stop()` can block
             // on the CoreAudio HAL queue.
             await old.shutDown()
+            // That can take as long as the device stays wedged, and `stop()`
+            // — or a whole stop → start cycle — is free to run meanwhile.
+            // Bringing up an engine now would feed `audioContinuation`,
+            // `gain` and `stats`, which by then may belong to the NEXT
+            // recording, until the orphan check below caught it.
+            guard isRunning, captureEpoch == epoch else {
+                micLog.log("mic rebuild #\(attempt, privacy: .public) abandoned: its session ended while the old engine was shutting down")
+                return
+            }
         }
 
         if let override = bringUpOverride {
@@ -844,7 +855,7 @@ final class MicrophoneRecorder: ObservableObject {
                                    shutDownNow)
         }
 
-        /// `shutDown()` for a caller that has nothing left to do after it.
+        /// `shutDown()` for a caller that must not wait for it.
         func shutDownWithoutWaiting() {
             BlockingWork.onDedicatedThread(named: MicrophoneRecorder.teardownThreadName,
                                            qualityOfService: .userInitiated,

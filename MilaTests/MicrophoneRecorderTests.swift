@@ -483,6 +483,42 @@ final class MicrophoneTeardownThreadTests: XCTestCase {
         assertOnTheTeardownThread(sites.withLock { $0 })
     }
 
+    /// A rebuild waits for the old engine's teardown before bringing up a new
+    /// one, and on a wedged device that wait lasts as long as the wedge. A
+    /// recording stopped meanwhile must not get a fresh engine afterwards:
+    /// its tap would feed whichever session owns the stream by then.
+    func test_a_rebuild_whose_session_ends_during_the_old_teardown_brings_nothing_up() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let teardowns = OSAllocatedUnfairLock(initialState: 0)
+        let bringUps = OSAllocatedUnfairLock(initialState: 0)
+        let mic = makeRecorder {
+            // Only the first teardown — the rebuild's, of the capture start()
+            // opened — wedges. Bounded so a failing test cannot leak it.
+            let n = teardowns.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if n == 1 { _ = gate.wait(timeout: .now() + 30) }
+        }
+        mic.bringUpOverride = { bringUps.withLock { $0 += 1 } }
+        mic.captureStallTimeout = 0.2
+        mic.watchdogInterval = 0.05
+        try await mic.start()
+        XCTAssertEqual(bringUps.withLock { $0 }, 1)
+
+        await waitUntil { teardowns.withLock { $0 } == 1 }
+        XCTAssertEqual(teardowns.withLock { $0 }, 1, "expected the watchdog's rebuild to be shutting the old capture down")
+        // Returns at once: the rebuild has already taken the open capture.
+        await mic.stop()
+        gate.signal()
+
+        // Give the rebuild every chance to (wrongly) bring an engine up.
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(bringUps.withLock { $0 }, 1,
+                       "a rebuild whose session ended during the old teardown must not bring a new engine up")
+        XCTAssertFalse(mic.isRunning)
+    }
+
     /// The failure #436 describes, end to end: twice as many recorders as the
     /// pool has threads, each stuck in a wedged teardown at once. Every
     /// `stop()` has already done its own bookkeeping (so a caller that bounds
@@ -515,10 +551,12 @@ final class MicrophoneTeardownThreadTests: XCTestCase {
         XCTAssertTrue(mics.allSatisfy { !$0.isRunning },
                       "stop() must finish its bookkeeping before it waits for the device")
 
+        // Generous for a loaded runner, and still far below the 30 s the
+        // broken pattern would make the probe wait (until the gate times out).
         let probeStart = Date()
         let value = await Task.detached(priority: .userInitiated) { 1 + 1 }.value
         XCTAssertEqual(value, 2)
-        XCTAssertLessThan(Date().timeIntervalSince(probeStart), 1.0,
+        XCTAssertLessThan(Date().timeIntervalSince(probeStart), 10.0,
                           "unrelated async work must not queue behind wedged microphone teardowns")
 
         for _ in 0..<count { gate.signal() }

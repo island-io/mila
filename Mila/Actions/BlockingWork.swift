@@ -86,11 +86,12 @@ import Foundation
 /// `MicrophoneRecorder` and `InputLevelMonitor` run their `AVAudioEngine`
 /// bring-up and teardown here (#436). Each recorder runs one of those at a
 /// time, so the live count is a handful. A device wedged on the HAL queue
-/// keeps its thread for as long as it stays wedged, and every retry the user
-/// makes (a Record click, a dictation press) adds one — human-paced, so tens
-/// at the very worst. On the cooperative pool the same retries cost one of
-/// ~one-per-core threads each, and a handful of them stalled every async path
-/// in the app.
+/// keeps its thread for as long as it stays wedged, and every retry while it
+/// does adds one: a Record click, a dictation press, or a restart of the
+/// Settings → Audio level meter (switching the input, reopening the pane, a
+/// recording ending). All of those are human-paced, so tens at the very
+/// worst. On the cooperative pool the same retries cost one of ~one-per-core
+/// threads each, and a handful of them stalled every async path in the app.
 ///
 /// **Do not add a cap here.** A limit on thread creation inside this type would
 /// re-queue blocked work behind a bound — which is precisely the failure this
