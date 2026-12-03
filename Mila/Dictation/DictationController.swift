@@ -398,26 +398,52 @@ final class DictationController: ObservableObject {
     /// control, and presses meet its `isStarting` guard until it returns.
     /// This mirrors `QuickActionsController.abandonStartingRecording` (#321).
     func cancelInFlight() async {
+        await beginCancelInFlight()?.value
+    }
+
+    /// `cancelInFlight()` split at its first await, for the sleep and lock
+    /// guards, which also stop a meeting recording and must not let that
+    /// wait delay this: everything the cancel does to the dictation happens
+    /// before this returns, synchronously. The returned task is only the
+    /// wait for the recorder's teardown (nil when there is none), for the
+    /// caller to await once its other work is under way (#437).
+    @discardableResult
+    func beginCancelInFlight() -> Task<Void, Never>? {
         // A second cancel (the lid close's sleep after its lock) finds the
         // start already abandoned, and `.none`.
         switch Self.cancelEffect(for: state, isStarting: hasStartToAbandon) {
         case .none:
-            return
+            return nil
         case .abandonStart:
             startCancellation?.cancel()
             dictationLog.log("dictation start in flight will be abandoned: it has not opened capture yet")
+            return nil
         case .suppressPaste:
             cancelGeneration += 1
             dictationLog.log("dictation cancelled during its final pass: its text will not be pasted")
+            return nil
+        case .dropCapture where isShuttingDown && isStopping:
+            // The quit's cancel, while a stop the user made is still tearing
+            // the recorder down. That stop has already stopped the live
+            // transcriber, and when it resumes it sees the quit, skips the
+            // final pass and the paste, and saves the clip without text (see
+            // `stopAndTranscribe`). Dropping the capture here would throw
+            // that clip away, and a second recorder stop would return at once
+            // anyway: the first one already took the recorder down.
+            dictationLog.log("dictation quit during a stop: the stop saves the clip without a final pass")
+            return nil
         case .dropCapture:
             // Bumped before the first await, so a stop already waiting for
             // its own teardown sees this cancel when it resumes.
             cancelGeneration += 1
-            // Counted before `.idle` lets a press through.
+            // Counted before `.idle` lets a press through, and released only
+            // by the teardown task, which always runs to the end.
             cancelsTearingDown += 1
             dropCapture()
-            await stopRecorder(for: "cancel")
-            cancelsTearingDown -= 1
+            return Task { @MainActor [self] in
+                await stopRecorder(for: "cancel")
+                cancelsTearingDown -= 1
+            }
         }
     }
 
@@ -706,15 +732,14 @@ final class DictationController: ObservableObject {
             isStopping = false
             if let hold { transcription.endLocalModelHold(hold) }
             if generation == cancelGeneration {
-                // Mila began quitting during the teardown, and the quit's
-                // cancel has not reached this dictation yet (it waits behind
-                // the recording session's). Skip the final pass, which would
-                // only run into `transcription.shutdown()`, and the paste. But
-                // keep the clip: the user stopped this dictation, and it was
-                // always saved to History when the quit cut its pass short,
-                // with no text. It is saved the same way here, before any
-                // await, after `dropCapture()` has set `.idle` for the quit's
-                // cancel to find (#437).
+                // Mila began quitting during the teardown. The quit's cancel
+                // has either not run yet (it waits behind the recording
+                // session's) or left this dictation to this stop (see
+                // `cancelInFlight`). Skip the final pass, which would only run
+                // into `transcription.shutdown()`, and the paste. But keep the
+                // clip: the user stopped this dictation. It is saved without
+                // text, as a pass the quit cut short saved it, before any
+                // await and after `dropCapture()` has set `.idle` (#437).
                 let captured = samples
                 dropCapture()
                 dictationLog.log("dictation stop resumed after Mila began quitting: saved without a final pass")

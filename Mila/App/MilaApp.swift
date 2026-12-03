@@ -2912,6 +2912,8 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// The body of `handleWillSleep`. Internal so tests can drive the guard
     /// without posting a real sleep notification.
     func pauseForSleep() async {
+        let dictationTeardown = beginDictationCancel(
+            "Sleep guard: cancelling dictation before system sleeps")
         if let actions {
             if actions.isStartingRecording {
                 print("Sleep guard: abandoning the recording that is still starting")
@@ -2921,14 +2923,23 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                 await actions.stopBecauseOfSleep()
             }
         }
-        // A dictation still starting reads `.idle`, so the guard asks
-        // `isInFlight`, not the state (#437). `.transcribing` counts too: the
-        // pass cannot be stopped, but its paste must be (see
-        // `DictationController.cancelInFlight`).
-        if let dictation, dictation.isInFlight {
-            print("Sleep guard: cancelling dictation before system sleeps")
-            await dictation.cancelInFlight()
-        }
+        await dictationTeardown?.value
+    }
+
+    /// The dictation half of the sleep and lock guards, done FIRST and
+    /// without waiting: stopping a meeting recording can take seconds, and a
+    /// dictation cancelled only after that could open its microphone or
+    /// paste into the lock screen meanwhile (#437). Everything the cancel
+    /// does to the dictation happens before this returns; the task it hands
+    /// back is the microphone teardown, for the guard to await last.
+    ///
+    /// A dictation still starting reads `.idle`, so this asks `isInFlight`,
+    /// not the state. `.transcribing` counts too: the pass cannot be
+    /// stopped, but its paste must be (see `DictationController.cancelInFlight`).
+    private func beginDictationCancel(_ message: String) -> Task<Void, Never>? {
+        guard let dictation, dictation.isInFlight else { return nil }
+        print(message)
+        return dictation.beginCancelInFlight()
     }
 
     /// System woke. Nudge the controller so its `sleepInterruption`
@@ -2960,9 +2971,14 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     ///
     /// Internal so tests can drive the guard without a real screen lock.
     func pauseForScreenLock(reason: String) async {
-        // No `guard let actions` here: that used to return before the
-        // dictation branch, so a lock with no quick-actions controller wired
-        // never cancelled a dictation (#437).
+        // The dictation first: see `beginDictationCancel`. A final pass
+        // still running when the screen locks would otherwise paste into the
+        // lock screen once it finishes.
+        let dictationTeardown = beginDictationCancel(
+            "Screen-lock guard: cancelling active dictation (\(reason))")
+        // `if let`, not a `guard let actions` at the top: that used to skip
+        // the dictation, so a lock with no quick-actions controller wired
+        // never cancelled one (#437).
         if let actions {
             if actions.isStartingRecording {
                 print("Screen-lock guard: abandoning the recording that is still starting (\(reason))")
@@ -2972,14 +2988,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                 await actions.stopRecording()
             }
         }
-        // A dictation still starting reads `.idle`, so ask `isInFlight`
-        // (#437). `.transcribing` counts too: a pass still running when the
-        // screen locks would otherwise paste into the lock screen once it
-        // finishes.
-        if let dictation, dictation.isInFlight {
-            print("Screen-lock guard: cancelling active dictation (\(reason))")
-            await dictation.cancelInFlight()
-        }
+        await dictationTeardown?.value
     }
 
     private func gracefulShutdown() async {
@@ -3000,8 +3009,10 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         // `beginShutdown()` above tripped its bring-up, so the mic does not
         // come on. If it came up anyway, the start begins stopping it, and
         // the exit is the backstop when that teardown has not returned by
-        // then. A stop that resumes in the `cancelAll` above saves its clip
-        // without a final pass, and this then finds `.idle` (#437).
+        // then. A stop still tearing the recorder down is left to finish:
+        // when it resumes it saves its clip without a final pass, whether
+        // that is before this cancel (which then finds `.idle`) or after it
+        // (#437).
         await dictation?.cancelInFlight()
         // Tear down the URLSession <-> ModelManager retain cycle and cancel
         // in-flight downloads.

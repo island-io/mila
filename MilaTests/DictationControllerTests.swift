@@ -549,6 +549,74 @@ final class DictationControllerTests: XCTestCase {
         XCTAssertEqual(controller.state, .idle)
     }
 
+    /// With no meeting recording, the quit's `session.cancelAll()` returns at
+    /// once, so the quit's dictation cancel usually arrives while a stop the
+    /// user just made is still tearing the recorder down. It must leave the
+    /// dictation to that stop, which saves the clip; dropping the capture
+    /// there would throw the clip away (#437 review).
+    func test_the_quit_cancel_during_a_stop_leaves_the_clip_to_the_stop() async {
+        let teardown = HeldTeardown()
+        let (controller, live) = makeController(stopRecorder: teardown.run)
+        controller.beginRecordingForTesting(.dictateHebrew,
+                                            samples: [Float](repeating: 0.05, count: 16_000))
+
+        let stop = Task { @MainActor in await controller.toggle(action: .dictateHebrew) }
+        guard await eventually({ teardown.isRunning }) else {
+            teardown.finish()
+            await stop.value
+            return XCTFail("setup: the stop never reached the recorder teardown")
+        }
+        controller.beginShutdown()
+        await controller.cancelInFlight()
+        XCTAssertFalse(teardown.didFinish, "the quit's cancel did not wait for the stop's teardown")
+        XCTAssertFalse(live.isRunning, "the stop stopped the live transcriber before its teardown")
+
+        teardown.finish()
+        await stop.value
+        XCTAssertEqual(controller.state, .idle)
+        let transcribed = await stub.transcribeCalls.count
+        XCTAssertEqual(transcribed, 0, "no final pass")
+        XCTAssertEqual(store.recordings.count, 1, "the clip the user stopped is saved")
+        XCTAssertEqual(store.recordings.first?.fullText, "")
+    }
+
+    /// The sleep and lock guards cancel the dictation before they stop a
+    /// meeting recording, which can take seconds. That relies on
+    /// `beginCancelInFlight()` doing everything to the dictation before it
+    /// returns, with only the microphone teardown left in its task.
+    func test_begin_cancel_acts_on_the_dictation_before_it_returns() async {
+        // A capture: dropped by the time it returns, teardown still to come.
+        let teardown = HeldTeardown()
+        let (controller, live) = makeController(stopRecorder: teardown.run)
+        controller.beginRecordingForTesting(.dictateEnglish)
+        let teardownTask = controller.beginCancelInFlight()
+        XCTAssertEqual(controller.state, .idle, "dropped before beginCancelInFlight returns")
+        XCTAssertFalse(live.isRunning)
+        XCTAssertNotNil(teardownTask, "the microphone teardown is left to the task")
+        XCTAssertEqual(controller.pressOutcome(for: .dictateEnglish), .ignore,
+                       "no new dictation while that teardown runs")
+        teardown.finish()
+        await teardownTask?.value
+        XCTAssertEqual(controller.pressOutcome(for: .dictateEnglish), .start)
+
+        // A start: abandoned by the time it returns, nothing to wait for.
+        let bringUp = HeldBringUp()
+        let (starting, _) = makeController(requestMicAccess: { true },
+                                           startRecorder: bringUp.run,
+                                           stopRecorder: {})
+        let press = Task { @MainActor in await starting.toggle(action: .dictateEnglish) }
+        guard await eventually({ bringUp.isWaiting }) else {
+            bringUp.finish()
+            await press.value
+            return XCTFail("setup: the start never reached the microphone bring-up")
+        }
+        XCTAssertNil(starting.beginCancelInFlight())
+        XCTAssertEqual(bringUp.tokens.first?.isCancelled, true, "abandoned before it returns")
+        bringUp.finish()
+        await press.value
+        XCTAssertEqual(bringUp.opened, 0)
+    }
+
     /// The TranscriptionService must forward `shutdown` to the engine. This
     /// is the fix path for the on-quit `ggml_abort` crash documented in the
     /// AppDelegate — without it, libc++ destroys the metal-device vector at
