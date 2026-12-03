@@ -45,8 +45,9 @@ final class MicrophoneRecorderTests: XCTestCase {
 
     /// Regression: the timeout must fire even when the bring-up stalls in an
     /// await that is NOT cancellation-responsive — which is exactly what the
-    /// real path does (`realBringUp` awaits a detached task's `.value`, and
-    /// the CoreAudio calls inside it can wedge indefinitely).
+    /// real path does (`realBringUp` awaits its dedicated thread through a
+    /// continuation, and the CoreAudio calls on that thread can wedge
+    /// indefinitely).
     ///
     /// The old `withThrowingTaskGroup`-based race could not exit until ALL
     /// children finished: the timeout child threw at the deadline, but the
@@ -60,10 +61,13 @@ final class MicrophoneRecorderTests: XCTestCase {
         let mic = MicrophoneRecorder()
         mic.bringUpTimeout = 0.15
         mic.bringUpOverride = {
-            // A detached task's `.value` ignores the awaiter's cancellation,
-            // and Thread.sleep inside it models a wedged CoreAudio
-            // dispatch_sync (won't return early for anyone).
-            await Task.detached { Thread.sleep(forTimeInterval: 3.0) }.value
+            // The real path's shape: a continuation resumed by a thread of
+            // its own ignores the awaiter's cancellation, and Thread.sleep on
+            // that thread models a wedged CoreAudio dispatch_sync (won't
+            // return early for anyone).
+            await BlockingWork.run(named: MicrophoneRecorder.bringUpThreadName) {
+                Thread.sleep(forTimeInterval: 3.0)
+            }
         }
 
         let started = Date()
@@ -405,6 +409,120 @@ final class MicrophoneWatchdogTests: XCTestCase {
         try await Task.sleep(nanoseconds: 600_000_000)
         XCTAssertEqual(bringUps(), afterStop,
                        "no bring-ups may happen after stop() — the watchdog must be cancelled")
+    }
+}
+
+/// #436: `AVAudioEngine.stop()` can block on the HAL queue for good when a
+/// Bluetooth headset wedges mid-profile-switch. The recorder used to run it
+/// in `Task.detached`, so every retry (a dictation press, a Record click)
+/// parked one more of the cooperative pool's ~one-per-core threads, until
+/// transcription and every other async path in the app stalled.
+///
+/// Driven through `teardownOverride`: on the `bringUpOverride` path a
+/// successful bring-up opens it in place of an engine, and the recorder shuts
+/// it down at the same sites, on the same dedicated thread, as a real one.
+@MainActor
+final class MicrophoneTeardownThreadTests: XCTestCase {
+
+    private typealias Site = BlockingWorkTests.Site
+
+    private func makeRecorder(teardown: @escaping @Sendable () -> Void) -> MicrophoneRecorder {
+        let mic = MicrophoneRecorder()
+        mic.bringUpTimeout = 1.0
+        // Park the watchdog; the rebuild test turns it back on.
+        mic.captureStallTimeout = 3600
+        mic.watchdogInterval = 3600
+        mic.bringUpOverride = {}
+        mic.teardownOverride = teardown
+        return mic
+    }
+
+    private func waitUntil(_ timeout: TimeInterval = 5.0, _ condition: () -> Bool) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline && !condition() {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    private func assertOnTheTeardownThread(_ sites: [Site],
+                                           file: StaticString = #filePath, line: UInt = #line) {
+        for site in sites {
+            XCTAssertEqual(site.threadName, MicrophoneRecorder.teardownThreadName, file: file, line: line)
+            XCTAssertFalse(site.isCooperativePool,
+                           "teardown ran on the cooperative pool: \(site.queueLabel)", file: file, line: line)
+            XCTAssertFalse(site.isMainThread, "teardown ran on the main thread", file: file, line: line)
+        }
+    }
+
+    func test_stop_tears_down_on_its_own_thread_not_the_cooperative_pool() async throws {
+        let sites = OSAllocatedUnfairLock<[Site]>(initialState: [])
+        let mic = makeRecorder { sites.withLock { $0.append(Site.here()) } }
+        try await mic.start()
+        XCTAssertTrue(sites.withLock { $0 }.isEmpty, "nothing may be torn down before stop()")
+
+        await mic.stop()
+        let seen = sites.withLock { $0 }
+        XCTAssertEqual(seen.count, 1, "stop() should shut the open capture down exactly once")
+        assertOnTheTeardownThread(seen)
+    }
+
+    /// The rebuild path tears the OLD engine down before bringing up a new
+    /// one — the third site #436 lists.
+    func test_a_mid_session_rebuild_tears_the_old_capture_down_on_its_own_thread() async throws {
+        let sites = OSAllocatedUnfairLock<[Site]>(initialState: [])
+        let mic = makeRecorder { sites.withLock { $0.append(Site.here()) } }
+        mic.captureStallTimeout = 0.2
+        mic.watchdogInterval = 0.05
+        try await mic.start()
+
+        await waitUntil { mic.restartCount >= 1 && !mic.isRebuilding }
+        XCTAssertGreaterThanOrEqual(mic.restartCount, 1, "expected the watchdog to rebuild a capture that delivers nothing")
+        XCTAssertGreaterThanOrEqual(sites.withLock { $0 }.count, 1,
+                                    "a rebuild must shut the old capture down before replacing it")
+        await mic.stop()
+        assertOnTheTeardownThread(sites.withLock { $0 })
+    }
+
+    /// The failure #436 describes, end to end: twice as many recorders as the
+    /// pool has threads, each stuck in a wedged teardown at once. Every
+    /// `stop()` has already done its own bookkeeping (so a caller that bounds
+    /// the wait — dictation does, #435 — can carry on), and unrelated async
+    /// work still runs at once. With the teardown in `Task.detached`, only
+    /// about one per core would ever have started and the probe would have
+    /// queued behind them. The probe runs at `.userInitiated`, the QoS the
+    /// teardown used to run at: the pool limits its width per QoS bucket, so
+    /// a lower-QoS probe would get a thread even on the broken pattern.
+    func test_wedged_teardowns_do_not_stall_unrelated_async_work() async throws {
+        let count = ProcessInfo.processInfo.activeProcessorCount * 2
+        let gate = DispatchSemaphore(value: 0)
+        let wedged = OSAllocatedUnfairLock(initialState: 0)
+        var mics: [MicrophoneRecorder] = []
+        for _ in 0..<count {
+            let mic = makeRecorder {
+                wedged.withLock { $0 += 1 }
+                // Bounded, so a failing test cannot leave threads parked for
+                // the rest of the suite.
+                _ = gate.wait(timeout: .now() + 30)
+            }
+            try await mic.start()
+            mics.append(mic)
+        }
+
+        let stops = mics.map { mic in Task { await mic.stop() } }
+        await waitUntil(10) { wedged.withLock { $0 } == count }
+        XCTAssertEqual(wedged.withLock { $0 }, count,
+                       "every teardown should be wedged on a thread of its own at the same time")
+        XCTAssertTrue(mics.allSatisfy { !$0.isRunning },
+                      "stop() must finish its bookkeeping before it waits for the device")
+
+        let probeStart = Date()
+        let value = await Task.detached(priority: .userInitiated) { 1 + 1 }.value
+        XCTAssertEqual(value, 2)
+        XCTAssertLessThan(Date().timeIntervalSince(probeStart), 1.0,
+                          "unrelated async work must not queue behind wedged microphone teardowns")
+
+        for _ in 0..<count { gate.signal() }
+        for stop in stops { await stop.value }
     }
 }
 

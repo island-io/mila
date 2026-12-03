@@ -82,6 +82,16 @@ import Foundation
 /// capped shared pool, which is what starved. The change does not raise
 /// concurrency, it moves where the concurrency lands.
 ///
+/// The other kind of caller blocks on an audio DEVICE rather than a child:
+/// `MicrophoneRecorder` and `InputLevelMonitor` run their `AVAudioEngine`
+/// bring-up and teardown here (#436). Each recorder runs one of those at a
+/// time, so the live count is a handful. A device wedged on the HAL queue
+/// keeps its thread for as long as it stays wedged, and every retry the user
+/// makes (a Record click, a dictation press) adds one — human-paced, so tens
+/// at the very worst. On the cooperative pool the same retries cost one of
+/// ~one-per-core threads each, and a handful of them stalled every async path
+/// in the app.
+///
 /// **Do not add a cap here.** A limit on thread creation inside this type would
 /// re-queue blocked work behind a bound — which is precisely the failure this
 /// exists to remove. A new caller that can spawn subprocesses in a batch needs
@@ -94,10 +104,54 @@ enum BlockingWork {
     /// to prefer this over `Thread.detachNewThread`: the point of the change
     /// is to make "who is blocked on what" legible, and an unnamed thread is
     /// not.
+    ///
+    /// `qualityOfService` is the thread's own: a dedicated thread does not
+    /// inherit the priority of the task that is waiting for it, so work the
+    /// user is actively waiting on (a microphone they just asked to start)
+    /// says so here.
     static func onDedicatedThread(named name: String,
+                                  qualityOfService: QualityOfService = .default,
                                   _ body: @escaping @Sendable () -> Void) {
         let thread = Thread(block: body)
         thread.name = name
+        thread.qualityOfService = qualityOfService
         thread.start()
+    }
+
+    /// Run `body` on a thread of its own and await what it returns.
+    ///
+    /// The awaiting task is suspended on a continuation for the whole time
+    /// `body` runs, so it holds no cooperative-pool thread: if `body` never
+    /// returns, the cost is the one dedicated thread, and every other task in
+    /// the process keeps running. That is the point for calls that can wedge
+    /// on a device — `AVAudioEngine.stop()` on a Bluetooth headset stuck
+    /// mid-profile-switch (#436) — where a `Task.detached` parked one of the
+    /// pool's ~one-per-core threads per retry until async work everywhere in
+    /// the app stalled.
+    ///
+    /// Not cancellation-responsive, on purpose: nothing can unblock a thread
+    /// parked in the kernel. A caller that needs a bound races this against a
+    /// deadline and abandons it; the abandoned wait is a suspended task, not a
+    /// parked thread.
+    static func run<T>(named name: String,
+                       qualityOfService: QualityOfService = .default,
+                       _ body: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            onDedicatedThread(named: name, qualityOfService: qualityOfService) {
+                continuation.resume(returning: body())
+            }
+        }
+    }
+
+    /// `run(named:qualityOfService:_:)` for a `body` that throws; the error is
+    /// rethrown to the awaiting task.
+    static func run<T>(named name: String,
+                       qualityOfService: QualityOfService = .default,
+                       _ body: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            onDedicatedThread(named: name, qualityOfService: qualityOfService) {
+                continuation.resume(with: Result { try body() })
+            }
+        }
     }
 }

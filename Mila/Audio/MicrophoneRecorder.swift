@@ -180,11 +180,22 @@ struct RebuildThrottle {
 ///
 /// **Threading:** the heavy CoreAudio bring-up (`inputFormat(forBus:)`,
 /// `installTap`, `engine.prepare()`, `engine.start()`) runs OFF the main
-/// actor inside a `Task.detached`, with a hard timeout. CoreAudio can stall
-/// indefinitely when the input device is a wireless mic mid-profile-switch
-/// (Bluetooth headset moving between A2DP and HFP, AirPods waking up, etc.);
-/// before this fix, a stalled CoreAudio call froze the entire main thread
-/// and made the app unresponsive — including the global hotkeys.
+/// actor, with a hard timeout. CoreAudio can stall indefinitely when the
+/// input device is a wireless mic mid-profile-switch (Bluetooth headset
+/// moving between A2DP and HFP, AirPods waking up, etc.); before this fix, a
+/// stalled CoreAudio call froze the entire main thread and made the app
+/// unresponsive — including the global hotkeys.
+///
+/// It runs off the cooperative pool too, and so does every teardown
+/// (`removeTap` + `engine.stop()`): each on a thread of its own
+/// (`BlockingWork`, `bringUpThreadName` / `teardownThreadName`), awaited
+/// through a continuation. They used to run in `Task.detached`, and a call
+/// wedged on the HAL queue then held one of the pool's ~one-per-core threads
+/// for good — a timed-out bring-up was abandoned but its worker stayed
+/// parked. Each retry parked another, until transcription, remote uploads
+/// and every other async path in the app stalled (#436). Now a wedged call
+/// costs one dedicated thread, and the task waiting on it is suspended, not
+/// parked.
 ///
 /// **Mid-session recovery:** bringing the engine up successfully is only half
 /// the job — the input device can also be pulled out from under a *running*
@@ -213,7 +224,14 @@ final class MicrophoneRecorder: ObservableObject {
     /// samples from a previous recording can never leak into the next one.
     private(set) var audioStream: AsyncStream<AVAudioPCMBuffer>
     private var audioContinuation: AsyncStream<AVAudioPCMBuffer>.Continuation
-    private var engine: AVAudioEngine?
+    /// The capture this session has open — the live engine — or nil.
+    private var openCapture: OpenCapture?
+
+    /// Names of the dedicated threads the blocking CoreAudio work runs on
+    /// (#436): what a `sample` of a wedged Mila shows, and what the tests
+    /// check the work actually ran on.
+    nonisolated static let bringUpThreadName = "io.island.mila.mic.bring-up"
+    nonisolated static let teardownThreadName = "io.island.mila.mic.teardown"
 
     /// Capture counters for the current/most-recent session, rebuilt on every
     /// `start()`. Left intact across `stop()` so the orchestrator can read
@@ -254,6 +272,14 @@ final class MicrophoneRecorder: ObservableObject {
     /// Also used for mid-session rebuilds, so a test can count how many times
     /// the watchdog tried to repair capture.
     var bringUpOverride: (@Sendable () async throws -> Void)?
+
+    /// Test seam for the other half. The `bringUpOverride` path opens no
+    /// engine; when this is set, a successful override bring-up opens it
+    /// instead, and `stop()` and a mid-session rebuild shut it down exactly
+    /// where they shut a real engine down — on the same dedicated teardown
+    /// thread. Lets a test wedge a teardown the way a Bluetooth headset
+    /// wedges `AVAudioEngine.stop()` (#436).
+    var teardownOverride: (@Sendable () -> Void)?
 
     /// How long the tap may deliver nothing before the watchdog rebuilds the
     /// engine. Generous next to a normal buffer interval (4096 frames at
@@ -386,8 +412,9 @@ final class MicrophoneRecorder: ObservableObject {
 
         // Tear down anything that may still be alive from a previous session
         // (defensive — `stop()` should have done this, but a partially-started
-        // session that threw mid-way could leak engine/tap state). All cheap,
-        // can stay on the main actor.
+        // session that threw mid-way could leak engine/tap state). Cheap, so
+        // on the main actor — except the engine itself, whose teardown can
+        // block on the HAL queue (see `OpenCapture.shutDown`).
         watchdogTask?.cancel()
         watchdogTask = nil
         if let observer = configChangeObserver {
@@ -395,10 +422,9 @@ final class MicrophoneRecorder: ObservableObject {
             configChangeObserver = nil
         }
         configurationChangeSource = nil
-        if let existing = engine {
-            existing.inputNode.removeTap(onBus: 0)
-            existing.stop()
-            engine = nil
+        if let existing = openCapture {
+            openCapture = nil
+            await existing.shutDown()
         }
         audioContinuation.finish()
 
@@ -421,6 +447,7 @@ final class MicrophoneRecorder: ObservableObject {
             // The override stands in for the slow part of the bring-up, so
             // this is the seam's "immediately before engine.start()".
             try cancellation?.throwIfCancelled()
+            openCapture = teardownOverride.map(OpenCapture.init(stub:))
             captureStartCount += 1
             isRunning = true
             lastBringUpAt = Date()
@@ -456,7 +483,7 @@ final class MicrophoneRecorder: ObservableObject {
                                                  gain: agc,
                                                  stats: sessionStats,
                                                  cancellation: cancellation)
-        self.engine = result.engine
+        self.openCapture = OpenCapture(engine: result.engine)
         captureStartCount += 1
         isRunning = true
         lastBringUpAt = Date()
@@ -494,11 +521,11 @@ final class MicrophoneRecorder: ObservableObject {
             deviceName: { chosenDevice.withLock { $0 } },
             onAbandoned: { box in
                 // The bring-up finished after the timeout already threw.
-                // Nobody owns this engine — tear it down (off-main, same as
-                // stop()'s detached teardown) or the mic stays hot forever.
+                // Nobody owns this engine — tear it down or the mic stays hot
+                // forever. On its own thread like every other teardown: this
+                // runs in `withTimeout`'s task, on the cooperative pool.
                 micLog.error("mic bring-up completed after the timeout had thrown — tearing down the abandoned engine")
-                box.engine.inputNode.removeTap(onBus: 0)
-                box.engine.stop()
+                OpenCapture(engine: box.engine).shutDownWithoutWaiting()
             }
         ) {
             try await Self.realBringUp(continuation: continuation,
@@ -537,7 +564,7 @@ final class MicrophoneRecorder: ObservableObject {
             // The callback arrives on an AVFoundation-internal dispatch queue,
             // and its docs warn that tearing the engine down *inside* the
             // handler can deadlock. Hop to the main actor first; the actual
-            // teardown then happens on a detached task from there.
+            // teardown then happens on its own thread from there.
             Task { @MainActor [weak self] in
                 await self?.handleConfigurationChange()
             }
@@ -654,15 +681,12 @@ final class MicrophoneRecorder: ObservableObject {
         // left stuck.
         defer { if captureEpoch == epoch { isRebuilding = false } }
 
-        let old = engine
-        engine = nil
-        if let old {
-            // Off-main, and never from inside the notification handler: both
-            // `removeTap` and `stop()` can block on the CoreAudio HAL queue.
-            await Task.detached(priority: .userInitiated) {
-                old.inputNode.removeTap(onBus: 0)
-                old.stop()
-            }.value
+        if let old = openCapture {
+            openCapture = nil
+            // Off-main, off the cooperative pool, and never from inside the
+            // notification handler: both `removeTap` and `stop()` can block
+            // on the CoreAudio HAL queue.
+            await old.shutDown()
         }
 
         if let override = bringUpOverride {
@@ -682,6 +706,7 @@ final class MicrophoneRecorder: ObservableObject {
                 return
             }
             guard captureEpoch == epoch else { return }
+            openCapture = teardownOverride.map(OpenCapture.init(stub:))
             lastBringUpAt = Date()
             // Mirror the real path: a rebuild installs a new engine, so the
             // notification source is new too.
@@ -709,14 +734,10 @@ final class MicrophoneRecorder: ObservableObject {
             // belongs to a different recording with its own live engine.
             guard isRunning, captureEpoch == epoch else {
                 micLog.error("mic rebuild #\(attempt, privacy: .public) finished after its session ended — tearing down the orphaned engine")
-                let orphan = result.engine
-                await Task.detached(priority: .userInitiated) {
-                    orphan.inputNode.removeTap(onBus: 0)
-                    orphan.stop()
-                }.value
+                await OpenCapture(engine: result.engine).shutDown()
                 return
             }
-            engine = result.engine
+            openCapture = OpenCapture(engine: result.engine)
             lastBringUpAt = Date()
             observeConfigurationChanges(on: result.engine)
             micLog.log("mic capture rebuilt (attempt #\(attempt, privacy: .public), reason: \(reason, privacy: .public)) at \(result.format.sampleRate, privacy: .public)Hz \(result.format.channelCount, privacy: .public)ch — recording continues")
@@ -755,20 +776,20 @@ final class MicrophoneRecorder: ObservableObject {
                 micLog.error("capture was rebuilt \(self.restartCount, privacy: .public)x mid-session (input device changed or stalled) — expect a short gap in the audio at each rebuild")
             }
         }
-        let toTeardown = engine
-        engine = nil
+        let toShutDown = openCapture
+        openCapture = nil
         gain = nil
         audioContinuation.finish()
         isRunning = false
         level = 0
-        // Tear down off-main as well: `engine.stop()` can block on the same
-        // CoreAudio HAL queue that `start()` blocks on, especially while a
-        // Bluetooth mic is mid-profile-teardown.
-        if let toTeardown {
-            await Task.detached(priority: .userInitiated) {
-                toTeardown.inputNode.removeTap(onBus: 0)
-                toTeardown.stop()
-            }.value
+        // Tear down off-main and off the cooperative pool as well:
+        // `engine.stop()` can block on the same CoreAudio HAL queue that
+        // `start()` blocks on, especially while a Bluetooth mic is
+        // mid-profile-teardown — indefinitely, if the device is wedged.
+        // Everything above has already happened, so a caller that bounds
+        // this wait (dictation does) can move on without it (#435, #436).
+        if let toShutDown {
+            await toShutDown.shutDown()
         }
     }
 
@@ -793,6 +814,44 @@ final class MicrophoneRecorder: ObservableObject {
         let format: AVAudioFormat
     }
 
+    /// A capture the recorder has open, reduced to the one thing it still
+    /// does with it: shut it down. Holding it keeps the engine alive.
+    /// Production wraps the live `AVAudioEngine`; the `bringUpOverride` path
+    /// wraps `teardownOverride`, so a test drives the same teardown sites, on
+    /// the same thread, as the real engine.
+    private struct OpenCapture: @unchecked Sendable {
+        private let shutDownNow: @Sendable () -> Void
+
+        init(engine: AVAudioEngine) {
+            shutDownNow = {
+                engine.inputNode.removeTap(onBus: 0)
+                engine.stop()
+            }
+        }
+
+        init(stub: @escaping @Sendable () -> Void) {
+            shutDownNow = stub
+        }
+
+        /// Both `removeTap` and `stop()` can block on the CoreAudio HAL queue
+        /// — for good, on a Bluetooth device wedged mid-profile-switch. So
+        /// they run on a thread of their own and the caller awaits a
+        /// continuation: neither the main actor nor a cooperative-pool thread
+        /// is held while they block (#436).
+        func shutDown() async {
+            await BlockingWork.run(named: MicrophoneRecorder.teardownThreadName,
+                                   qualityOfService: .userInitiated,
+                                   shutDownNow)
+        }
+
+        /// `shutDown()` for a caller that has nothing left to do after it.
+        func shutDownWithoutWaiting() {
+            BlockingWork.onDedicatedThread(named: MicrophoneRecorder.teardownThreadName,
+                                           qualityOfService: .userInitiated,
+                                           shutDownNow)
+        }
+    }
+
     private static func realBringUp(
         continuation: AsyncStream<AVAudioPCMBuffer>.Continuation,
         onLevel: @escaping @Sendable (Float) -> Void,
@@ -805,7 +864,13 @@ final class MicrophoneRecorder: ObservableObject {
         // is thread-safe and Settings writes via a @MainActor object, so the
         // value we see here is at worst one start() stale.
         let preferredUID = UserDefaults.standard.string(forKey: "audio.input.preferredUID")
-        return try await Task.detached(priority: .userInitiated) { () -> EngineBox in
+        // Every call below can block on the CoreAudio HAL queue, so the whole
+        // body runs on a thread of its own and this task waits on a
+        // continuation (#436). When `withTimeout` gives up on it, what is left
+        // behind is that one thread — the task awaiting it is suspended, not
+        // parked on the cooperative pool.
+        return try await BlockingWork.run(named: bringUpThreadName,
+                                          qualityOfService: .userInitiated) { () throws -> EngineBox in
             // Building the engine is itself one of the ~3 s Bluetooth format
             // waits (#291) — no point paying it for a start already abandoned.
             try cancellation?.throwIfCancelled()
@@ -929,7 +994,7 @@ final class MicrophoneRecorder: ObservableObject {
             try engine.start()
             micLog.log("AVAudioEngine started; tap installed, awaiting buffers")
             return EngineBox(engine: engine, format: tapFormat)
-        }.value
+        }
     }
 
     /// Deep-copy a Float32 PCM buffer so we can apply in-place gain without
@@ -957,19 +1022,21 @@ final class MicrophoneRecorder: ObservableObject {
     /// Implemented as a first-wins continuation race rather than a
     /// `withThrowingTaskGroup` race on purpose: a task group cannot return
     /// until ALL of its children finish, and the real bring-up child awaits
-    /// a detached task's `.value` — an await that is NOT cancellation-
-    /// responsive. With the group version, a wedged CoreAudio call kept
-    /// `start()` suspended long past the deadline (the timeout error
-    /// couldn't propagate out of the group), so the "throw after 5s, caller
-    /// beeps, user retries" behavior never actually happened on the real
-    /// path — or never happened at all if CoreAudio stayed stuck.
+    /// its dedicated thread through a continuation — an await that is NOT
+    /// cancellation-responsive. With the group version, a wedged CoreAudio
+    /// call kept `start()` suspended long past the deadline (the timeout
+    /// error couldn't propagate out of the group), so the "throw after 5s,
+    /// caller beeps, user retries" behavior never actually happened on the
+    /// real path — or never happened at all if CoreAudio stayed stuck.
     ///
     /// On timeout the loser is *abandoned*, not cancelled: nothing can
-    /// unblock a stalled CoreAudio `dispatch_sync`, so the detached worker
-    /// keeps waiting. If it eventually succeeds after we already threw,
-    /// `onAbandoned` is called with the result so the caller can tear down
-    /// the now-ownerless resource (otherwise the engine would keep the mic
-    /// hot forever). The main actor is never blocked either way.
+    /// unblock a stalled CoreAudio `dispatch_sync`, so the bring-up thread
+    /// keeps waiting. The task awaiting it is suspended and holds no thread,
+    /// and nothing here blocks: both racers only await (#436). If the
+    /// bring-up eventually succeeds after we already threw, `onAbandoned` is
+    /// called with the result so the caller can tear down the now-ownerless
+    /// resource (otherwise the engine would keep the mic hot forever). The
+    /// main actor is never blocked either way.
     private static func withTimeout<T: Sendable>(
         seconds: TimeInterval,
         deviceName: @escaping @Sendable () -> String? = { nil },
