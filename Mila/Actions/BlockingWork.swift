@@ -84,17 +84,19 @@ import Foundation
 ///
 /// The other kind of caller blocks on an audio DEVICE rather than a child:
 /// `MicrophoneRecorder` and `InputLevelMonitor` run their `AVAudioEngine`
-/// bring-up and teardown here (#436). There is no fixed count per recorder —
-/// a rebuild's teardown, a stop and an abandoned bring-up can overlap — but
-/// each is started by a user action or by the stall watchdog, which runs one
-/// rebuild at a time, so normally only a handful are alive and each finishes
-/// in seconds. A device wedged on the HAL queue keeps its thread for as long
-/// as it stays wedged, and every retry while it does adds one: a Record
-/// click, a dictation press, or a restart of the Settings → Audio level meter
-/// (switching the input, reopening the pane, a recording ending). All of
-/// those are human-paced, so tens at the very worst. On the cooperative pool
-/// the same retries cost one of ~one-per-core threads each, and a handful of
-/// them stalled every async path in the app.
+/// bring-up and teardown here (#436). Each one is started by a user action —
+/// a Record click, a dictation press, a restart of the Settings → Audio level
+/// meter (switching the input, reopening the pane, a recording ending) — or
+/// by a recording's own recovery: a rebuild after a stall or a configuration
+/// change, one at a time per recording and throttled. There is no fixed
+/// count per recorder (a rebuild's teardown, a stop and an abandoned
+/// bring-up can overlap), but each normally finishes in a moment, so only a
+/// handful are alive. A device wedged on the HAL queue keeps every thread
+/// that touched it for as long as it stays wedged, so while it does the
+/// count grows with the user's retries and recordings — human-paced, so tens
+/// at the very worst. On the cooperative pool the same retries cost one of
+/// ~one-per-core threads each, and a handful of them stalled every async path
+/// in the app.
 ///
 /// **Do not add a cap here.** A limit on thread creation inside this type would
 /// re-queue blocked work behind a bound — which is precisely the failure this

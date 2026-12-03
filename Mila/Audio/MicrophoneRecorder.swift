@@ -416,7 +416,10 @@ final class MicrophoneRecorder: ObservableObject {
         // on the main actor — except the engine itself, whose teardown can
         // block on the HAL queue (see `OpenCapture.shutDown`). Not waited
         // for: this sits outside the bring-up timeout, so a wedged leftover
-        // must not be able to hang the start with no error.
+        // must not be able to hang the start with no error. The price is
+        // that its teardown can overlap the bring-up below — accepted for a
+        // path no caller reaches today: `openCapture` is only set while
+        // `isRunning`, which the guard above rules out.
         watchdogTask?.cancel()
         watchdogTask = nil
         if let observer = configChangeObserver {
