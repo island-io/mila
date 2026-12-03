@@ -286,10 +286,10 @@ final class DictationController: ObservableObject {
     /// work again within that time. Past the deadline a new bring-up can
     /// overlap a teardown that is still stuck; when both are blocked on the
     /// same device, that start fails at the recorder's own bring-up timeout
-    /// and beeps, which beats ignoring presses until relaunch. Each such
-    /// bring-up leaves a cooperative-pool thread parked on the device, as any
-    /// timed-out bring-up does; moving the recorder's blocking CoreAudio
-    /// calls onto dedicated threads is a follow-up.
+    /// and beeps, which beats ignoring presses until relaunch. The recorder
+    /// runs its bring-up on a dedicated thread (#436), so a timed-out
+    /// bring-up leaves only that thread blocked on the device, not a thread
+    /// of the cooperative pool the rest of the app runs on.
     static func outcome(ofPress action: HotkeyAction,
                         state: State,
                         isTearingDown: Bool) -> PressOutcome {
