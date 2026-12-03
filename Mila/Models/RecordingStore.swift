@@ -1252,12 +1252,20 @@ final class RecordingStore: ObservableObject {
     /// Returns nil when nothing was created.
     @discardableResult
     func splitConversation(atSegment segmentID: UUID, recordingID: UUID) async -> SplitConversationResult? {
+        // Gone, in the trash, or another split / End Here already running on
+        // it: nothing the user would want a notice about.
         guard let live = recordings.first(where: { $0.id == recordingID }),
               !live.isTrashed,
-              canEditTranscriptNow(live),
-              !audioTrimPendingIDs.contains(recordingID),
+              !audioTrimPendingIDs.contains(recordingID) else { return nil }
+        // The detail view checked these before it asked; something changed
+        // between the question and the answer (the audio went missing, a
+        // pass started, the line is gone). Say so rather than do nothing.
+        guard canEditTranscriptNow(live),
               canTrimAudio(for: live),
-              TranscriptTrim.splitPoint(at: segmentID, in: live.segments) != nil else { return nil }
+              TranscriptTrim.splitPoint(at: segmentID, in: live.segments) != nil else {
+            trimNotice = "Mila couldn't split the recording because it changed after you chose to split it. Nothing was changed."
+            return nil
+        }
         // Same lock as `endConversation`: no re-transcription may start until
         // both halves are written.
         audioTrimPendingIDs.insert(recordingID)
@@ -1348,6 +1356,7 @@ final class RecordingStore: ObservableObject {
                                             audioFileName: finalURL.lastPathComponent,
                                             duration: length) else {
             try? fileManager.removeItem(at: finalURL)
+            trimNotice = "Mila couldn't split the recording because it changed while the audio was being cut. Nothing was changed."
             return nil
         }
         if upsertImported(second) == .notSaved {
@@ -1356,6 +1365,14 @@ final class RecordingStore: ObservableObject {
             return nil
         }
         writeSRTIfCompleted(second.id)
+        // A compression of the original was turned away while the write held
+        // its file (`trimAudio` below re-runs that one). The second part was
+        // cut from the same uncompressed audio and did not exist when the
+        // request was made, so nothing else would ever compress it.
+        if compressionDeferredByTrim.contains(recordingID) {
+            let secondID = second.id
+            Task { [weak self] in await self?.compressRecordingAudio(id: secondID) }
+        }
         recStoreLog.log("""
             split \(recordingID, privacy: .public) at \(point.cut, privacy: .public)s → \
             new recording \(second.id, privacy: .public) (\(second.segments.count, privacy: .public) segments)
@@ -1365,7 +1382,11 @@ final class RecordingStore: ObservableObject {
         guard let edited = applyTranscriptEdit(recordingID: recordingID,
                                                { $0.keepingConversation(before: segmentID, cut: point.cut) })
         else {
-            trimNotice = "Mila created the second part, but couldn't remove those lines from the original recording, so they appear in both."
+            // Same turn as the save above, so the row cannot have become
+            // uneditable: the only way here is recordings.json refusing the
+            // edit. The lines are already gone from the original on screen
+            // and in its `.txt`, so "they appear in both" would be false.
+            trimNotice = "Mila created the second part, but couldn't save the change to the original recording, and its audio was not cut. Check that the recordings folder is available and has free space; until it saves, the moved lines may come back in the original after Mila restarts."
             let original = recordings.first(where: { $0.id == recordingID }) ?? now
             return SplitConversationResult(original: original, newRecording: second, audio: .abandoned)
         }

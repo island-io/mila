@@ -179,6 +179,7 @@ final class SplitConversationTests: XCTestCase {
         XCTAssertNil(outcome)
         XCTAssertEqual(store.recordings.count, 1)
         XCTAssertEqual(store.recordings.first?.segments.count, 4)
+        XCTAssertNotNil(store.trimNotice, "a confirmed split that cannot run says so")
     }
 
     // MARK: - Deleted or changed while the split runs
@@ -221,6 +222,7 @@ final class SplitConversationTests: XCTestCase {
         XCTAssertEqual(original.segments.map(\.id), segs.map(\.id), "the trashed original is not trimmed")
         XCTAssertEqual(try audioSeconds(store.audioURL(for: original)), 8, accuracy: 0.01)
         XCTAssertEqual(try audioFiles(in: store), [rec.audioFileName])
+        XCTAssertNil(store.trimNotice, "the user deleted it; nothing to report")
     }
 
     /// The delete arrives while the second part's audio is being written: the
@@ -305,6 +307,36 @@ final class SplitConversationTests: XCTestCase {
             waits += 1
         }
         XCTAssertEqual(store.recordings.first.map { ($0.audioFileName as NSString).pathExtension }, "m4a")
+    }
+
+    /// The same compression on a split that goes through: the original is
+    /// compressed once its audio is cut, and so is the second part, which was
+    /// cut from the same WAV but did not exist when compression was asked for.
+    func test_a_compression_turned_away_during_a_split_compresses_both_parts() async throws {
+        let (store, rec, segs) = try storeWithEightSecondCall()
+        store.splitAudioWriter = { [weak store] source, start, destination in
+            let length = try await AudioTrimmer.writeSuffix(of: source, from: start, to: destination)
+            await store?.compressRecordingAudio(id: rec.id)
+            return length
+        }
+
+        let outcome = await store.splitConversation(atSegment: segs[2].id, recordingID: rec.id)
+        let result = try XCTUnwrap(outcome)
+        let ids = [rec.id, result.newRecording.id]
+
+        func compressed() -> Bool {
+            ids.allSatisfy { id in
+                store.recordings.first { $0.id == id }?.audioFileName.hasSuffix(".m4a") == true
+            }
+        }
+        var waits = 0
+        while !compressed(), waits < 200 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            waits += 1
+        }
+        XCTAssertTrue(compressed(), "both parts end up as .m4a: \(store.recordings.map(\.audioFileName))")
+        let first = try XCTUnwrap(store.recordings.first { $0.id == rec.id })
+        XCTAssertEqual(try audioSeconds(store.audioURL(for: first)), 4, accuracy: 0.1)
     }
 
     /// Segment times are persisted data: a finite but huge one must come back

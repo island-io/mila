@@ -121,8 +121,11 @@ enum AudioTrimmer {
         // an attempt past the end of the file.
         var written: AVAudioFramePosition = 0
         while input.framePosition < endFrame {
-            let remaining = AVAudioFrameCount(endFrame - input.framePosition)
-            try input.read(into: buffer, frameCount: min(chunk, remaining))
+            // Clamped in 64 bits before narrowing: more than `UInt32.max`
+            // frames left (about 25 h at 48 kHz, or a WAV header claiming
+            // more) would trap converting to `AVAudioFrameCount`.
+            let remaining = min(AVAudioFramePosition(chunk), endFrame - input.framePosition)
+            try input.read(into: buffer, frameCount: AVAudioFrameCount(remaining))
             if buffer.frameLength == 0 { break }
             try output.write(from: buffer)
             written += AVAudioFramePosition(buffer.frameLength)
