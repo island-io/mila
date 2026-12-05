@@ -50,6 +50,11 @@ struct HomeView: View {
                     // it's reachable even in Live AI background mode, where
                     // the app stays on Home instead of the split-pane view.
                     RecordingPauseButton(prominent: true)
+                    // A dead microphone (#451). Here too, not only on the
+                    // live pane: in Live AI background mode, or with
+                    // "Transcribe while recording" off, Home is the
+                    // recording screen.
+                    SilentMicrophoneBanner(style: .card)
                 }
                 recordingDestination
                 dictationHint

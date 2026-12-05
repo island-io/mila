@@ -71,7 +71,8 @@ final class RecordingDetailPlaceholderTests: XCTestCase {
     /// Missing or unusable audio fails the same way on every retry, so the
     /// placeholder must not send the user to Transcribe for it.
     func test_a_failure_of_the_audio_itself_offers_no_retry() {
-        for reason in [Recording.missingAudioFailureReason, Recording.unusableAudioFailureReason] {
+        for reason in [Recording.missingAudioFailureReason, Recording.unusableAudioFailureReason,
+                       Recording.silentAudioFailureReason] {
             XCTAssertEqual(
                 RecordingDetailView.emptyTranscriptPlaceholder(isActive: false, isQueued: false,
                                                                failureReason: reason),

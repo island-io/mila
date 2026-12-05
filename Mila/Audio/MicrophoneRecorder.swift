@@ -243,6 +243,13 @@ final class MicrophoneRecorder: ObservableObject {
     /// device, the wrong input selected, or a failing format conversion.
     var capturedFrameCount: Int { stats?.withLock { $0.frames } ?? 0 }
 
+    /// The microphone the current (or most recent) capture is bound to, as of
+    /// its latest successful bring-up or rebuild. nil when the bring-up fell
+    /// back to AVAudioEngine's default input without binding a known device,
+    /// and on the test override path. Read to explain a silent microphone
+    /// (`SilentMicrophoneWarning`, #451).
+    private(set) var currentInputDevice: AudioDeviceManager.Device?
+
     /// How long we'll wait for the AVAudioEngine bring-up before giving up
     /// and throwing `MicrophoneError.bringUpTimedOut`. CoreAudio can stall
     /// indefinitely on wireless mic profile switches; we'd rather throw than
@@ -520,10 +527,10 @@ final class MicrophoneRecorder: ObservableObject {
         // Filled by `realBringUp` the moment it has bound an input, so a
         // timeout can say WHICH microphone did not come up (#291). Stays nil
         // if the stall is earlier than device selection.
-        let chosenDevice = OSAllocatedUnfairLock<String?>(initialState: nil)
-        return try await Self.withTimeout(
+        let chosenDevice = OSAllocatedUnfairLock<AudioDeviceManager.Device?>(initialState: nil)
+        let box = try await Self.withTimeout(
             seconds: bringUpTimeout,
-            deviceName: { chosenDevice.withLock { $0 } },
+            deviceName: { chosenDevice.withLock { $0?.name } },
             onAbandoned: { box in
                 // The bring-up finished after the timeout already threw.
                 // Nobody owns this engine — tear it down or the mic stays hot
@@ -540,6 +547,10 @@ final class MicrophoneRecorder: ObservableObject {
                                        chosenDevice: chosenDevice,
                                        cancellation: cancellation)
         }
+        // Read only once the bring-up has succeeded, so a failed rebuild
+        // leaves the device that is still recording in place.
+        currentInputDevice = chosenDevice.withLock { $0 }
+        return box
     }
 
     // MARK: - Mid-session recovery
@@ -871,7 +882,7 @@ final class MicrophoneRecorder: ObservableObject {
         onLevel: @escaping @Sendable (Float) -> Void,
         gain: AdaptiveGainController,
         stats: OSAllocatedUnfairLock<MicFrameStats>,
-        chosenDevice: OSAllocatedUnfairLock<String?>,
+        chosenDevice: OSAllocatedUnfairLock<AudioDeviceManager.Device?>,
         cancellation: CaptureStartCancellation?
     ) async throws -> EngineBox {
         // Read the user's pinned input UID off the main actor — UserDefaults
@@ -893,7 +904,7 @@ final class MicrophoneRecorder: ObservableObject {
             if let device = AudioDeviceManager.preferredInputDevice(preferredUID: preferredUID) {
                 do {
                     try AudioDeviceManager.setInputDevice(device, on: engine)
-                    chosenDevice.withLock { $0 = device.name }
+                    chosenDevice.withLock { $0 = device }
                     micLog.log("input device: \(device.name, privacy: .public) [\(device.manufacturer, privacy: .public)] uid=\(device.uid, privacy: .public)")
                 } catch {
                     micLog.error("could not switch to \(device.name, privacy: .public): \(error.localizedDescription, privacy: .public) — falling back to AVAudioEngine default input")
@@ -989,7 +1000,7 @@ final class MicrophoneRecorder: ObservableObject {
                 // bring-up: `start()` surfaces it, a mid-session rebuild
                 // leaves it to the watchdog to retry.
                 micLog.error("input tap refused: \(error.localizedDescription, privacy: .public) — throwing tapInstallFailed")
-                throw MicrophoneError.tapInstallFailed(device: chosenDevice.withLock { $0 })
+                throw MicrophoneError.tapInstallFailed(device: chosenDevice.withLock { $0?.name })
             }
             if tapFormat != nativeFormat {
                 micLog.log("input format changed during bring-up (\(nativeFormat.sampleRate, privacy: .public)Hz \(nativeFormat.channelCount, privacy: .public)ch → \(tapFormat.sampleRate, privacy: .public)Hz \(tapFormat.channelCount, privacy: .public)ch) — tap installed at the new format")

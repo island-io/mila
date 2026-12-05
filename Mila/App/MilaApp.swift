@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import AVFoundation
 import Combine
 import OSLog
 import Sparkle
@@ -345,6 +346,9 @@ struct MilaApp: App {
     @StateObject private var meetingDetectionSettings: MeetingDetectionSettings
     @StateObject private var meetingDetector: MeetingDetector
     @StateObject private var meetingPrompt: MeetingPromptCoordinator
+    /// Raises the floating "your microphone is off" panel (#451). Publishes
+    /// nothing; a `@StateObject` only to live as long as the app.
+    @StateObject private var silentMicrophonePanel: SilentMicrophonePanelCoordinator
     @StateObject private var liveAISettings: LiveAISettings
     @StateObject private var liveTranscriber: LiveTranscriber
     @StateObject private var liveSpeakerDiarizer: LiveSpeakerDiarizer
@@ -948,6 +952,7 @@ struct MilaApp: App {
             settings: meetingSettings,
             actions: actions
         )
+        let silentMicPanel = SilentMicrophonePanelCoordinator(session: session, actions: actions)
         // Applies `.milaconfig` files. Given the settings objects it's allowed
         // to mutate; the open event is routed in from `MilaAppDelegate`.
         let configImporter = MilaConfigImporter(
@@ -992,6 +997,7 @@ struct MilaApp: App {
         _meetingDetectionSettings = StateObject(wrappedValue: meetingSettings)
         _meetingDetector = StateObject(wrappedValue: detector)
         _meetingPrompt = StateObject(wrappedValue: promptCoordinator)
+        _silentMicrophonePanel = StateObject(wrappedValue: silentMicPanel)
         _liveAISettings = StateObject(wrappedValue: liveAI)
         _liveTranscriber = StateObject(wrappedValue: liveTrans)
         _liveSpeakerDiarizer = StateObject(wrappedValue: liveDiar)
@@ -1082,6 +1088,7 @@ struct MilaApp: App {
                 .of("meetingDetectionSettings", meetingSettings),
                 .of("meetingDetector", detector),
                 .of("meetingPrompt", promptCoordinator),
+                .of("silentMicrophonePanel", silentMicPanel),
                 .of("liveAISettings", liveAI),
                 .of("liveTranscriber", liveTrans),
                 .of("liveSpeakerDiarizer", liveDiar),
@@ -1154,6 +1161,7 @@ struct MilaApp: App {
                 .task { await enqueueRecoveredRecordings() }
                 .task { startMeetingDetectionIfNeeded() }
                 .task { await simulateMeetingEndedIfRequested() }
+                .task { await simulateSilentMicrophoneIfRequested() }
                 .task { await wireLiveAIPipeline() }
                 .task { await injectFixtureWavIfRequested() }
                 .task { await runFinalizeRegressionIfRequested() }
@@ -1395,6 +1403,30 @@ struct MilaApp: App {
             os.Logger(subsystem: "io.island.whisper.IslandWhisper", category: "MilaApp")
                 .log("simulate-meeting-ended: firing meetingEnded for \(zoom.displayName, privacy: .public)")
             meetingDetector.meetingEnded.send(zoom)
+        }
+    }
+
+    /// CI/UI-test seam for the dead-microphone warning (#451). With
+    /// `--ui-test-simulate-silent-microphone` present we start a fake
+    /// recording and push 6 s of exact zeros through the session's REAL mic
+    /// path (`consumeMic`), with the lid reported closed — so the detector,
+    /// the diagnosis, the floating panel, the banner and the chip all run as
+    /// in production. The only things faked are the microphone and the lid,
+    /// neither of which a CI runner has.
+    @MainActor
+    private func simulateSilentMicrophoneIfRequested() async {
+        guard CommandLine.arguments.contains("--ui-test-simulate-silent-microphone") else { return }
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mila-fake-recording-\(UUID().uuidString).wav")
+        session.lidClosedProvider = { true }
+        await actions.startFakeRecordingForTesting(outputURL: outputURL)
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
+              let zeros = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_000) else { return }
+        zeros.frameLength = 8_000
+        zeros.floatChannelData?[0].update(repeating: 0, count: 8_000)
+        for _ in 0..<12 {
+            await session.consumeMic(zeros)
         }
     }
 
