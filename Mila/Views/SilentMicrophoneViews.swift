@@ -118,6 +118,18 @@ final class SilentMicrophonePanelCoordinator: ObservableObject {
         warningIsUp && !panelIsShowing && shownForEpoch != currentEpoch
     }
 
+    /// The panel's size if the hosting view can't be measured: the card is
+    /// 360 pt wide (see `SilentMicrophonePanelView`) and its longest message
+    /// fits in this height.
+    nonisolated static let fallbackPanelSize = NSSize(width: 360, height: 180)
+
+    /// The measured size when it is usable, else `fallbackPanelSize`.
+    nonisolated static func panelSize(fitting measured: NSSize) -> NSSize {
+        guard measured.width >= 100, measured.height >= 60,
+              measured.width.isFinite, measured.height.isFinite else { return fallbackPanelSize }
+        return measured
+    }
+
     private func update(_ warning: SilentMicrophoneWarning?) {
         guard let warning else {
             hidePanel()
@@ -145,9 +157,8 @@ final class SilentMicrophonePanelCoordinator: ObservableObject {
             }
         )
         let hosting = NSHostingView(rootView: view)
-        let size = hosting.fittingSize
         let panel = NSPanel(
-            contentRect: NSRect(origin: .zero, size: size),
+            contentRect: NSRect(origin: .zero, size: Self.fallbackPanelSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -160,6 +171,12 @@ final class SilentMicrophonePanelCoordinator: ObservableObject {
         panel.hasShadow = true
         panel.isMovable = false
         panel.contentView = hosting
+        // Measured once the hosting view is in the panel, and never trusted
+        // blindly: a borderless panel sized from a degenerate measurement
+        // would open invisible, and this panel is shown once per recording,
+        // so an invisible one is a warning lost.
+        let size = Self.panelSize(fitting: hosting.fittingSize)
+        panel.setContentSize(size)
         if let screen = NSScreen.main {
             let visible = screen.visibleFrame
             panel.setFrameOrigin(NSPoint(x: visible.maxX - size.width - 16,

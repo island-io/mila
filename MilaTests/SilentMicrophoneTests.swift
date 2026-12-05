@@ -181,6 +181,15 @@ final class SilentAudioFailureReasonTests: XCTestCase {
         XCTAssertFalse(Recording.failureCanBeRetried(Recording.silentAudioFailureReason))
     }
 
+    /// A borderless panel sized from a zero measurement would open invisible.
+    func test_the_panel_never_takes_a_degenerate_size() {
+        typealias C = SilentMicrophonePanelCoordinator
+        XCTAssertEqual(C.panelSize(fitting: .zero), C.fallbackPanelSize)
+        XCTAssertEqual(C.panelSize(fitting: NSSize(width: 360, height: 0)), C.fallbackPanelSize)
+        XCTAssertEqual(C.panelSize(fitting: NSSize(width: 360, height: 152)),
+                       NSSize(width: 360, height: 152))
+    }
+
     func test_the_panel_rises_once_per_recording() {
         typealias C = SilentMicrophonePanelCoordinator
         XCTAssertTrue(C.shouldShowPanel(warningIsUp: true, panelIsShowing: false,
