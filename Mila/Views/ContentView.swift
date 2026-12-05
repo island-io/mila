@@ -542,6 +542,7 @@ private struct RecordingChip: View {
                 .font(.callout.monospacedDigit())
                 .foregroundStyle(paused ? .orange : .primary)
             ConnectionDropIndicator()
+            SilentMicrophoneIndicator()
             // `RecordingPauseButton` applies its own `.buttonStyle(.plain)`
             // internally (closest-to-the-Button wins), so don't restate a
             // style here — it would read as doing something and do nothing.

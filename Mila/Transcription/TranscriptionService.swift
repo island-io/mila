@@ -113,6 +113,19 @@ final class TranscriptionService: ObservableObject {
     /// to clipping levels and produce ghost transcripts.
     static let minimumAudioPeak: Float = 0.005
 
+    /// The failure reason for audio rejected by the two thresholds above.
+    /// Long enough to judge yet with a peak of exactly 0, it is not quiet
+    /// speech but a microphone that sent nothing (#451); anything else keeps
+    /// the general "too short or too quiet". A too-short clip of zeros keeps
+    /// the general reason too — "too short" is true of it, and it is usually
+    /// auto-dropped anyway.
+    nonisolated static func unusableAudioFailureReason(durationSeconds: Double, peak: Float) -> String {
+        if peak == 0, durationSeconds >= minimumAudioDurationSeconds {
+            return Recording.silentAudioFailureReason
+        }
+        return Recording.unusableAudioFailureReason
+    }
+
     /// Shown when capture produced no samples at all — the microphone's
     /// problem, surfaced as the microphone's problem. See the guard in
     /// `transcribeOnceSegments`.
@@ -1773,6 +1786,11 @@ final class TranscriptionService: ObservableObject {
             // confident-looking transcript — that's the "every empty
             // recording got the same Hebrew test phrase" bug.
             if durationSeconds < Self.minimumAudioDurationSeconds || peak < Self.minimumAudioPeak {
+                // Exact digital silence is not "too quiet": the microphone
+                // sent nothing at all — almost always a MacBook recorded with
+                // its lid closed (#451) — and the reason should say so.
+                let rowReason = Self.unusableAudioFailureReason(
+                    durationSeconds: durationSeconds, peak: peak)
                 // Silently mark the recording failed instead of popping a
                 // modal alert. Queue-driven transcription runs in the
                 // background (post-record, crash recovery on launch,
@@ -1794,8 +1812,10 @@ final class TranscriptionService: ObservableObject {
                 // otherwise see an unchanged transcript with no explanation.
                 if settleUnusableRerun(
                     id: recordingID,
-                    alert: "Re-transcription skipped: the audio is too short or too quiet to transcribe. The earlier transcript was kept.",
-                    rowReason: Recording.unusableAudioFailureReason
+                    alert: rowReason == Recording.silentAudioFailureReason
+                        ? "Re-transcription skipped: the recording is completely silent. The earlier transcript was kept."
+                        : "Re-transcription skipped: the audio is too short or too quiet to transcribe. The earlier transcript was kept.",
+                    rowReason: rowReason
                 ) { return }
                 working.status = .failed
                 working.fullText = ""
@@ -1813,7 +1833,7 @@ final class TranscriptionService: ObservableObject {
                     $0.status = working.status
                     $0.fullText = working.fullText
                     $0.segments = working.segments
-                    $0.transcriptionFailureReason = Recording.unusableAudioFailureReason
+                    $0.transcriptionFailureReason = rowReason
                 }
                 return
             }

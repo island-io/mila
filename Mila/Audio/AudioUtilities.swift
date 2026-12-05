@@ -329,6 +329,64 @@ enum AudioSignal {
     }
 }
 
+/// Notices a microphone that has gone dead: one that keeps delivering buffers
+/// whose every sample is exactly 0 (#451).
+///
+/// The usual cause is a MacBook whose lid is closed while it drives an
+/// external display: macOS cuts the built-in microphone off in hardware, yet
+/// CoreAudio still lists it and still delivers buffers, so the recording looks
+/// healthy while it captures nothing. A hardware-muted headset, or capture
+/// without microphone permission, look the same.
+///
+/// Exact zeros rather than a level threshold, on purpose. The old "microphone
+/// too quiet" alert used a level threshold and nagged people who were only
+/// listening, which is why it was switched off. A working microphone never
+/// produces a run of exact zeros, even in a silent room — see
+/// `AudioSignal.isSilent` — so this cannot fire on a quiet room.
+struct DigitalSilenceWatch {
+    /// Unbroken exact-zero audio needed before the microphone counts as dead.
+    /// Long enough to ride out the few silent buffers a Bluetooth microphone
+    /// can deliver while it comes up.
+    static let defaultThresholdSeconds: Double = 5
+
+    let thresholdSeconds: Double
+    /// Exact-zero audio since the last sample that was not zero.
+    private(set) var silentRunSeconds: Double = 0
+    /// All the exact-zero audio seen since `reset()`, for the stop log.
+    private(set) var totalSilentSeconds: Double = 0
+    /// Whether the current run has reached `thresholdSeconds`.
+    private(set) var isSilent = false
+
+    init(thresholdSeconds: Double = DigitalSilenceWatch.defaultThresholdSeconds) {
+        self.thresholdSeconds = thresholdSeconds
+    }
+
+    /// Feeds one buffer and returns the verdict after it. A single non-zero
+    /// sample ends the run and clears the verdict at once.
+    @discardableResult
+    mutating func observe(_ samples: [Float], sampleRate: Double) -> Bool {
+        guard !samples.isEmpty, sampleRate > 0 else { return isSilent }
+        if AudioSignal.isSilent(samples) {
+            let seconds = Double(samples.count) / sampleRate
+            silentRunSeconds += seconds
+            totalSilentSeconds += seconds
+            if silentRunSeconds >= thresholdSeconds { isSilent = true }
+        } else {
+            silentRunSeconds = 0
+            isSilent = false
+        }
+        return isSilent
+    }
+
+    /// Forget the run (and the total) — a new recording, or a pause, which
+    /// leaves a gap the run must not be counted across.
+    mutating func reset(keepingTotal: Bool = false) {
+        silentRunSeconds = 0
+        isSilent = false
+        if !keepingTotal { totalSilentSeconds = 0 }
+    }
+}
+
 /// Computes a 0...1 RMS level from an audio buffer for VU meters.
 enum AudioMeter {
     static func level(from buffer: AVAudioPCMBuffer) -> Float {

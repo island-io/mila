@@ -294,12 +294,21 @@ struct Recording: Identifiable, Codable, Hashable {
     /// Set by `TranscriptionService` for audio too short or quiet to send.
     static let unusableAudioFailureReason =
         "The audio is too short or too quiet to transcribe."
+    /// Set by `TranscriptionService` for audio that is exact digital silence
+    /// from start to end: the microphone sent nothing at all, which a quiet
+    /// room never produces. Almost always a MacBook recorded with its lid
+    /// closed (#451), so the reason says so.
+    static let silentAudioFailureReason =
+        "The recording is completely silent: the microphone sent no sound at all. "
+        + "A MacBook's built-in microphone is switched off while its lid is closed."
 
-    /// Whether running Transcribe again could change the outcome. The two
+    /// Whether running Transcribe again could change the outcome. The
     /// reasons above describe the audio itself, so a retry fails the same
     /// way — the failed placeholder must not point the user at it.
     static func failureCanBeRetried(_ reason: String) -> Bool {
-        reason != missingAudioFailureReason && reason != unusableAudioFailureReason
+        reason != missingAudioFailureReason
+            && reason != unusableAudioFailureReason
+            && reason != silentAudioFailureReason
     }
 
     /// Total seconds of audio missing from the transcript.
