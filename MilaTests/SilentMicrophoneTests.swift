@@ -143,7 +143,14 @@ final class SilentMicrophoneWarningTests: XCTestCase {
 final class SilentAudioFailureReasonTests: XCTestCase {
 
     func test_exact_silence_gets_its_own_reason() {
-        XCTAssertEqual(TranscriptionService.unusableAudioFailureReason(durationSeconds: 1_680, peak: 0),
+        for source in [RecordingSource.microphone, .meeting] {
+            XCTAssertEqual(TranscriptionService.unusableAudioFailureReason(durationSeconds: 1_680, peak: 0,
+                                                                           source: source),
+                           Recording.silentAudioFailureReason)
+        }
+        // AAC residue on a silent recording that was compressed to .m4a.
+        XCTAssertEqual(TranscriptionService.unusableAudioFailureReason(durationSeconds: 1_680, peak: 1e-7,
+                                                                       source: .microphone),
                        Recording.silentAudioFailureReason)
         XCTAssertTrue(Recording.silentAudioFailureReason.contains("lid"))
     }
@@ -151,10 +158,22 @@ final class SilentAudioFailureReasonTests: XCTestCase {
     /// Quiet is not silent: a real microphone's noise floor keeps the general
     /// reason, and so does a clip too short to judge.
     func test_quiet_or_too_short_audio_keeps_the_general_reason() {
-        XCTAssertEqual(TranscriptionService.unusableAudioFailureReason(durationSeconds: 30, peak: 0.001),
+        XCTAssertEqual(TranscriptionService.unusableAudioFailureReason(durationSeconds: 30, peak: 0.001,
+                                                                       source: .microphone),
                        Recording.unusableAudioFailureReason)
-        XCTAssertEqual(TranscriptionService.unusableAudioFailureReason(durationSeconds: 0.1, peak: 0),
+        XCTAssertEqual(TranscriptionService.unusableAudioFailureReason(durationSeconds: 0.1, peak: 0,
+                                                                       source: .microphone),
                        Recording.unusableAudioFailureReason)
+    }
+
+    /// No microphone was recorded, so the microphone and the lid are not the
+    /// explanation.
+    func test_silence_without_a_microphone_keeps_the_general_reason() {
+        for source in [RecordingSource.systemAudio, .voiceMemo] {
+            XCTAssertEqual(TranscriptionService.unusableAudioFailureReason(durationSeconds: 60, peak: 0,
+                                                                           source: source),
+                           Recording.unusableAudioFailureReason)
+        }
     }
 
     /// Silent audio stays silent on every retry.

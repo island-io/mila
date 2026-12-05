@@ -113,14 +113,27 @@ final class TranscriptionService: ObservableObject {
     /// to clipping levels and produce ghost transcripts.
     static let minimumAudioPeak: Float = 0.005
 
+    /// Peak at or below which decoded audio counts as digital silence. Not
+    /// exactly 0: a silent recording compressed to `.m4a` can decode with
+    /// AAC residue around 1e-7, and a re-transcription of it should still
+    /// say what it said the first time. Far below any real room tone
+    /// (~1e-3), and ten times under the RMS `AdaptiveGainController` already
+    /// treats as dead silence.
+    static let digitalSilencePeak: Float = 1e-5
+
     /// The failure reason for audio rejected by the two thresholds above.
-    /// Long enough to judge yet with a peak of exactly 0, it is not quiet
-    /// speech but a microphone that sent nothing (#451); anything else keeps
-    /// the general "too short or too quiet". A too-short clip of zeros keeps
-    /// the general reason too — "too short" is true of it, and it is usually
-    /// auto-dropped anyway.
-    nonisolated static func unusableAudioFailureReason(durationSeconds: Double, peak: Float) -> String {
-        if peak == 0, durationSeconds >= minimumAudioDurationSeconds {
+    /// A microphone recording long enough to judge with a digitally silent
+    /// peak is not quiet speech but a microphone that sent nothing (#451);
+    /// anything else keeps the general "too short or too quiet". A too-short
+    /// clip of zeros keeps the general reason too — "too short" is true of
+    /// it, and it is usually auto-dropped anyway. So does audio that had no
+    /// microphone in it (system audio, an imported voice memo): the silent
+    /// reason blames the microphone and the MacBook lid.
+    nonisolated static func unusableAudioFailureReason(durationSeconds: Double, peak: Float,
+                                                       source: RecordingSource) -> String {
+        let recordsMicrophone = source == .microphone || source == .meeting
+        if recordsMicrophone, peak <= digitalSilencePeak,
+           durationSeconds >= minimumAudioDurationSeconds {
             return Recording.silentAudioFailureReason
         }
         return Recording.unusableAudioFailureReason
@@ -1790,7 +1803,7 @@ final class TranscriptionService: ObservableObject {
                 // sent nothing at all — almost always a MacBook recorded with
                 // its lid closed (#451) — and the reason should say so.
                 let rowReason = Self.unusableAudioFailureReason(
-                    durationSeconds: durationSeconds, peak: peak)
+                    durationSeconds: durationSeconds, peak: peak, source: working.source)
                 // Silently mark the recording failed instead of popping a
                 // modal alert. Queue-driven transcription runs in the
                 // background (post-record, crash recovery on launch,
