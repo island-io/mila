@@ -35,7 +35,7 @@ final class MenuBarPolicyTests: XCTestCase {
             $0.isStoppingRecording = true
             $0.activeJob = .recording(withSystemAudio: true)
             $0.sessionState = .stopping
-            $0.isPreparingModel = true
+            $0.isModelPreparationBlockingStart = true
             $0.isTranscriptionBusy = true
             $0.isImporting = true
             $0.microphoneEnabled = false
@@ -49,13 +49,11 @@ final class MenuBarPolicyTests: XCTestCase {
     func test_starting_outranks_preparation_processing_and_import() {
         let starting = input {
             $0.activeJob = .starting(.microphone)
-            $0.isPreparingModel = true
+            $0.isModelPreparationBlockingStart = true
             $0.isTranscriptionBusy = true
             $0.isImporting = true
         }
         XCTAssertEqual(MenuBarPolicy.status(for: starting), .starting)
-        XCTAssertEqual(MenuBarPolicy.status(for: input { $0.isCaptureStartInFlight = true }),
-                       .starting)
         XCTAssertFalse(MenuBarPolicy.canStart(starting))
         XCTAssertFalse(MenuBarPolicy.canStop(starting))
     }
@@ -64,7 +62,7 @@ final class MenuBarPolicyTests: XCTestCase {
         let recording = input {
             $0.activeJob = .recording(withSystemAudio: true)
             $0.sessionState = .recording
-            $0.isPreparingModel = true
+            $0.isModelPreparationBlockingStart = true
             $0.isTranscriptionBusy = true
             $0.isImporting = true
         }
@@ -76,7 +74,7 @@ final class MenuBarPolicyTests: XCTestCase {
         let paused = input {
             $0.activeJob = .recordingApp(processID: pid_t(42), includeMic: true)
             $0.sessionState = .paused
-            $0.isPreparingModel = true
+            $0.isModelPreparationBlockingStart = true
             $0.isTranscriptionBusy = true
         }
         XCTAssertEqual(MenuBarPolicy.status(for: paused), .paused)
@@ -105,7 +103,7 @@ final class MenuBarPolicyTests: XCTestCase {
 
     func test_preparing_processing_and_importing_are_distinct_disabled_states() {
         let preparing = input {
-            $0.isPreparingModel = true
+            $0.isModelPreparationBlockingStart = true
             $0.isTranscriptionBusy = true
             $0.isImporting = true
         }
@@ -131,8 +129,7 @@ final class MenuBarPolicyTests: XCTestCase {
         XCTAssertFalse(MenuBarPolicy.canStart(input { $0.activeJob = .importingFile(URL(fileURLWithPath: "/tmp/a.wav")) }))
         XCTAssertFalse(MenuBarPolicy.canStart(input { $0.activeJob = .recording(withSystemAudio: false) }))
         XCTAssertFalse(MenuBarPolicy.canStart(input { $0.isStoppingRecording = true }))
-        XCTAssertFalse(MenuBarPolicy.canStart(input { $0.isCaptureStartInFlight = true }))
-        XCTAssertFalse(MenuBarPolicy.canStart(input { $0.isPreparingModel = true }))
+        XCTAssertFalse(MenuBarPolicy.canStart(input { $0.isModelPreparationBlockingStart = true }))
     }
 
     func test_every_state_has_a_unique_shape_and_named_accessibility_text() {

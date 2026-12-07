@@ -174,12 +174,12 @@ final class MenuBarControllerTests: XCTestCase {
     }
 
     func test_preparing_and_importing_disable_start_while_open_stays_available() async {
-        state.input.isPreparingModel = true
+        state.input.isModelPreparationBlockingStart = true
         controller.refresh()
         XCTAssertEqual(controller.status, .preparing)
         XCTAssertFalse(controller.canStart)
 
-        state.input.isPreparingModel = false
+        state.input.isModelPreparationBlockingStart = false
         state.input.isImporting = true
         controller.refresh()
         XCTAssertEqual(controller.status, .importing)

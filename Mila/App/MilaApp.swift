@@ -1381,6 +1381,7 @@ struct MilaApp: App {
         appDelegate.shareImporter = shareImporter
         appDelegate.configureMenuBar(actions: actions,
                                      transcription: transcription,
+                                     liveAISettings: liveAISettings,
                                      session: session,
                                      postRecording: postRecording,
                                      shareImporter: shareImporter,
@@ -2755,6 +2756,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// main window's `.onAppear` can run more than once.
     func configureMenuBar(actions: QuickActionsController,
                           transcription: TranscriptionService,
+                          liveAISettings: LiveAISettings,
                           session: RecordingSession,
                           postRecording: PostRecordingCoordinator,
                           shareImporter: RecordingShareImporter,
@@ -2772,8 +2774,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                     activeJob: actions.activeJob,
                     sessionState: session.state,
                     isStoppingRecording: actions.isStoppingRecording,
-                    isCaptureStartInFlight: actions.captureStartInFlight,
-                    isPreparingModel: transcription.isPreparingModel,
+                    isModelPreparationBlockingStart: actions.modelPreparationBlocksRecordStart,
                     isImporting: shareImporter.isImporting
                         || shareImporter.isStaging
                         || Self.isFileImport(actions.activeJob),
@@ -2814,6 +2815,8 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                               configImporter.objectWillChange.eraseToAnyPublisher(),
                               store.objectWillChange.eraseToAnyPublisher(),
                               updater.objectWillChange.eraseToAnyPublisher(),
+                              liveAISettings.$transcribeWhileRecording.map { _ in () }.eraseToAnyPublisher(),
+                              liveAISettings.$forceLiveAIOnLowEndHardware.map { _ in () }.eraseToAnyPublisher(),
                               Self.menuBarTranscriptionChanges(transcription)
                           ])
     }
