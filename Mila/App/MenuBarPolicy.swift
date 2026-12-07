@@ -69,9 +69,7 @@ struct MenuBarStatusInput {
     var activeJob: QuickActionsController.ActiveJob = .none
     var sessionState: RecordingSession.State = .idle
     var isStoppingRecording = false
-    /// Synchronous bring-up window, before `activeJob` becomes `.starting`.
-    var isCaptureStartInFlight = false
-    var isPreparingModel = false
+    var isModelPreparationBlockingStart = false
     /// A share import or a file import is holding/occupying the app.
     var isImporting = false
     /// Transcription/diarization job state — never `progress`.
@@ -93,13 +91,10 @@ enum MenuBarPolicy {
         if case .starting = input.activeJob {
             return .starting
         }
-        if input.isCaptureStartInFlight {
-            return .starting
-        }
         if isCaptureJob(input.activeJob) {
             return input.sessionState == .paused ? .paused : .recording
         }
-        if input.isPreparingModel {
+        if input.isModelPreparationBlockingStart {
             return .preparing
         }
         if input.isTranscriptionBusy {
@@ -121,8 +116,7 @@ enum MenuBarPolicy {
     static func canStart(_ input: MenuBarStatusInput) -> Bool {
         guard input.activeJob == .none else { return false }
         guard !input.isStoppingRecording else { return false }
-        guard !input.isCaptureStartInFlight else { return false }
-        guard !input.isPreparingModel else { return false }
+        guard !input.isModelPreparationBlockingStart else { return false }
         guard !input.isImporting else { return false }
         return input.microphoneEnabled || input.appAudioEnabled
     }
