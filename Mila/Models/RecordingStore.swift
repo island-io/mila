@@ -3,7 +3,6 @@ import AVFoundation
 import Combine
 import OSLog
 import MilaKit
-import TranscriptionCore
 
 private let recStoreLog = Logger(subsystem: "io.island.whisper.IslandWhisper", category: "RecordingStore")
 
@@ -114,13 +113,6 @@ final class RecordingStore: ObservableObject {
                 .appendingPathComponent("Mila-UITest-\(UUID())", isDirectory: true)
             self.init(rootDirectory: tmpRoot)
             if CommandLine.arguments.contains("--ui-test-seed-recording") {
-                let lines: [TranscriptSegment] = CommandLine.arguments.contains("--ui-test-seed-transcript-lines")
-                    ? [TranscriptSegment(start: 0, end: 0.5, text: "First seeded transcript line."),
-                       TranscriptSegment(start: 0.5, end: 1, text: "Second seeded transcript line.")]
-                    : []
-                let fullText = lines.isEmpty
-                    ? "Hello from the UI test seed recording."
-                    : lines.map(\.text).joined(separator: " ")
                 let seed = Recording(
                     title: "Seed Recording",
                     duration: 1.5,
@@ -128,8 +120,7 @@ final class RecordingStore: ObservableObject {
                     audioFileName: "seed.wav",
                     status: .completed,
                     language: "en",
-                    segments: lines,
-                    fullText: fullText
+                    fullText: "Hello from the UI test seed recording."
                 )
                 self.add(seed)
             }

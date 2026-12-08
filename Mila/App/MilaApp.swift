@@ -1162,7 +1162,12 @@ struct MilaApp: App {
                 .task { startMeetingDetectionIfNeeded() }
                 .task { await simulateMeetingEndedIfRequested() }
                 .task { await simulateSilentMicrophoneIfRequested() }
-                .task { await wireLiveAIPipeline() }
+                .task {
+                    #if DEBUG
+                    seedUITestTranscriptIfRequested()
+                    #endif
+                    await wireLiveAIPipeline()
+                }
                 .task { await injectFixtureWavIfRequested() }
                 .task { await runFinalizeRegressionIfRequested() }
                 .task { recordingSummarizer.backfillIfNeeded() }
@@ -1353,6 +1358,27 @@ struct MilaApp: App {
         Self.didCheckBundleRename = true
         BundleRelocator.relocateIfNeeded()
     }
+
+    #if DEBUG
+    /// Keep the initial window launch on the ordinary seeded-recording path.
+    /// Add the trim fixture once the main content has mounted.
+    private func seedUITestTranscriptIfRequested() {
+        let arguments = CommandLine.arguments
+        guard arguments.contains("--ui-test-clean-store"),
+              arguments.contains("--ui-test-seed-recording"),
+              arguments.contains("--ui-test-seed-transcript-lines"),
+              store.recordings.count == 1,
+              var seed = store.recordings.first,
+              seed.audioFileName == "seed.wav",
+              seed.segments.isEmpty else { return }
+        seed.segments = [
+            TranscriptSegment(start: 0, end: 0.5, text: "First seeded transcript line."),
+            TranscriptSegment(start: 0.5, end: 1, text: "Second seeded transcript line.")
+        ]
+        seed.fullText = seed.segments.map(\.text).joined(separator: " ")
+        store.update(seed)
+    }
+    #endif
 
     private func wireDelegate() {
         appDelegate.transcription = transcription

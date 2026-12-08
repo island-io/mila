@@ -70,6 +70,8 @@ final class RecordingBulkActionsUITests: XCTestCase {
         app.launch()
         defer { app.terminate() }
 
+        XCTAssertTrue(app.windows.firstMatch.waitForExistence(timeout: 10),
+                      "The main window must open before checking the transcript fixture")
         let recording = element(app, "sidebar.recording.Seed Recording")
         XCTAssertTrue(recording.waitForExistence(timeout: 10))
         recording.click()
