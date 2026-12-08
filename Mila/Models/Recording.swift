@@ -39,6 +39,46 @@ enum TranscriptionStatus: String, Codable {
     case failed
 }
 
+/// A stretch of a recording's audio, in seconds from the start of the audio
+/// file, that is NOT in its transcript because transcribing it failed —
+/// the remote server was unreachable (or refused) for that utterance during
+/// the recording and still was when the recording was finalized (#355). The
+/// audio itself is on disk; "Retry missing parts" in the detail view
+/// transcribes just these spans and inserts the result in time order.
+struct UntranscribedSpan: Codable, Hashable, Sendable {
+    var start: Double
+    var end: Double
+    /// True once the span's audio could not be read back from the file (past
+    /// its end, unreadable, or digital silence where the live path heard
+    /// sound). No upload can fix that, so the span is shown but never offered
+    /// for retry again. Nil — and omitted from recordings.json — otherwise.
+    var unreadable: Bool?
+
+    init(start: Double, end: Double, unreadable: Bool? = nil) {
+        self.start = start
+        self.end = end
+        self.unreadable = unreadable == true ? true : nil
+    }
+
+    /// Whether "Retry missing parts" can still do anything for this span.
+    var isRetryable: Bool { isValid && unreadable != true }
+
+    /// Finite, non-negative and non-empty. recordings.json is user-editable
+    /// and synced; a NaN, infinite or inverted span would trap the first time
+    /// it is turned into a frame count or a displayed duration, so invalid
+    /// ones are dropped at decode and never written (`Recording.init(from:)`).
+    var isValid: Bool {
+        start.isFinite && end.isFinite && start >= 0 && end > start
+            && end <= Self.maxSeconds
+    }
+
+    /// No recording is longer than a day; anything past it is a corrupt row.
+    static let maxSeconds: Double = 24 * 60 * 60
+
+    /// Zero for an invalid span, so a sum over spans can never go NaN.
+    var duration: Double { isValid ? end - start : 0 }
+}
+
 struct Recording: Identifiable, Codable, Hashable {
     var id: UUID
     var title: String
@@ -189,6 +229,98 @@ struct Recording: Identifiable, Codable, Hashable {
     /// row as it always did. Mirrored in MilaKit's `StoredRecording`.
     var retranscriptionPriorState: RetranscriptionPriorState?
 
+    /// Names proposed for still-unnamed speakers, waiting for the user to
+    /// accept or dismiss them (issue #348) — see `SpeakerNameSuggestion`.
+    /// Never applied on their own: accepting one goes through
+    /// `RecordingStore.setSpeakerName`.
+    ///
+    /// Keyed by raw speaker id like `speakerNames`, so every pass that
+    /// re-keys the ids clears it alongside the names (`TranscriptionService`'s
+    /// pass merge, `QuickActionsController.applyRediarizedSpeakers`). Omitted
+    /// from recordings.json when empty, so a row with none encodes
+    /// byte-identically to before the field existed. Deliberately NOT
+    /// mirrored in MilaKit's `StoredRecording` nor carried in a `.milashare`
+    /// (see the allowlists in `StoredRecordingDriftTests` and
+    /// `ShareManifestTests`): both expose confirmed names only.
+    var speakerNameSuggestions: [SpeakerNameSuggestion]
+
+    /// Audio the transcript is missing because transcribing it failed during
+    /// the recording and again at finalize — see `UntranscribedSpan`. Nil (and
+    /// omitted from recordings.json, so every complete row encodes exactly as
+    /// before) when the transcript covers the whole recording. Cleared by a
+    /// successful full pass (which re-transcribes everything) and shrunk by
+    /// `TranscriptionService.retryUntranscribedSpans`. Mirrored in MilaKit's
+    /// `StoredRecording`.
+    var untranscribedSpans: [UntranscribedSpan]?
+
+    /// Why the last transcription pass failed, in words the user can act on
+    /// — the server's own refusal ("Remote server returned HTTP 400: …
+    /// too large for this model"), a missing model, unusable audio (#376).
+    /// Before this a failed pass left only `.failed`, and the reason lived
+    /// in a one-time alert that a background run (a Voice Memo import, the
+    /// launch recovery sweep) usually raised with nobody looking.
+    ///
+    /// Set only together with `status == .failed` (`settleFailedPass`) and
+    /// cleared when a new pass starts. Read it through
+    /// `visibleTranscriptionFailureReason`, which also hides it under a
+    /// stopped transcription. Omitted from recordings.json when nil, so
+    /// every row that never failed encodes exactly as before.
+    ///
+    /// Deliberately NOT mirrored in MilaKit's `StoredRecording` nor carried
+    /// in a `.milashare` (see the allowlists in `StoredRecordingDriftTests`
+    /// and `ShareManifestTests`): it can quote a transcription server's
+    /// response, and a 401 from OpenAI quotes the (masked) API key. It is the
+    /// user's own failure for their own screen, not an MCP client's data.
+    var transcriptionFailureReason: String?
+
+    /// `transcriptionFailureReason` when it describes the row as it is now:
+    /// a failed, not stopped, transcription with a non-blank reason.
+    var visibleTranscriptionFailureReason: String? {
+        guard status == .failed, !isTranscriptionDeferred,
+              let reason = transcriptionFailureReason?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !reason.isEmpty else { return nil }
+        return reason
+    }
+
+    /// Longest stored failure reason. A server's error message is someone
+    /// else's text of unbounded length; this keeps a pathological one from
+    /// bloating recordings.json.
+    static let maxFailureReasonLength = 500
+
+    /// Set by the launch sweep when a row's audio is gone (`MilaApp`).
+    static let missingAudioFailureReason =
+        "The recording's audio file is missing, so it can't be transcribed."
+    /// Set by `TranscriptionService` for audio too short or quiet to send.
+    static let unusableAudioFailureReason =
+        "The audio is too short or too quiet to transcribe."
+    /// Set by `TranscriptionService` for audio that is exact digital silence
+    /// from start to end: the microphone sent nothing at all, which a quiet
+    /// room never produces. Almost always a MacBook recorded with its lid
+    /// closed (#451), so the reason says so.
+    static let silentAudioFailureReason =
+        "The recording is completely silent: the microphone sent no sound at all. "
+        + "A MacBook's built-in microphone is switched off while its lid is closed."
+
+    /// Whether running Transcribe again could change the outcome. The
+    /// reasons above describe the audio itself, so a retry fails the same
+    /// way — the failed placeholder must not point the user at it.
+    static func failureCanBeRetried(_ reason: String) -> Bool {
+        reason != missingAudioFailureReason
+            && reason != unusableAudioFailureReason
+            && reason != silentAudioFailureReason
+    }
+
+    /// Total seconds of audio missing from the transcript.
+    var untranscribedSeconds: Double {
+        (untranscribedSpans ?? []).reduce(0) { $0 + $1.duration }
+    }
+
+    /// The part of `untranscribedSeconds` "Retry missing parts" can still try.
+    var retryableUntranscribedSeconds: Double {
+        (untranscribedSpans ?? []).filter(\.isRetryable).reduce(0) { $0 + $1.duration }
+    }
+
     /// Whether the row holds any transcript text — what a re-run leaves in
     /// place until it completes.
     var hasTranscript: Bool {
@@ -244,17 +376,26 @@ struct Recording: Identifiable, Codable, Hashable {
     /// `.failed`, which would switch off everything keyed on `.completed`
     /// (island-io/mila#330). The failure itself is reported by the caller's
     /// `lastError` alert. Anything else — a first transcription, or a row
-    /// with no transcript left — becomes `.failed`, as before.
+    /// with no transcript left — becomes `.failed`, as before, and keeps
+    /// `reason` (`transcriptionFailureReason`) so the row can say why after
+    /// the alert is gone (#376). A row restored to `.completed` is not
+    /// failed, so it keeps no reason; one restored to `.failed` — a live
+    /// draft whose full pass had already failed — is failed again, and keeps
+    /// this run's reason (the earlier one was cleared when the re-run was
+    /// queued, and no longer describes the latest attempt anyway).
     ///
     /// A second Re-transcribe picked while this run was in flight changed
     /// `language` but queued nothing (`TranscriptionService.enqueue` refuses
     /// a recording already in flight), so undoing to the earlier transcript
     /// is right then too. The prior state is consumed either way: the row is
     /// settled.
-    mutating func settleFailedPass() {
+    mutating func settleFailedPass(reason: String? = nil) {
         if !restoreRetranscriptionPriorState() {
             status = .failed
         }
+        transcriptionFailureReason = status == .failed
+            ? reason.map { String($0.prefix(Self.maxFailureReasonLength)) }
+            : nil
         retranscriptionPriorState = nil
     }
 
@@ -289,7 +430,10 @@ struct Recording: Identifiable, Codable, Hashable {
          sharedBy: String? = nil,
          sharedAt: Date? = nil,
          transcriptionDeferredAt: Date? = nil,
-         retranscriptionPriorState: RetranscriptionPriorState? = nil) {
+         retranscriptionPriorState: RetranscriptionPriorState? = nil,
+         speakerNameSuggestions: [SpeakerNameSuggestion] = [],
+         untranscribedSpans: [UntranscribedSpan]? = nil,
+         transcriptionFailureReason: String? = nil) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
@@ -315,6 +459,9 @@ struct Recording: Identifiable, Codable, Hashable {
         self.sharedAt = sharedAt
         self.transcriptionDeferredAt = transcriptionDeferredAt
         self.retranscriptionPriorState = retranscriptionPriorState
+        self.speakerNameSuggestions = speakerNameSuggestions
+        self.untranscribedSpans = untranscribedSpans
+        self.transcriptionFailureReason = transcriptionFailureReason
     }
 
     var isTrashed: Bool { deletedAt != nil }
@@ -358,7 +505,8 @@ struct Recording: Identifiable, Codable, Hashable {
              appBundleID,
              summary, actionItems, voiceMemoUniqueID, voiceMemoFolderUUID,
              speakerNames, summaryLanguage, sharedBy, sharedAt, transcriptionDeferredAt,
-             retranscriptionPriorState
+             retranscriptionPriorState, speakerNameSuggestions,
+             untranscribedSpans, transcriptionFailureReason
         // `fullText` deliberately excluded — lives in a sidecar .txt file.
         // Legacy records that had it inline are decoded via the custom init.
         case fullText
@@ -396,6 +544,19 @@ struct Recording: Identifiable, Codable, Hashable {
         // stopped transcription instead of restoring it.
         self.retranscriptionPriorState = try? c.decodeIfPresent(RetranscriptionPriorState.self,
                                                                 forKey: .retranscriptionPriorState)
+        // `try?` for the same all-or-nothing reason: unconfirmed suggestions
+        // are the cheapest thing on the row to lose.
+        self.speakerNameSuggestions = (try? c.decodeIfPresent([SpeakerNameSuggestion].self,
+                                                              forKey: .speakerNameSuggestions)) ?? []
+        // `try?` for the same all-or-nothing reason: losing this costs only
+        // the "Retry missing parts" note, never the library.
+        let spans = try? c.decodeIfPresent([UntranscribedSpan].self, forKey: .untranscribedSpans)
+        let validSpans = (spans ?? []).filter(\.isValid)
+        self.untranscribedSpans = validSpans.isEmpty ? nil : validSpans
+        // `try?` for the same all-or-nothing reason: losing this costs only
+        // the explanation under a failed row, never the library.
+        self.transcriptionFailureReason = (try? c.decodeIfPresent(String.self,
+                                                                  forKey: .transcriptionFailureReason)) ?? nil
         // Legacy records still have fullText inline; new records leave it
         // empty here and RecordingStore loads it from the sidecar .txt.
         self.fullText = try c.decodeIfPresent(String.self, forKey: .fullText) ?? ""
@@ -433,6 +594,18 @@ struct Recording: Identifiable, Codable, Hashable {
         try c.encodeIfPresent(sharedAt, forKey: .sharedAt)
         try c.encodeIfPresent(transcriptionDeferredAt, forKey: .transcriptionDeferredAt)
         try c.encodeIfPresent(retranscriptionPriorState, forKey: .retranscriptionPriorState)
+        // Omitted when empty — the common case — so a row with no pending
+        // suggestion is byte-identical to what the previous release wrote.
+        if !speakerNameSuggestions.isEmpty {
+            try c.encode(speakerNameSuggestions, forKey: .speakerNameSuggestions)
+        }
+        let validSpans = (untranscribedSpans ?? []).filter(\.isValid)
+        if !validSpans.isEmpty {
+            try c.encode(validSpans, forKey: .untranscribedSpans)
+        }
+        // Omitted when nil — every row that never failed — so those encode
+        // byte-identically to what the previous release wrote.
+        try c.encodeIfPresent(transcriptionFailureReason, forKey: .transcriptionFailureReason)
         // fullText intentionally omitted — sidecar .txt is the source of truth.
     }
 

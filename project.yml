@@ -17,7 +17,7 @@ settings:
     SWIFT_STRICT_CONCURRENCY: minimal
     GENERATE_INFOPLIST_FILE: NO
     PRODUCT_BUNDLE_IDENTIFIER: io.island.whisper.IslandWhisper
-    MARKETING_VERSION: "1.9.7-beta.2"
+    MARKETING_VERSION: "2.0.0-beta.1"
     # 1.9.2-beta.2:
     #   * Recording no longer dies silently when the input device
     #     changes mid-session. A yanked USB mic / unplugged headset made
@@ -130,13 +130,17 @@ settings:
     #     labels at stop time so the final utterance gets its
     #     speaker label before saving (4 race fixes from Bugbot
     #     review). Still writes the .srt sidecar.
-    CURRENT_PROJECT_VERSION: "70"
+    CURRENT_PROJECT_VERSION: "74"
 
 packages:
   TranscriptionCore:
     path: Packages/TranscriptionCore
   MilaKit:
     path: Packages/MilaKit
+  # @try/@catch shim so an NSException from AVAudioEngine (installTap on a
+  # stale format, #385) becomes a Swift error instead of aborting the app.
+  ObjCExceptionCatcher:
+    path: Packages/ObjCExceptionCatcher
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
     revision: 066e75a8b3e99962685d6a90cdd5293ebffd9261
@@ -266,6 +270,8 @@ targets:
         product: TranscriptionCore
       - package: MilaKit
         product: MilaKit
+      - package: ObjCExceptionCatcher
+        product: ObjCExceptionCatcher
       - package: Sparkle
         product: Sparkle
       # Build-order only: the post-build script below copies the helper

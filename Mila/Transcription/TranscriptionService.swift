@@ -113,6 +113,32 @@ final class TranscriptionService: ObservableObject {
     /// to clipping levels and produce ghost transcripts.
     static let minimumAudioPeak: Float = 0.005
 
+    /// Peak at or below which decoded audio counts as digital silence. Not
+    /// exactly 0: a silent recording compressed to `.m4a` can decode with
+    /// AAC residue around 1e-7, and a re-transcription of it should still
+    /// say what it said the first time. Far below any real room tone
+    /// (~1e-3), and ten times under the RMS `AdaptiveGainController` already
+    /// treats as dead silence.
+    static let digitalSilencePeak: Float = 1e-5
+
+    /// The failure reason for audio rejected by the two thresholds above.
+    /// A microphone recording long enough to judge with a digitally silent
+    /// peak is not quiet speech but a microphone that sent nothing (#451);
+    /// anything else keeps the general "too short or too quiet". A too-short
+    /// clip of zeros keeps the general reason too — "too short" is true of
+    /// it, and it is usually auto-dropped anyway. So does audio that had no
+    /// microphone in it (system audio, an imported voice memo): the silent
+    /// reason blames the microphone and the MacBook lid.
+    nonisolated static func unusableAudioFailureReason(durationSeconds: Double, peak: Float,
+                                                       source: RecordingSource) -> String {
+        let recordsMicrophone = source == .microphone || source == .meeting
+        if recordsMicrophone, peak <= digitalSilencePeak,
+           durationSeconds >= minimumAudioDurationSeconds {
+            return Recording.silentAudioFailureReason
+        }
+        return Recording.unusableAudioFailureReason
+    }
+
     /// Shown when capture produced no samples at all — the microphone's
     /// problem, surfaced as the microphone's problem. See the guard in
     /// `transcribeOnceSegments`.
@@ -196,11 +222,67 @@ final class TranscriptionService: ObservableObject {
     private var worker: Task<Void, Never>?
     private var shutdownTask: Task<Void, Never>?
     private var prewarmTasks: [UUID: Task<Void, Never>] = [:]
+
+    /// Whether the local whisper model should stay resident between uses.
+    ///
+    /// Live transcription needs it warm for the whole session, so
+    /// `MilaApp` seeds this from `LiveAISettings.runsLivePipeline` (and keeps
+    /// it true while a recording that snapshotted the live pipeline is still
+    /// capturing). In batch-only mode it is false: nothing loads at launch,
+    /// the first real transcription after Stop loads on demand, and the model
+    /// is released once the queue drains with no other local users left.
+    ///
+    /// Defaults to `true` to preserve the historical warm-model behaviour for
+    /// hosts and integration tests that never wire live settings. Production
+    /// always seeds it explicitly, so the default does not affect the app.
+    /// Set this directly at launch, before `prewarm` can run. Use
+    /// `updateLocalModelRetention(_:)` for later changes: turning retention
+    /// off has to release an already-warm model, which is `async`.
+    var retainsLocalModel = true
+
+    /// Local-engine users currently holding the model — the batch worker for a
+    /// whole recording, one live utterance, dictation (its preload hold and its
+    /// final pass), a span-recovery pass, or a prewarm load. Incremented
+    /// synchronously on the main actor BEFORE the engine is touched, so an
+    /// idle release can never observe zero users in the gap between a load
+    /// and the transcribe that needs it, and ending one user cannot discard
+    /// another.
+    private var localModelUsers = 0
+
+    /// True while this service is awaiting `engine.unload()`. `waitForIdle`
+    /// includes it so a caller that awaits the queue sees the release too.
+    private var isReleasingLocalModel = false
+    /// Callers that asked for an idle release while one was already running.
+    /// They are resumed when it finishes and then re-check, because a new
+    /// user may have loaded the model during the unload.
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// Dictation holds that have not been ended yet (see
+    /// `beginLocalModelHold`). Ending one removes it here first, which is what
+    /// makes a second end of the same hold a no-op.
+    private var activeModelHolds: Set<UUID> = []
+    /// A hold's body, parked once its preload is done, until the hold ends.
+    private var modelHoldWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    /// True while a dictation hold's preload is inside `engine.loadIfNeeded`.
+    /// Every newly counted user that will call the local engine waits until it
+    /// returns — at admission, or (the batch worker, whose job may be remote)
+    /// at the top of `process`; see the sole-user check in
+    /// `beginLocalModelHold`.
+    private var isDictationPreloading = false
+    /// Users waiting out `isDictationPreloading` (`waitForDictationPreload`).
+    private var preloadWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Each hold's task — admission, preload, park, then handing the use back
+    /// — until it has fully finished, ended or not. `shutdown` drains these as
+    /// it drains prewarms, so a preload's load cannot outlive the teardown.
+    private var modelHoldTasks: [UUID: Task<Void, Never>] = [:]
+
     /// The recording `process(_:)` is working on, from the moment the worker
     /// pops it until `process` returns. Wider than `activeRecordingID`, which
-    /// is only published once the row has been flipped to `.running` — there
-    /// is a suspension (`remoteEngine.configure`) before that, and a stop that
-    /// lands in it must still find the run. See `deferTranscription(of:)`.
+    /// is only published once the row has been flipped to `.running`, so a
+    /// stop that arrives before that flip still finds the run. No suspension
+    /// precedes the flip today — the remote engine's `configure` did, until
+    /// the config went with the call (#376) — and this keeps one added later
+    /// safe. See `deferTranscription(of:)`.
     private var processingID: UUID?
 
     /// Recordings the user asked to abandon mid-run. Held in a thread-safe
@@ -262,6 +344,142 @@ final class TranscriptionService: ObservableObject {
         }
     }
 
+    // MARK: - Local model lifetime
+
+    /// Apply the preference synchronously, so rapid UI changes cannot be
+    /// reordered by task scheduling. Cleanup re-checks the current preference;
+    /// a queued OFF cleanup cannot overwrite a later ON decision. Callers may
+    /// await the returned task when they need to observe cleanup finishing.
+    @discardableResult
+    func updateLocalModelRetention(_ retains: Bool) -> Task<Void, Never> {
+        retainsLocalModel = retains
+        return Task { [weak self] in
+            guard let self else { return }
+            await self.releaseLocalModelIfIdle()
+        }
+    }
+
+    /// Run `body` as one local-model user. The retain is taken before any
+    /// engine call, so a release triggered by some other user finishing can
+    /// never land between this body's `loadIfNeeded` and its `transcribe`.
+    ///
+    /// `waitsForDictationPreload: false` is for a caller that may not touch
+    /// the local engine at all — the batch worker, whose job can go to the
+    /// remote backend — and so must not sit behind a local load it does not
+    /// need. Such a caller must call `waitForDictationPreload()` itself once
+    /// it knows it is local, before its first local engine call.
+    private func withLocalModelUse<T>(waitsForDictationPreload: Bool = true,
+                                      _ body: () async throws -> T) async rethrows -> T {
+        localModelUsers += 1
+        return try await continueCountedLocalModelUse(waitsForDictationPreload: waitsForDictationPreload, body)
+    }
+
+    /// The rest of `withLocalModelUse`, for a user that has ALREADY been
+    /// counted in `localModelUsers`: admission, the body, then handing the use
+    /// back. Exists for `beginLocalModelHold`, which has to count its user
+    /// synchronously in a non-async call and run the body later in a task.
+    /// Every caller must have incremented `localModelUsers` exactly once for
+    /// this call; the matching decrement happens here.
+    private func continueCountedLocalModelUse<T>(waitsForDictationPreload: Bool = true,
+                                                 _ body: () async throws -> T) async rethrows -> T {
+        // Admission waits for an in-flight release to FINISH, rather than
+        // assuming the engine executor processes independent calls FIFO.
+        // Counting this user first prevents another cleanup from overtaking it.
+        // It also waits out a dictation preload's load (#434), so no user can
+        // queue its own load + transcribe beside that load — unless the caller
+        // takes that wait itself, later, only if it turns out to need the
+        // local engine. The two never overlap: a release needs zero users, a
+        // preload counts as one.
+        while isReleasingLocalModel || (waitsForDictationPreload && isDictationPreloading) {
+            if isReleasingLocalModel {
+                await withCheckedContinuation { releaseWaiters.append($0) }
+            } else {
+                await waitForDictationPreload()
+            }
+        }
+        do {
+            let value = try await body()
+            await endLocalModelUse()
+            return value
+        } catch {
+            await endLocalModelUse()
+            throw error
+        }
+    }
+
+    /// Wait until no dictation preload is inside `engine.loadIfNeeded`. For a
+    /// counted user only: being counted is what keeps a NEW preload from
+    /// starting (a preload needs to be the sole user), so once this returns
+    /// the engine is this user's to queue on.
+    private func waitForDictationPreload() async {
+        while isDictationPreloading {
+            await withCheckedContinuation { preloadWaiters.append($0) }
+        }
+    }
+
+    private func endLocalModelUse() async {
+        localModelUsers = max(0, localModelUsers - 1)
+        await releaseLocalModelIfIdle()
+    }
+
+    /// True when nothing is using, queueing or expecting the local model.
+    ///
+    /// `retainsLocalModel` keeps it warm for live transcription; selecting
+    /// the remote backend releases it regardless of that preference, because
+    /// nothing local is going to call the engine. Not from under a counted
+    /// user, though: a batch job or a dictation's hold that began before the
+    /// switch keeps the model until it ends. `queue`/`processingID` are what
+    /// stop an unload BETWEEN two queued recordings (the next job must not pay
+    /// a reload), and `activeRecordingID` covers the moment a stopped worker's
+    /// UI slot is still being cleared.
+    private func canReleaseLocalModel() -> Bool {
+        if retainsLocalModel && !remoteSettings.isActive { return false }
+        return localModelUsers == 0
+            && !isReleasingLocalModel
+            && !cancellation.isStopped
+            && queue.isEmpty
+            && processingID == nil
+            && activeRecordingID == nil
+    }
+
+    /// Hand the model's memory back when it is genuinely idle. Safe to call
+    /// at any time; a no-op while any local user, queued job, live-retention
+    /// request or remote-backend switch still needs the engine.
+    ///
+    /// New users join the release barrier before touching the engine. Users
+    /// that already began are counted and keep this guard closed, so safety
+    /// does not depend on actor inbox ordering or a non-suspending unload.
+    private func releaseLocalModelIfIdle() async {
+        // Never enqueue a second unload that could straddle a fresh load.
+        // Wait for the running one, then re-evaluate: a new user may have
+        // loaded the model while it was in flight, in which case it must be
+        // released again once that user is done.
+        if isReleasingLocalModel {
+            await withCheckedContinuation { releaseWaiters.append($0) }
+            await releaseLocalModelIfIdle()
+            return
+        }
+        guard canReleaseLocalModel() else { return }
+        isReleasingLocalModel = true
+        await engine.unload()
+        isReleasingLocalModel = false
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
+    #if DEBUG
+    /// Local-model users counted right now. Test-only: lets a test prove a
+    /// prewarm got past its first check and is queued at the release barrier.
+    var localModelUserCountForTesting: Int { localModelUsers }
+
+    /// Wait for the prewarms tracked when this is called (a prewarm started
+    /// later is not included). Test-only.
+    func waitForPrewarmsForTesting() async {
+        for warm in Array(prewarmTasks.values) { await warm.value }
+    }
+    #endif
+
     // MARK: - Prewarm
 
     /// Pre-load the user's default model on the engine actor. Called
@@ -278,6 +496,16 @@ final class TranscriptionService: ObservableObject {
     /// pick the model the next recording is most likely to want.
     func prewarm(language: String) {
         guard !cancellation.isStopped else { return }
+        // Batch-only mode must not hold whisper's weights (or trigger the
+        // first CoreML compile) at launch. The first real transcription after
+        // Stop loads on demand instead.
+        guard retainsLocalModel, !remoteSettings.isActive else {
+            serviceLog.log("""
+                prewarm: skipping for lang=\(language, privacy: .public) — \
+                retains=\(self.retainsLocalModel) remote=\(self.remoteSettings.isActive)
+                """)
+            return
+        }
         guard let model = modelManager.model(for: language),
               modelManager.isInstalled(model) else {
             serviceLog.log("prewarm: skipping — no installed model for lang=\(language, privacy: .public)")
@@ -302,21 +530,225 @@ final class TranscriptionService: ObservableObject {
             // engine actor, but await ordering between two independent
             // Tasks is undefined, so we make it explicit here.
             await observerTask.value
-            guard !cancellation.isStopped, !Task.isCancelled else { return }
-            do {
-                try await engine.loadIfNeeded(modelURL: modelURL, displayName: displayName)
-                serviceLog.log("prewarm: completed for \(displayName, privacy: .public)")
-            } catch {
-                // Silent — the real transcription call will retry and
-                // can surface any error through its own path.
-                // The model name and the whisper error are app/model state,
-                // not user content — no recording is involved in a prewarm.
-                serviceLog.error("""
-                    prewarm: failed for \(displayName, privacy: .public) \
-                    (will retry on first use): \(error.localizedDescription, privacy: .public)
+            guard let self else { return }
+            guard !cancellation.isStopped, !Task.isCancelled,
+                  self.retainsLocalModel, !self.remoteSettings.isActive else {
+                serviceLog.log("""
+                    prewarm: skipping \(displayName, privacy: .public) before the load — \
+                    stopped=\(cancellation.isStopped) cancelled=\(Task.isCancelled) \
+                    retains=\(self.retainsLocalModel) remote=\(self.remoteSettings.isActive)
                     """)
+                return
+            }
+            // Stay a counted local user for the load so a retention flip
+            // during the (possibly ~13s) CoreML compile cannot unload under it.
+            await self.withLocalModelUse {
+                // Admission can wait for an in-flight release to finish, so
+                // check again before committing to a load that can take
+                // ~13 s: a shutdown, or retention switched back off, while
+                // this waited means nobody wants the model any more.
+                guard !cancellation.isStopped, !Task.isCancelled,
+                      self.retainsLocalModel, !self.remoteSettings.isActive else {
+                    serviceLog.log("""
+                        prewarm: skipping \(displayName, privacy: .public) after waiting on a release — \
+                        stopped=\(cancellation.isStopped) cancelled=\(Task.isCancelled) \
+                        retains=\(self.retainsLocalModel) remote=\(self.remoteSettings.isActive)
+                        """)
+                    return
+                }
+                do {
+                    try await engine.loadIfNeeded(modelURL: modelURL, displayName: displayName)
+                    serviceLog.log("prewarm: completed for \(displayName, privacy: .public)")
+                } catch {
+                    // Silent — the real transcription call will retry and
+                    // can surface any error through its own path.
+                    // The model name and the whisper error are app/model state,
+                    // not user content — no recording is involved in a prewarm.
+                    serviceLog.error("""
+                        prewarm: failed for \(displayName, privacy: .public) \
+                        (will retry on first use): \(error.localizedDescription, privacy: .public)
+                        """)
+                }
             }
         }
+    }
+
+    // MARK: - Dictation model hold (#434)
+
+    /// A dictation's claim on the local model, from the moment its capture
+    /// starts until its final one-shot pass has run. Opaque on purpose: only
+    /// `beginLocalModelHold` makes one, and `endLocalModelHold` ends it.
+    struct LocalModelHold: Equatable {
+        fileprivate let id: UUID
+    }
+
+    /// Start loading the model a dictation in `language` will need, and keep
+    /// it loaded until `endLocalModelHold` is called with the returned hold.
+    ///
+    /// **Why.** Dictation transcribes once, on the second hotkey press. In
+    /// batch-only mode nothing keeps the model resident (#393), so without
+    /// this every dictation paid the whole load — seconds for a large model —
+    /// AFTER the user had stopped speaking, and released it straight away.
+    /// Holding from the start overlaps the load with the mic coming up and
+    /// the user speaking, and the hold keeps the model in place for the live
+    /// overlay's ticks and the final pass. Ending the hold is what still
+    /// releases it in batch-only mode: the model is resident while a dictation
+    /// runs, not whenever a dictation hotkey is configured.
+    ///
+    /// **Lifetime.** The hold is one ordinary local-model user. It is counted
+    /// HERE, synchronously, exactly as `withLocalModelUse` counts before its
+    /// first suspension, so from this call on no idle release can start; one
+    /// already in flight is waited out by the same admission every other user
+    /// goes through (`continueCountedLocalModelUse`) before the preload
+    /// touches the engine. The use is handed back only once the hold has been
+    /// ended AND the preload's load has returned, so ending a hold mid-load
+    /// can never put an unload beside that load. `shutdown` ends every hold.
+    ///
+    /// The preload itself runs only while the hold is the sole local user;
+    /// with a batch job (or any other user) mid-flight or queued it is
+    /// skipped and the final pass loads on demand, and while it loads no
+    /// other user is admitted, so a dictation start can never swap the model
+    /// out between another user's load and its transcribe. The model is
+    /// resolved again when the preload runs. See the comment at the check.
+    ///
+    /// Returns nil — and takes nothing — when there is nothing to preload or
+    /// nothing to change: live retention (`retainsLocalModel`) already keeps
+    /// the model warm and must behave exactly as before, the remote backend
+    /// never touches the local engine, the service is shutting down, or the
+    /// language has no installed model (the final pass would skip too).
+    ///
+    /// The caller must end every non-nil hold exactly once; a second end of
+    /// the same hold is a no-op, so it cannot take another user's count.
+    func beginLocalModelHold(language: String) -> LocalModelHold? {
+        guard !cancellation.isStopped else { return nil }
+        guard !retainsLocalModel, !remoteSettings.isActive else {
+            serviceLog.log("""
+                dictation hold: none for lang=\(language, privacy: .public) — \
+                retains=\(self.retainsLocalModel) remote=\(self.remoteSettings.isActive)
+                """)
+            return nil
+        }
+        // The same resolution and install gate as the local branch of
+        // `transcribeLiveSegments`, so the preload warms exactly the model the
+        // final pass will ask for — and nothing when that pass would skip.
+        guard let model = modelManager.model(for: language),
+              modelManager.isInstalled(model) else {
+            serviceLog.log("dictation hold: none — no installed model for lang=\(language, privacy: .public)")
+            return nil
+        }
+        let observerTask: Task<Void, Never> = observerSetupTask
+        let id = UUID()
+        localModelUsers += 1
+        activeModelHolds.insert(id)
+        // No model name here: the preload resolves it again when it runs.
+        serviceLog.log("dictation hold: taken for lang=\(language, privacy: .public)")
+        // Weak, as in `prewarm`: a hold whose task has not run yet must not be
+        // what keeps a released service alive. Once running, the task holds
+        // the service until the hold ends, which `shutdown` guarantees.
+        modelHoldTasks[id] = Task { [weak self, engine, cancellation] in
+            // Bugbot #3: the preparation observer must be installed before
+            // the first `loadIfNeeded` — see `init`.
+            await observerTask.value
+            guard let self else { return }
+            await self.continueCountedLocalModelUse {
+                // Admission may have waited out a release. Re-check before a
+                // load that can take seconds: a hold ended in the meantime (a
+                // cancelled or failed start), a shutdown, live retention
+                // switched on (live mode loads on demand, as before) or the
+                // remote backend selected all mean nobody needs this load.
+                //
+                // And preload only while this hold is the ONLY local user.
+                // The engine keeps one context, and a user's `loadIfNeeded`
+                // and `transcribe` are two engine calls: another model's load
+                // queued between them swaps the context, so a batch job could
+                // be transcribed by the dictation's model. That race predates
+                // this hold — the dictation's own final pass can hit it — but
+                // a preload must not add a second trigger. When anyone else
+                // is mid-flight, the final pass loads on demand as before,
+                // and the hold still keeps whatever is loaded from being
+                // released when they finish. A queued job whose worker has
+                // not counted itself yet is treated the same way (the
+                // `queue`/`processingID` test `canReleaseLocalModel` uses):
+                // it would load its own model straight after the preload.
+                //
+                // The check alone would leave a gap: a user counted just after
+                // it could still get its load onto the engine's queue ahead of
+                // the preload's, which the executor's priority order allows.
+                // So `isDictationPreloading` is raised in the same turn as the
+                // check and holds every newly counted user that will call the
+                // local engine until the preload's load has returned.
+                //
+                // The model is resolved again here, as late as possible, so a
+                // download that finished or a model changed in Settings while
+                // admission waited is what gets warmed.
+                let current = self.modelManager.model(for: language)
+                    .flatMap { self.modelManager.isInstalled($0) ? $0 : nil }
+                if let current, self.activeModelHolds.contains(id), !cancellation.isStopped,
+                   !self.retainsLocalModel, !self.remoteSettings.isActive,
+                   self.localModelUsers == 1, self.queue.isEmpty, self.processingID == nil {
+                    let modelURL = self.modelManager.url(for: current)
+                    let displayName = current.displayName
+                    self.isDictationPreloading = true
+                    do {
+                        try await engine.loadIfNeeded(modelURL: modelURL, displayName: displayName)
+                        serviceLog.log("dictation hold: preloaded \(displayName, privacy: .public)")
+                    } catch {
+                        // Best-effort, like prewarm: the final pass retries
+                        // the load and reports a failure through its own path.
+                        serviceLog.error("""
+                            dictation hold: preload failed for \(displayName, privacy: .public) \
+                            (the final pass will retry): \(error.localizedDescription, privacy: .public)
+                            """)
+                    }
+                    self.isDictationPreloading = false
+                    let admitted = self.preloadWaiters
+                    self.preloadWaiters.removeAll()
+                    admitted.forEach { $0.resume() }
+                } else {
+                    serviceLog.log("""
+                        dictation hold: skipping the preload for lang=\(language, privacy: .public) \
+                        (\(current?.displayName ?? "no installed model", privacy: .public)) — \
+                        held=\(self.activeModelHolds.contains(id)) \
+                        stopped=\(cancellation.isStopped) retains=\(self.retainsLocalModel) \
+                        remote=\(self.remoteSettings.isActive) users=\(self.localModelUsers, privacy: .public) \
+                        queued=\(self.queue.count, privacy: .public) processing=\(self.processingID != nil)
+                        """)
+                }
+                await self.waitForModelHoldToEnd(id)
+            }
+            self.modelHoldTasks[id] = nil
+        }
+        return LocalModelHold(id: id)
+    }
+
+    /// End `hold`: the dictation's final pass has run, or it was cancelled,
+    /// failed to start, or is being torn down. Once the hold's preload has
+    /// returned, its use is handed back, which releases the model in
+    /// batch-only mode if nothing else is using it.
+    ///
+    /// Idempotent: ending a hold that already ended does nothing. Returns the
+    /// hold's task while it is still winding down, so a caller (tests) can
+    /// await the release; nil once it has finished.
+    @discardableResult
+    func endLocalModelHold(_ hold: LocalModelHold) -> Task<Void, Never>? {
+        if activeModelHolds.remove(hold.id) != nil {
+            modelHoldWaiters.removeValue(forKey: hold.id)?.resume()
+        }
+        return modelHoldTasks[hold.id]
+    }
+
+    /// Park a hold's body until `endLocalModelHold` ends it. Returns at once
+    /// for a hold that already ended — including one ended before its task
+    /// first ran.
+    private func waitForModelHoldToEnd(_ id: UUID) async {
+        guard activeModelHolds.contains(id) else { return }
+        await withCheckedContinuation { modelHoldWaiters[id] = $0 }
+    }
+
+    /// A hold has been ended but its task has not finished handing the model
+    /// back yet. `waitForIdle` waits this out, as it waits out a release.
+    private var isModelHoldWindingDown: Bool {
+        modelHoldTasks.keys.contains { !activeModelHolds.contains($0) }
     }
 
     // MARK: - Public API
@@ -382,7 +814,17 @@ final class TranscriptionService: ObservableObject {
     /// per-test execution-time allowance.
     func waitForIdle(timeout: TimeInterval = 90) async {
         let deadline = Date().addingTimeInterval(timeout)
-        while (activeRecordingID != nil || !queue.isEmpty) && Date() < deadline {
+        // `worker`/`isReleasingLocalModel` carry the tail the queue state
+        // alone can't see: the worker has popped its last job but is still
+        // writing the result or handing the model back. An ENDED dictation
+        // hold is the same kind of tail; one still in force is not waited
+        // for — it lasts as long as its dictation, not as long as any work.
+        while Date() < deadline {
+            if worker == nil,
+               !isReleasingLocalModel,
+               !isModelHoldWindingDown,
+               activeRecordingID == nil,
+               queue.isEmpty { return }
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
     }
@@ -458,7 +900,120 @@ final class TranscriptionService: ObservableObject {
     }
 
     func transcribeOnceSegments(samples: [Float], language: String, audioCtx: Int32?) async -> [TranscriptSegment] {
-        guard !cancellation.isStopped else { return [] }
+        switch await transcribeLiveSegments(samples: samples, language: language, audioCtx: audioCtx) {
+        case .transcribed(let segments):
+            return segments
+        case .skipped, .failed:
+            return []
+        case .connectionUnavailable(let message):
+            // A one-shot caller (dictation) has nothing to retry with — the
+            // audio it handed over is gone once this returns — so a lost
+            // connection is still a failure the user has to hear about here.
+            // Only `LiveTranscriber`, which keeps the audio and retries, goes
+            // through `transcribeLiveSegments` directly and skips the alert.
+            if lastError == nil {
+                lastError = "Live transcription failed: \(message)"
+            }
+            return []
+        }
+    }
+
+    /// What one live-path transcription attempt came to. See
+    /// `transcribeLiveSegments`.
+    enum LiveTranscriptionOutcome {
+        /// The backend answered. Empty when it heard no speech. For the
+        /// remote backend this is also proof that the server is reachable.
+        case transcribed([TranscriptSegment])
+        /// There was nothing to transcribe, or nobody wants the result: the
+        /// service is shutting down, the call was cancelled, or the capture
+        /// was silent. Not a gap in the transcript.
+        case skipped
+        /// Transcription SHOULD have happened and did not, and sending the
+        /// same audio straight back would not help: the server refused the
+        /// request (bad key, bad model, a non-retryable HTTP error), the
+        /// backend is not configured, or the local model is missing / threw.
+        /// Remote refusals are reported through `lastError`. The live
+        /// transcriber records the audio as a gap so it can be retried at
+        /// finalize (#355).
+        case failed
+        /// The remote server could not be REACHED, or said it is temporarily
+        /// unavailable (`isTransientRemoteFailure`). Nothing is wrong with the
+        /// audio or the configuration, and the same request should succeed
+        /// once the server is back. NOT reported through `lastError`: a short
+        /// Wi-Fi drop mid-meeting used to pop a blocking "Transcription error"
+        /// alert while the recording carried on fine underneath it (#355).
+        /// The associated value is the error's user-facing text.
+        case connectionUnavailable(String)
+    }
+
+    /// Whether `error` means "try again shortly" rather than "this request is
+    /// wrong".
+    ///
+    /// Two families:
+    ///  * transport failures where no HTTP response came back at all — no
+    ///    network, the connection dropped or timed out, the host could not be
+    ///    resolved or connected to, the TLS handshake failed (a captive portal
+    ///    or a network switch mid-handshake), cellular data not allowed;
+    ///  * an answer that itself says "temporarily": 408, 502, 503, 504, and a
+    ///    429 rate limit — but NOT OpenAI's `insufficient_quota` 429, which no
+    ///    amount of waiting fixes.
+    ///
+    /// Everything else the server answered stays a hard, visible error: 401,
+    /// 403, 404, 400, 500 (a self-hosted server's "Failed to decode audio",
+    /// #147), an unparseable body, an empty result, a missing configuration.
+    /// A mistyped host (`cannotFindHost`) is indistinguishable from DNS being
+    /// down, so it counts as transient here; the record-start probe
+    /// (`probeRemoteBackendIfActive`) is what reports a host that never
+    /// resolves.
+    nonisolated static func isTransientRemoteFailure(_ error: Error) -> Bool {
+        if let remote = error as? RemoteWhisperEngine.RemoteError {
+            guard case .http(let status, let body) = remote else { return false }
+            switch status {
+            case 408, 502, 503, 504:
+                return true
+            case 429:
+                return !body.contains("insufficient_quota")
+            default:
+                return false
+            }
+        }
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .notConnectedToInternet,
+             .networkConnectionLost,
+             .timedOut,
+             .cannotConnectToHost,
+             .cannotFindHost,
+             .dnsLookupFailed,
+             .secureConnectionFailed,
+             .cannotLoadFromNetwork,
+             .resourceUnavailable,
+             .dataNotAllowed,
+             .internationalRoamingOff,
+             .callIsActive:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Per-request idle timeout for a short clip: twice the audio's length,
+    /// at least 30 s, never more than the whole-recording hour. A live
+    /// utterance (≤ ~30 s, padded to 5 s) gets 30–60 s instead of the hour a
+    /// whole-recording upload needs — that hour is what let one stalled
+    /// connection hold the live queue and Stop's drain (#355).
+    nonisolated static func shortClipRequestTimeout(sampleCount: Int) -> TimeInterval {
+        let seconds = Double(sampleCount) / Double(WhisperAudioFormat.sampleRate)
+        return min(RemoteWhisperEngine.wholeRecordingTimeout, max(30, seconds * 2))
+    }
+
+    /// The live transcriber's entry point: the same routing as
+    /// `transcribeOnceSegments`, but a remote connectivity failure comes back
+    /// as `.connectionUnavailable` instead of an alert, so the caller can keep
+    /// the audio and retry it once the connection is back (#355). Hard
+    /// failures are surfaced through `lastError` exactly as before.
+    func transcribeLiveSegments(samples: [Float], language: String, audioCtx: Int32?) async -> LiveTranscriptionOutcome {
+        guard !cancellation.isStopped else { return .skipped }
         // Nothing was captured: don't hand it to any backend. The remote one
         // uploads a header-only file and gets back `HTTP 500: Failed to decode
         // audio.`, which the user reads as "the transcription server is down"
@@ -470,7 +1025,7 @@ final class TranscriptionService: ObservableObject {
             if lastError == nil {
                 lastError = Self.noAudioCapturedMessage
             }
-            return []
+            return .skipped
         }
         // Remote backend: route dictation/live utterances to the configured
         // endpoint too, so the user's "global backend" choice holds for every
@@ -480,20 +1035,22 @@ final class TranscriptionService: ObservableObject {
             guard remoteSettings.isConfigured,
                   let config = remoteSettings.currentConfig(for: language) else {
                 serviceLog.log("transcribeOnceSegments: SKIP — remote backend active but not configured")
-                return []
+                return .failed
             }
-            await remoteEngine.configure(config)
-            guard !cancellation.isStopped else { return [] }
             do {
-                let segs = try await remoteEngine.transcribe(samples: samples,
-                                                             language: language,
-                                                             audioCtx: audioCtx,
-                                                             progress: nil,
-                                                             isCancelled: { [cancellation] in cancellation.isStopped })
-                guard !cancellation.isStopped else { return [] }
-                return segs
+                // The clip's own config goes with the call: the engine also
+                // serves batch passes, possibly in another language and so
+                // to another model id (see `RemoteTranscribing`, #376).
+                let segs = try await remoteEngine.transcribe(
+                    samples: samples,
+                    language: language,
+                    config: config,
+                    requestTimeout: Self.shortClipRequestTimeout(sampleCount: samples.count),
+                    isCancelled: { [cancellation] in cancellation.isStopped })
+                guard !cancellation.isStopped else { return .skipped }
+                return .transcribed(segs)
             } catch {
-                if cancellation.isStopped || error is CancellationError { return [] }
+                if cancellation.isStopped || error is CancellationError { return .skipped }
                 // Log at .error: a remote failure (401/transport/server) repeats
                 // on every utterance for the whole recording and silently empties
                 // the live pane. Error level so it's visible in `log show`
@@ -511,8 +1068,17 @@ final class TranscriptionService: ObservableObject {
                 // for the banner. (Issue #213, CWE-532.)
                 serviceLog.error("""
                     transcribeOnceSegments(remote): FAILED \
+                    transient=\(Self.isTransientRemoteFailure(error), privacy: .public) \
                     error=\(RemoteWhisperEngine.RemoteError.logMessage(for: error), privacy: .public)
                     """)
+                // The server could not be reached, or is temporarily
+                // unavailable — not a configuration problem. Hand it back to
+                // the caller instead of the blocking alert: the live
+                // transcriber keeps the audio and retries it, and shows a
+                // non-blocking banner meanwhile (#355).
+                if Self.isTransientRemoteFailure(error) {
+                    return .connectionUnavailable(error.localizedDescription)
+                }
                 // Surface the failure instead of returning a silently-empty
                 // result that's indistinguishable from "no speech". Set once
                 // (only when nothing is already showing) so a per-utterance
@@ -522,38 +1088,226 @@ final class TranscriptionService: ObservableObject {
                 if lastError == nil {
                     lastError = "Live transcription failed: \(error.localizedDescription)"
                 }
-                return []
+                return .failed
             }
         }
         let candidate = modelManager.model(for: language)
         guard let model = candidate,
               modelManager.isInstalled(model) else {
             serviceLog.log("transcribeOnceSegments: SKIP — model not installed for lang=\(language, privacy: .public) candidate=\(candidate?.name ?? "nil", privacy: .public) installed=\(self.modelManager.installed, privacy: .public)")
-            return []
+            return .failed
         }
         let modelURL = modelManager.url(for: model)
         let startedAt = Date()
         serviceLog.log("transcribeOnceSegments: loading model=\(model.name, privacy: .public) at \(modelURL.path, privacy: .public)")
-        // Bugbot #3: make sure the preparation observer is installed
-        // before `loadIfNeeded` — see `init` for the race.
-        await observerSetupTask.value
-        guard !cancellation.isStopped else { return [] }
-        do {
-            try await engine.loadIfNeeded(modelURL: modelURL,
-                                          displayName: model.displayName)
-            guard !cancellation.isStopped else { return [] }
-            let segs = try await engine.transcribe(samples: samples,
-                                                   language: language,
-                                                   audioCtx: audioCtx,
-                                                   progress: nil,
-                                                   isCancelled: { [cancellation] in cancellation.isStopped })
-            guard !cancellation.isStopped else { return [] }
-            serviceLog.log("transcribeOnceSegments: model=\(model.name, privacy: .public) lang=\(language, privacy: .public) samples=\(samples.count, privacy: .public) elapsed=\(Date().timeIntervalSince(startedAt), privacy: .public)s segs=\(segs.count, privacy: .public)")
-            return segs
-        } catch {
-            if cancellation.isStopped || error is CancellationError { return [] }
-            serviceLog.error("transcribeOnceSegments: FAILED model=\(model.name, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
-            return []
+        // One local user from the load through the transcribe. Without this
+        // retain, an idle release kicked off by another caller could free the
+        // context in the suspension between `loadIfNeeded` and `transcribe`.
+        return await withLocalModelUse {
+            // Bugbot #3: make sure the preparation observer is installed
+            // before `loadIfNeeded` — see `init` for the race.
+            await observerSetupTask.value
+            guard !cancellation.isStopped else { return .skipped }
+            do {
+                try await engine.loadIfNeeded(modelURL: modelURL,
+                                              displayName: model.displayName)
+                guard !cancellation.isStopped else { return .skipped }
+                let segs = try await engine.transcribe(samples: samples,
+                                                       language: language,
+                                                       audioCtx: audioCtx,
+                                                       progress: nil,
+                                                       isCancelled: { [cancellation] in cancellation.isStopped })
+                guard !cancellation.isStopped else { return .skipped }
+                serviceLog.log("transcribeOnceSegments: model=\(model.name, privacy: .public) lang=\(language, privacy: .public) samples=\(samples.count, privacy: .public) elapsed=\(Date().timeIntervalSince(startedAt), privacy: .public)s segs=\(segs.count, privacy: .public)")
+                return .transcribed(segs)
+            } catch {
+                if cancellation.isStopped || error is CancellationError { return .skipped }
+                serviceLog.error("transcribeOnceSegments: FAILED model=\(model.name, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+                return .failed
+            }
+        }
+    }
+
+
+    // MARK: - Untranscribed spans (#355)
+
+    /// What `transcribeSpans` came back with: the recovered segments, in
+    /// absolute recording time, unlabelled and with trimmed text; and the
+    /// spans that are still missing.
+    struct SpanTranscription {
+        var segments: [TranscriptSegment]
+        var unresolved: [UntranscribedSpan]
+        /// Whether the BACKEND failed for at least one span (unreachable or
+        /// refused). False when every unresolved span was only unreadable
+        /// audio — no server problem to report.
+        var backendFailed = false
+    }
+
+    /// Transcribe ONLY `spans` of the audio at `audioURL` — the utterances the
+    /// live path gave up on — through the same backend routing as the live
+    /// path. Used at finalize (`LiveTranscriber.recoverUntranscribedAudio`)
+    /// and by "Retry missing parts" (`retryUntranscribedSpans`); the
+    /// whole-WAV batch pass would re-key every speaker and drop the user's
+    /// names, and re-transcribe lines the user deleted.
+    ///
+    /// A span is resolved only when the backend actually ANSWERED for its
+    /// audio — an empty answer for real audio is silence, and fine. A slice
+    /// that cannot be read, reads empty or reads as digital silence is a
+    /// mismatch between the span and the file, not proof there was nothing
+    /// said, so it stays unresolved (and visible) rather than being dropped.
+    ///
+    /// The first span the server cannot be REACHED for ends the attempt:
+    /// every remaining span is returned unresolved without its own upload, so
+    /// an outage costs one request timeout, not one per span. A refusal is
+    /// per span (a 500 on one slice says nothing about the next), so it keeps
+    /// that span and moves on — otherwise "Retry missing parts" would hit the
+    /// same bad span first, forever, and never reach the others.
+    func transcribeSpans(_ spans: [UntranscribedSpan],
+                         audioURL: URL,
+                         language: String) async -> SpanTranscription {
+        // One model retain for the WHOLE span batch. Each span is its own
+        // local use (via `transcribeLiveSegments`), but without this outer
+        // user a release could unload between spans — a reload per utterance
+        // — and, worse, a gap where an idle release and the next span's load
+        // could interleave. This outer use never calls the engine itself, and
+        // on the remote backend nothing here does, so it does not wait out a
+        // dictation preload (#434); a local span's own use in
+        // `transcribeLiveSegments` waits at admission instead.
+        return await withLocalModelUse(waitsForDictationPreload: false) {
+            await transcribeSpansHoldingModel(spans, audioURL: audioURL, language: language)
+        }
+    }
+
+    private func transcribeSpansHoldingModel(_ spans: [UntranscribedSpan],
+                                             audioURL: URL,
+                                             language: String) async -> SpanTranscription {
+        var recovered: [TranscriptSegment] = []
+        var unresolved: [UntranscribedSpan] = []
+        var gaveUp = false
+        var backendFailed = false
+        for span in spans {
+            if gaveUp || cancellation.isStopped || !span.isRetryable {
+                unresolved.append(span)
+                continue
+            }
+            let samples: [Float]
+            do {
+                samples = try AudioConvert.loadAsWhisperSamples(url: audioURL, from: span.start, to: span.end)
+            } catch {
+                let ns = error as NSError
+                serviceLog.error("""
+                    transcribeSpans: could not read span \(span.start, privacy: .public)–\(span.end, privacy: .public)s \
+                    [\(ns.domain, privacy: .public) \(ns.code, privacy: .public)]
+                    """)
+                unresolved.append(UntranscribedSpan(start: span.start, end: span.end, unreadable: true))
+                continue
+            }
+            // Nothing on disk for this span, or nothing audible in it. The
+            // live path only ever records spans of audio it heard, so this is
+            // the file and the span disagreeing — keep the gap visible rather
+            // than declaring it resolved. Not sent: the silence guard in
+            // `transcribeLiveSegments` would raise the "no audio was
+            // captured" alert for what is a perfectly good recording.
+            if samples.isEmpty || AudioSignal.isSilent(samples) {
+                serviceLog.error("""
+                    transcribeSpans: span \(span.start, privacy: .public)–\(span.end, privacy: .public)s \
+                    read \(samples.count, privacy: .public) samples with no signal — kept as missing
+                    """)
+                // Permanent: re-reading the same file gives the same answer,
+                // so it stays visible but is never retried.
+                unresolved.append(UntranscribedSpan(start: span.start, end: span.end, unreadable: true))
+                continue
+            }
+            let duration = Double(samples.count) / Double(WhisperAudioFormat.sampleRate)
+            let outcome = await transcribeLiveSegments(
+                samples: LiveTranscriber.paddedUtterance(samples),
+                language: language, audioCtx: nil)
+            switch outcome {
+            case .transcribed(let segs):
+                for seg in segs {
+                    let text = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    // Same rules as the live VAD path: drop text hallucinated
+                    // into the padding, clamp the end to the real audio.
+                    guard !text.isEmpty, seg.start < duration else { continue }
+                    recovered.append(TranscriptSegment(start: span.start + seg.start,
+                                                       end: span.start + min(seg.end, duration),
+                                                       text: text))
+                }
+            case .skipped:
+                unresolved.append(span)
+            case .failed:
+                unresolved.append(span)
+                backendFailed = true
+            case .connectionUnavailable:
+                unresolved.append(span)
+                backendFailed = true
+                gaveUp = true
+            }
+        }
+        serviceLog.log("""
+            transcribeSpans: \(spans.count, privacy: .public) spans → \
+            \(recovered.count, privacy: .public) segments, \(unresolved.count, privacy: .public) still missing \
+            gaveUp=\(gaveUp, privacy: .public)
+            """)
+        return SpanTranscription(segments: recovered, unresolved: unresolved,
+                                 backendFailed: backendFailed)
+    }
+
+    /// `incoming` merged into `existing` by start time. Ties keep `existing`
+    /// first, so the result is deterministic.
+    nonisolated static func insertedInTimeOrder<T>(_ incoming: [T],
+                                                   into existing: [T],
+                                                   start: (T) -> Double) -> [T] {
+        guard !incoming.isEmpty else { return existing }
+        return (existing + incoming).enumerated()
+            .sorted { (start($0.element), $0.offset) < (start($1.element), $1.offset) }
+            .map(\.element)
+    }
+
+    /// Recordings whose "Retry missing parts" is running. Changes only on a
+    /// user action, so it is safe on this App-level object.
+    @Published private(set) var spanRetryIDs: Set<UUID> = []
+
+    /// "Retry missing parts": transcribe the recording's `untranscribedSpans`
+    /// from its audio and insert what comes back into the transcript in time
+    /// order, keeping every existing line, speaker label and name. Spans that
+    /// still fail stay on the row. Does nothing while a full pass for the
+    /// recording is queued or running — that pass replaces the transcript
+    /// (and clears the spans) anyway.
+    func retryUntranscribedSpans(of recordingID: UUID) async {
+        guard !spanRetryIDs.contains(recordingID),
+              !isQueuedOrActive(recordingID),
+              let row = store.recordings.first(where: { $0.id == recordingID }),
+              let spans = row.untranscribedSpans, spans.contains(where: \.isRetryable) else { return }
+        spanRetryIDs.insert(recordingID)
+        defer { spanRetryIDs.remove(recordingID) }
+        let result = await transcribeSpans(spans,
+                                           audioURL: store.audioURL(for: row),
+                                           language: row.transcriptLanguage)
+        // Re-read: the user kept working while the uploads ran. Apply only if
+        // the row still has the same gaps — a full pass that ran meanwhile
+        // already replaced the whole transcript.
+        guard var live = store.recordings.first(where: { $0.id == recordingID }),
+              live.untranscribedSpans == spans,
+              !isQueuedOrActive(recordingID) else { return }
+        let recovered = result.segments
+        if !recovered.isEmpty {
+            live.segments = Self.insertedInTimeOrder(recovered, into: live.segments) { $0.start }
+            live.fullText = live.segments
+                .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+        }
+        live.untranscribedSpans = result.unresolved.isEmpty ? nil : result.unresolved
+        store.update(live)
+        if !recovered.isEmpty, !live.isTrashed {
+            TranscriptExporter.writeSRT(for: live, in: store.recordingsDirectory)
+        }
+        // A user-initiated retry that recovered nothing because of the SERVER
+        // must say so. Unreadable audio is not a server problem: it is now
+        // marked on the span and shown in the note instead.
+        if result.backendFailed, recovered.isEmpty, lastError == nil {
+            lastError = "Couldn't transcribe the missing parts — the transcription server is still unreachable or refused them. They're kept on the recording; try again later."
         }
     }
 
@@ -658,11 +1412,25 @@ final class TranscriptionService: ObservableObject {
         preparationStatus = nil
         let warming = Array(prewarmTasks.values)
         warming.forEach { $0.cancel() }
+        // End every dictation hold, whoever owns it: a parked hold would
+        // otherwise never finish, and the drain below waits for each one.
+        // Its owner's own end later is a no-op. A hold whose task has not
+        // started yet skips its preload (`activeModelHolds` is checked first).
+        // Users parked behind a preload still loading (at admission, or a
+        // local batch job at the top of `process`) are let in when its load
+        // returns, and then see the stop and skip.
+        let holding = Array(modelHoldTasks.values)
+        for id in activeModelHolds {
+            modelHoldWaiters.removeValue(forKey: id)?.resume()
+        }
+        activeModelHolds.removeAll()
         let task = Task { [remoteEngine, engine] in
             await remoteEngine.shutdown()
-            // Drain already-started prewarms before freeing local resources;
-            // otherwise a late model load could recreate them after teardown.
+            // Drain already-started prewarms and dictation preloads before
+            // freeing local resources; otherwise a late model load could
+            // recreate them after teardown.
             for warm in warming { await warm.value }
+            for hold in holding { await hold.value }
             await engine.shutdown()
         }
         shutdownTask = task
@@ -742,11 +1510,9 @@ final class TranscriptionService: ObservableObject {
     /// status: a `.pending` row that is still being finalized has no run yet.
     ///
     /// `processingID` counts as active: between the worker popping a job and
-    /// `activeRecordingID` being published there is a suspension
-    /// (`remoteEngine.configure`), and `deferTranscription` finds the run
-    /// there — so the control has to be offered there too, or it blinks out
-    /// for the length of a network round trip. A row that is queued AGAIN
-    /// while its previous run is still stopping (Transcribe clicked during
+    /// `activeRecordingID` being published, `deferTranscription` already
+    /// finds the run, so the control is offered there too. A row that is
+    /// queued AGAIN while its previous run is still stopping (Transcribe clicked during
     /// "Stopping…", see `enqueue`) is simply queued: the new run is what the
     /// control would stop.
     func isQueuedOrActive(_ recordingID: UUID) -> Bool {
@@ -767,7 +1533,15 @@ final class TranscriptionService: ObservableObject {
     private func run() async {
         while !cancellation.isStopped, !Task.isCancelled, let next = popNext() {
             processingID = next.id
-            await process(next)
+            // Hold the local model for the whole job (load + transcribe +
+            // diarization). Ending it is what may release an idle model, and
+            // the queue check inside `canReleaseLocalModel` keeps a queued
+            // next job from paying a reload. A dictation preload is waited out
+            // at the top of `process`, by a local job only: a job sent to the
+            // remote backend must not sit behind a local load it never uses.
+            await withLocalModelUse(waitsForDictationPreload: false) {
+                await process(next)
+            }
             processingID = nil
             if stoppingRecordingID == next.id { stoppingRecordingID = nil }
             // A stop that landed during this run belongs to this run, and the
@@ -776,7 +1550,12 @@ final class TranscriptionService: ObservableObject {
             // recording's next Transcribe.
             cancellation.remove(next.id)
         }
+        // The queue is drained and no job owns the engine. Hand a batch-only
+        // session's weights back now; with live retention on this is a no-op.
+        // `worker` clears first so an enqueue that lands during the unload
+        // starts a fresh worker, which joins the release barrier before loading.
         worker = nil
+        await releaseLocalModelIfIdle()
     }
 
     private func popNext() -> Recording? {
@@ -791,6 +1570,16 @@ final class TranscriptionService: ObservableObject {
     }
 
     private func process(_ recording: Recording) async {
+        // Admission let this job past a dictation preload because it might go
+        // to the remote backend (see `run`). A local one waits it out here,
+        // before its snapshot and its `.running` flip, so the row reads
+        // queued meanwhile and a Stop in that wait is caught just below
+        // (#434). Nothing suspends between this check and the backend choice
+        // further down, so the job that skips the wait is the job that goes
+        // remote; and being counted keeps a new preload from starting after it.
+        if !remoteSettings.isActive {
+            await waitForDictationPreload()
+        }
         guard !cancellation.isStopped else { return }
         // The user may have hit Cancel between enqueue and now. Don't spin up
         // the model just to throw the result away.
@@ -842,20 +1631,31 @@ final class TranscriptionService: ObservableObject {
         // entirely (a remote-only user may never have downloaded a `.bin`);
         // local keeps the existing "is the model installed yet?" guards.
         let useRemote = remoteSettings.isActive
+        // One read for the pass: it decides both whether pyannote runs below
+        // and what the remote engine does with a diarizing model's labels
+        // (`offlineDiarization`), and those two must agree.
+        let shouldDiarize = diarizationSettings.isConfigured
         let localModel: WhisperModel?
         let modelDisplayName: String
+        // The config this pass's remote requests go out with, handed to the
+        // engine with the call (see `RemoteTranscribing`, #376).
+        let remoteConfig: RemoteTranscriptionConfig?
         if useRemote {
             // Language-routed: a server whose primary model is Hebrew-only (the
             // ivrit.ai finetune) needs the English model id for English audio,
             // or the transcript comes back with Hebrew words spliced in.
             guard remoteSettings.isConfigured,
-                  let config = remoteSettings.currentConfig(for: working.language) else {
-                lastError = "Remote transcription is selected but not configured. Open Settings → Models to set the endpoint and API key."
-                markFailed(recording)
+                  var config = remoteSettings.currentConfig(for: working.language) else {
+                let reason = "Remote transcription is selected but not configured. Open Settings → Models to set the endpoint and API key."
+                lastError = reason
+                markFailed(recording, reason: reason)
                 return
             }
-            await remoteEngine.configure(config)
-            guard !cancellation.isStopped else { return }
+            // What the engine does with a diarizing model's labels when a
+            // long recording goes out in pieces depends on whether pyannote
+            // will label it below (#376).
+            config.offlineDiarization = shouldDiarize
+            remoteConfig = config
             localModel = nil
             // Label from the captured config, not remoteSettings — a Settings
             // edit mid-run must not change what's persisted to this
@@ -864,7 +1664,7 @@ final class TranscriptionService: ObservableObject {
         } else {
             guard let model = modelManager.model(for: working.language) else {
                 lastError = "No model selected."
-                markFailed(recording)
+                markFailed(recording, reason: "No transcription model is selected. Choose one in Settings → Models.")
                 return
             }
             guard modelManager.isInstalled(model) else {
@@ -874,17 +1674,20 @@ final class TranscriptionService: ObservableObject {
                 // would promise a wait that never ends and would hide the one
                 // recovery there is (#264).
                 let declined = modelManager.isDeclined(model)
-                lastError = declined
+                let reason = declined
                     ? "\(model.displayName) was deleted. Download it again in Settings → Models."
                     : "Whisper model is still downloading. Try again once it's ready."
+                lastError = reason
                 serviceLog.log("skipped: model \(model.name, privacy: .public) not installed yet (declined=\(declined, privacy: .public))")
-                markFailed(recording)
+                markFailed(recording, reason: reason)
                 return
             }
             localModel = model
+            remoteConfig = nil
             modelDisplayName = model.displayName
         }
-        let activeEngine: any TranscribingEngine = useRemote ? remoteEngine : engine
+        let localEngine = engine
+        let passRemoteEngine = remoteEngine
 
         // Snapshot pre-run summary state so the completion hook can tell
         // the summarizer "this was a re-transcription, force-regenerate."
@@ -898,11 +1701,10 @@ final class TranscriptionService: ObservableObject {
             .isEmpty
 
         // Flip the LIVE row to `.running` rather than writing the whole snapshot
-        // back — `await remoteEngine.configure` above is a suspension point the
-        // user can rename/file/delete the row through. See `mergePassResult`.
+        // back. See `mergePassResult`.
         // (`working` is deliberately NOT re-seeded from the result: the pass must
         // keep transcribing the `language` it just resolved a model for.)
-        // A stop that landed during `remoteEngine.configure` must win: once
+        // A stop that arrived before this point must win: once
         // the row reads `.running`, nothing would ever move it again (the
         // cancelled pass writes no status by design). Checked right before
         // the write, with no suspension in between, so it can't be missed.
@@ -920,8 +1722,10 @@ final class TranscriptionService: ObservableObject {
             $0.status = working.status
             $0.modelName = working.modelName
             // A pass is starting, so an earlier "stopped, transcribe later"
-            // no longer describes this row.
+            // — or an earlier failure's reason (#376) — no longer describes
+            // this row.
             $0.transcriptionDeferredAt = nil
+            $0.transcriptionFailureReason = nil
         }
 
         let recordingID = recording.id
@@ -951,7 +1755,7 @@ final class TranscriptionService: ObservableObject {
         do {
             // Local backend needs the whisper weights loaded (and the CoreML
             // encoder compiled) before transcribing. The remote engine has no
-            // weights — `configure` already ran above.
+            // weights to load.
             if let localModel {
                 try await engine.loadIfNeeded(modelURL: modelManager.url(for: localModel),
                                               displayName: localModel.displayName)
@@ -976,7 +1780,8 @@ final class TranscriptionService: ObservableObject {
             let audioURL = store.audioURL(for: working)
             let samples = try AudioConvert.loadAsWhisperSamples(url: audioURL)
             let durationSeconds = Double(samples.count) / Double(WhisperAudioFormat.sampleRate)
-            let peak = samples.map { abs($0) }.max() ?? 0
+            // Allocation-free: `map { abs }.max()` copied the whole array.
+            let peak = WhisperEngine.peakMagnitude(samples)
             // The audio FILENAME is title-derived (`freshAudioURL`), so it is
             // `.private`; the sample count, duration and peak are the numbers
             // that make a silent-capture report diagnosable and stay public.
@@ -994,6 +1799,11 @@ final class TranscriptionService: ObservableObject {
             // confident-looking transcript — that's the "every empty
             // recording got the same Hebrew test phrase" bug.
             if durationSeconds < Self.minimumAudioDurationSeconds || peak < Self.minimumAudioPeak {
+                // Exact digital silence is not "too quiet": the microphone
+                // sent nothing at all — almost always a MacBook recorded with
+                // its lid closed (#451) — and the reason should say so.
+                let rowReason = Self.unusableAudioFailureReason(
+                    durationSeconds: durationSeconds, peak: peak, source: working.source)
                 // Silently mark the recording failed instead of popping a
                 // modal alert. Queue-driven transcription runs in the
                 // background (post-record, crash recovery on launch,
@@ -1015,7 +1825,10 @@ final class TranscriptionService: ObservableObject {
                 // otherwise see an unchanged transcript with no explanation.
                 if settleUnusableRerun(
                     id: recordingID,
-                    reason: "Re-transcription skipped: the audio is too short or too quiet to transcribe. The earlier transcript was kept."
+                    alert: rowReason == Recording.silentAudioFailureReason
+                        ? "Re-transcription skipped: the recording is completely silent. The earlier transcript was kept."
+                        : "Re-transcription skipped: the audio is too short or too quiet to transcribe. The earlier transcript was kept.",
+                    rowReason: rowReason
                 ) { return }
                 working.status = .failed
                 working.fullText = ""
@@ -1033,6 +1846,7 @@ final class TranscriptionService: ObservableObject {
                     $0.status = working.status
                     $0.fullText = working.fullText
                     $0.segments = working.segments
+                    $0.transcriptionFailureReason = rowReason
                 }
                 return
             }
@@ -1041,7 +1855,6 @@ final class TranscriptionService: ObservableObject {
             // transcription (in-process via ggml). They use independent
             // compute paths (Python/MPS vs whisper.cpp/Metal) and both read
             // from the same WAV file, so parallelism is safe and saves time.
-            let shouldDiarize = diarizationSettings.isConfigured
             let diarPythonPath = diarizationSettings.pythonPath
 
             async let diarizeTask: [SpeakerTurn] = {
@@ -1069,7 +1882,10 @@ final class TranscriptionService: ObservableObject {
                         """)
                     return turns
                 } catch is CancellationError {
-                    serviceLog.log("speaker diarization stopped")
+                    // The pass was stopped, the queue is shutting down, or
+                    // transcription threw and leaving the scope cancelled this
+                    // child (see below).
+                    serviceLog.log("speaker diarization cancelled")
                     return []
                 } catch {
                     // `SpeakerDiarizer.Error.diarizationFailed` wraps the
@@ -1094,39 +1910,66 @@ final class TranscriptionService: ObservableObject {
             // this run so there's no cross-recording state to reset.
             let progressCoalescer = ProgressCoalescer()
 
-            async let transcribeTask = activeEngine.transcribe(
-                samples: samples,
-                language: working.language,
-                // Batch path: imported files / post-record full-WAV
-                // transcription. We don't have a labelled fixture set
-                // for this distribution (variable length, mic, noise
-                // profile), so opt out of the live-VAD-tuned audio_ctx
-                // truncation and use whisper's default 1500-token
-                // context. This is a deliberate fix from PR #32 review:
-                // applying the formula here regressed WER on the CI
-                // e2e short-clip case (en_numbers_and_dates 5.17s,
-                // 0.29 → 0.36 on ggml-tiny).
-                audioCtx: 0,
-                progress: { [weak self, progressCoalescer] p in
-                    // Cheap, lock-guarded, no allocation on the hot path.
-                    // Only schedule a main-actor flush when one isn't already
-                    // pending — that's what caps the flood.
-                    guard progressCoalescer.offer(Double(p)) else { return }
-                    Task { @MainActor [weak self, progressCoalescer] in
-                        let latest = progressCoalescer.flush()
-                        guard let self, self.activeRecordingID == recordingID else { return }
-                        self.progress = latest
-                    }
-                },
-                // Polled by whisper.cpp's abort_callback between every
-                // compute step. Reads against the lock-protected flag set so
-                // the cross-thread access is sound.
-                isCancelled: { [cancellation] in
-                    cancellation.contains(recordingID)
+            let onProgress: @Sendable (Float) -> Void = { [weak self, progressCoalescer] p in
+                // Cheap, lock-guarded, no allocation on the hot path.
+                // Only schedule a main-actor flush when one isn't already
+                // pending — that's what caps the flood.
+                guard progressCoalescer.offer(Double(p)) else { return }
+                Task { @MainActor [weak self, progressCoalescer] in
+                    let latest = progressCoalescer.flush()
+                    guard let self, self.activeRecordingID == recordingID else { return }
+                    self.progress = latest
                 }
-            )
+            }
+            // Polled by whisper.cpp's abort_callback between every
+            // compute step. Reads against the lock-protected flag set so
+            // the cross-thread access is sound.
+            let isCancelled: @Sendable () -> Bool = { [cancellation] in
+                cancellation.contains(recordingID)
+            }
 
-            let (speakerTurns, segments) = try await (diarizeTask, transcribeTask)
+            // Called directly, not as a second `async let`: an `async let`
+            // captures `samples` by copying the reference, so the engine's
+            // in-place auto-gain would copy the whole recording again (#403).
+            // `consume` hands the only reference to the engine instead;
+            // diarization still runs concurrently as the child task above.
+            //
+            // Transcription is awaited first, so a transcription that FAILS is
+            // reported the moment it fails (#376): awaiting diarization first
+            // held a remote refusal that came back in seconds until pyannote
+            // had finished the whole file — minutes to hours on a long
+            // recording, with the row reading "running" and 0 segments all
+            // along. A throw here leaves the scope with `diarizeTask`
+            // un-awaited, which cancels it, and `SpeakerDiarizer.runPython`
+            // terminates the subprocess on cancellation. A pass that succeeds
+            // still waits for diarization exactly as before.
+            let segments: [TranscriptSegment]
+            if let remoteConfig {
+                // The pass's own config goes with the call (#376).
+                segments = try await passRemoteEngine.transcribe(
+                    samples: consume samples,
+                    language: working.language,
+                    config: remoteConfig,
+                    progress: onProgress,
+                    isCancelled: isCancelled)
+            } else {
+                segments = try await localEngine.transcribe(
+                    samples: consume samples,
+                    language: working.language,
+                    // Batch path: imported files / post-record full-WAV
+                    // transcription. We don't have a labelled fixture set
+                    // for this distribution (variable length, mic, noise
+                    // profile), so opt out of the live-VAD-tuned audio_ctx
+                    // truncation and use whisper's default 1500-token
+                    // context. This is a deliberate fix from PR #32 review:
+                    // applying the formula here regressed WER on the CI
+                    // e2e short-clip case (en_numbers_and_dates 5.17s,
+                    // 0.29 → 0.36 on ggml-tiny).
+                    audioCtx: 0,
+                    progress: onProgress,
+                    isCancelled: isCancelled)
+            }
+            let speakerTurns = await diarizeTask
 
             // Cover the narrow window where transcription completed BEFORE the
             // user hit Cancel (so the abort_callback never tripped) but the
@@ -1205,7 +2048,8 @@ final class TranscriptionService: ObservableObject {
             // summary regeneration, compression) belongs to a new transcript.
             if text.isEmpty, settleUnusableRerun(
                 id: recordingID,
-                reason: "Re-transcription produced no text. The earlier transcript was kept."
+                alert: "Re-transcription produced no text. The earlier transcript was kept.",
+                rowReason: Self.noSpeechReason
             ) { return }
 
             working.segments = enrichedSegments
@@ -1216,8 +2060,13 @@ final class TranscriptionService: ObservableObject {
             // re-transcribes of a renamed recording hit this in practice.
             working.speakerNames = [:]
             working.fullText = text
+            // Never shorter than the audio this pass just decoded: a
+            // transcript ends at the last words, and a quiet tail (or, for a
+            // remote recording sent in pieces, a last piece with no words in
+            // it, #376) must not cut the recording's length — playback, seek
+            // and the list all read it.
             if let lastEnd = enrichedSegments.last?.end, lastEnd > 0 {
-                working.duration = lastEnd
+                working.duration = max(lastEnd, durationSeconds)
             }
             working.status = text.isEmpty ? .failed : .completed
             // Auto-drop accidental short+empty captures (issue #61): a clip
@@ -1248,6 +2097,11 @@ final class TranscriptionService: ObservableObject {
                 $0.fullText = working.fullText
                 $0.duration = working.duration
                 $0.modelName = working.modelName
+                $0.transcriptionFailureReason = working.status == .failed
+                    ? Self.noSpeechReason : nil
+                // A full pass transcribed the whole audio, so no part of it
+                // is missing any more (#355).
+                $0.untranscribedSpans = nil
                 // Only a pass that actually produced segments owns this. Such a
                 // pass re-keyed every SPEAKER_NN, so names bound to the old IDs
                 // would now label a different voice — hence the reset above. A
@@ -1257,6 +2111,11 @@ final class TranscriptionService: ObservableObject {
                 if !enrichedSegments.isEmpty {
                     clearedSpeakerNames = $0.speakerNames
                     $0.speakerNames = working.speakerNames
+                    // Pending name suggestions are keyed by the same old IDs
+                    // and would now point at a different voice. Unlike the
+                    // names they fold nothing into a profile, so they are
+                    // simply dropped; the post-pass suggester asks again.
+                    $0.speakerNameSuggestions = []
                 }
             }) else {
                 serviceLog.log("""
@@ -1339,6 +2198,16 @@ final class TranscriptionService: ObservableObject {
                 [\(ns.domain, privacy: .public) \(ns.code, privacy: .public)]: \
                 \(error.localizedDescription, privacy: .private)
                 """)
+            // A remote refusal has a log-safe form that keeps what the line
+            // above has to hide — the HTTP status — without the server's
+            // bytes (`RemoteError.logDescription`, #213). Without it a failed
+            // Voice Memo upload left no trace a user could send us (#376).
+            if let remoteError = error as? RemoteWhisperEngine.RemoteError {
+                serviceLog.error("""
+                    remote transcription of \(recordingID.uuidString.prefix(8), privacy: .public) \
+                    failed: \(remoteError.logDescription, privacy: .public)
+                    """)
+            }
             // A failed pass produced no transcript, so `status` is the ONLY
             // field it owns here — in particular it must not overwrite
             // `speakerNames`/`segments`, which it never re-keyed. Merging onto
@@ -1347,9 +2216,13 @@ final class TranscriptionService: ObservableObject {
             // A failed re-run is undone as a stop undoes it — the earlier
             // transcript is still there, with its own status, language and
             // model — and reported through `lastError` below
-            // (`Recording.settleFailedPass`).
-            mergePassResult(id: recording.id) { $0.settleFailedPass() }
-            lastError = "Transcription failed: \(error.localizedDescription)"
+            // (`Recording.settleFailedPass`). A pass that leaves the row
+            // `.failed` also keeps the reason on it (#376): `lastError` is
+            // one alert, and a background pass (a Voice Memo import, the
+            // launch recovery) usually raises it with nobody looking.
+            let reason = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            mergePassResult(id: recording.id) { $0.settleFailedPass(reason: reason) }
+            lastError = "Transcription failed: \(reason)"
         }
     }
 
@@ -1419,7 +2292,8 @@ final class TranscriptionService: ObservableObject {
     /// by undoing it exactly as a failed re-run is undone
     /// (`Recording.settleFailedPass`): the earlier transcript, segments and
     /// speaker names stay, and the status, language and model that describe
-    /// them come back. `reason` is reported through `lastError`.
+    /// them come back. `alert` is reported through `lastError`; `rowReason`
+    /// is kept on a row restored to `.failed`.
     ///
     /// Returns false, changing nothing, unless the LIVE row is a re-run in
     /// flight whose earlier transcript is still there
@@ -1431,21 +2305,30 @@ final class TranscriptionService: ObservableObject {
     /// turn. A row the user sent to Recently Deleted mid-pass is settled the
     /// same way but raises no alert, as a finished pass skips its user-facing
     /// completion work for one.
-    private func settleUnusableRerun(id: UUID, reason: String) -> Bool {
+    private func settleUnusableRerun(id: UUID, alert: String, rowReason: String) -> Bool {
         guard var probe = store.recordings.first(where: { $0.id == id }),
               probe.restoreRetranscriptionPriorState() else { return false }
         serviceLog.log("""
             \(id.uuidString.prefix(8), privacy: .public) re-run produced no usable \
             text — keeping the earlier transcript
             """)
-        mergePassResult(id: id) { $0.settleFailedPass() }
-        if !probe.isTrashed { lastError = reason }
+        // A reason goes on the row too: a re-run of a draft that had already
+        // failed is restored to `.failed`, and has to keep saying why once
+        // the alert is gone (a row restored to `.completed` keeps none). The
+        // row's own wording, not the alert's: the alert reports what this
+        // re-run did, the row says what is wrong with the recording, and the
+        // header shows it after "Transcription failed:".
+        mergePassResult(id: id) { $0.settleFailedPass(reason: rowReason) }
+        if !probe.isTrashed { lastError = alert }
         return true
     }
 
-    private func markFailed(_ recording: Recording) {
-        mergePassResult(id: recording.id) { $0.settleFailedPass() }
+    private func markFailed(_ recording: Recording, reason: String) {
+        mergePassResult(id: recording.id) { $0.settleFailedPass(reason: reason) }
     }
+
+    /// Kept on a row whose pass finished without a single word.
+    static let noSpeechReason = "No speech was recognized in the audio."
 
     /// Whether the completion hook must force-regenerate the summary. True
     /// when the row had a summary when the pass started — and ALSO when it

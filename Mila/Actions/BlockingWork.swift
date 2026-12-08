@@ -67,15 +67,36 @@ import Foundation
 /// | `RenameRecordingSheet` "Suggest" | one modal sheet, guarded by `isFetchingName` | 1 |
 /// | `LLMSettings.diagnose` (Settings → Test) | one Settings panel, user-driven | 1 |
 /// | `ProcessGitCommandRunner` via `ObsidianGitSyncer` | an `actor`, and `sync` issues its commands sequentially | 1 |
+/// | `SpeakerDiarizer.runPython` via `SubprocessRunner` | `diarize` runs on the serial transcription queue; `embedSpeakers` runs once per finished pass or user rename (`OfflineVoiceEmbedder`); health check and installs are user-driven from Settings | a few |
+/// | `DiarizationBootstrap` pip installs + codesign via `SubprocessRunner` | one `inFlightBootstrap`, and its steps run sequentially | 1 |
+/// | `ModelManager` CoreML `unzip` via `SubprocessRunner` | one per finished encoder download, user-driven | 1 |
+/// | `DiagnosticReporter` `ditto` via `SubprocessRunner` | one "Send diagnostics" action, user-driven | 1 |
 ///
 /// Even with every one of those in flight at once — a batch summary sweep
-/// during a live meeting while an Obsidian sync runs — that is ~7 children and
-/// ~28 threads, transient, against a per-process limit in the hundreds.
+/// during a live meeting while an Obsidian sync runs, plus a diarization pass
+/// and a bootstrap — that is ~10-12 children and under 50 threads, transient,
+/// against a per-process limit in the hundreds.
 ///
 /// Note this is the SAME bound as before. The old code created exactly the same
 /// number of work items; the only difference is that they used to contend for a
 /// capped shared pool, which is what starved. The change does not raise
 /// concurrency, it moves where the concurrency lands.
+///
+/// The other kind of caller blocks on an audio DEVICE rather than a child:
+/// `MicrophoneRecorder` and `InputLevelMonitor` run their `AVAudioEngine`
+/// bring-up and teardown here (#436). Each one is started by a user action —
+/// a Record click, a dictation press, a restart of the Settings → Audio level
+/// meter (switching the input, reopening the pane, a recording ending) — or
+/// by a recording's own recovery: a rebuild after a stall or a configuration
+/// change, one at a time per recording and throttled. There is no fixed
+/// count per recorder (a rebuild's teardown, a stop and an abandoned
+/// bring-up can overlap), but each normally finishes in a moment, so only a
+/// handful are alive. A device wedged on the HAL queue keeps every thread
+/// that touched it for as long as it stays wedged, so while it does the
+/// count grows with the user's retries and recordings — human-paced, so tens
+/// at the very worst. On the cooperative pool the same retries cost one of
+/// ~one-per-core threads each, and a handful of them stalled every async path
+/// in the app.
 ///
 /// **Do not add a cap here.** A limit on thread creation inside this type would
 /// re-queue blocked work behind a bound — which is precisely the failure this
@@ -89,10 +110,54 @@ enum BlockingWork {
     /// to prefer this over `Thread.detachNewThread`: the point of the change
     /// is to make "who is blocked on what" legible, and an unnamed thread is
     /// not.
+    ///
+    /// `qualityOfService` is the thread's own: a dedicated thread does not
+    /// inherit the priority of the task that is waiting for it, so work the
+    /// user is actively waiting on (a microphone they just asked to start)
+    /// says so here.
     static func onDedicatedThread(named name: String,
+                                  qualityOfService: QualityOfService = .default,
                                   _ body: @escaping @Sendable () -> Void) {
         let thread = Thread(block: body)
         thread.name = name
+        thread.qualityOfService = qualityOfService
         thread.start()
+    }
+
+    /// Run `body` on a thread of its own and await what it returns.
+    ///
+    /// The awaiting task is suspended on a continuation for the whole time
+    /// `body` runs, so it holds no cooperative-pool thread: if `body` never
+    /// returns, the cost is the one dedicated thread, and every other task in
+    /// the process keeps running. That is the point for calls that can wedge
+    /// on a device — `AVAudioEngine.stop()` on a Bluetooth headset stuck
+    /// mid-profile-switch (#436) — where a `Task.detached` parked one of the
+    /// pool's ~one-per-core threads per retry until async work everywhere in
+    /// the app stalled.
+    ///
+    /// Not cancellation-responsive, on purpose: nothing can unblock a thread
+    /// parked in the kernel. A caller that needs a bound races this against a
+    /// deadline and abandons it; the abandoned wait is a suspended task, not a
+    /// parked thread.
+    static func run<T>(named name: String,
+                       qualityOfService: QualityOfService = .default,
+                       _ body: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            onDedicatedThread(named: name, qualityOfService: qualityOfService) {
+                continuation.resume(returning: body())
+            }
+        }
+    }
+
+    /// `run(named:qualityOfService:_:)` for a `body` that throws; the error is
+    /// rethrown to the awaiting task.
+    static func run<T>(named name: String,
+                       qualityOfService: QualityOfService = .default,
+                       _ body: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            onDedicatedThread(named: name, qualityOfService: qualityOfService) {
+                continuation.resume(with: Result { try body() })
+            }
+        }
     }
 }

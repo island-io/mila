@@ -233,7 +233,17 @@ final class ShareManifestTests: XCTestCase {
             // Mid-re-run bookkeeping; set so the key-set test below sees the
             // key and can hold it to the allowlist.
             retranscriptionPriorState: .init(status: .completed, language: "he",
-                                             modelName: "Earlier model"))
+                                             modelName: "Earlier model"),
+            // Pending, unaccepted suggestion; set so the key-set test below
+            // sees the key and can hold it to the allowlist.
+            speakerNameSuggestions: [
+                SpeakerNameSuggestion(speaker: "SPEAKER_01", name: "John",
+                                      evidence: "hi there, John here", origin: .transcript),
+            ],
+            // Local repair bookkeeping; set so the key-set test sees the key.
+            untranscribedSpans: [UntranscribedSpan(start: 12, end: 15.5)],
+            // The sender's last failure; set so the key-set test sees the key.
+            transcriptionFailureReason: "Remote server returned HTTP 400.")
     }
 
     func test_payload_strips_machine_specific_fields_and_keeps_content() throws {
@@ -327,6 +337,21 @@ final class ShareManifestTests: XCTestCase {
             // completed transcript in the language the manifest states; the
             // sender's in-flight run is not its concern.
             "retranscriptionPriorState",
+            // Unaccepted speaker-name suggestions (#348) — the sender's
+            // provider's guesses about the sender's recording. A share carries
+            // confirmed names (`speakerNames`); a pending guess arriving on
+            // the receiver's side would read as the sender's decision.
+            "speakerNameSuggestions",
+            // Which spans of the SENDER's audio its transcript is missing
+            // (#355) — bookkeeping for the sender's own "Retry missing parts".
+            // The receiver imports the transcript as sent; a full
+            // re-transcription on their side covers the whole audio anyway.
+            "untranscribedSpans",
+            // Why the SENDER's last transcription failed (#376). It can quote
+            // the sender's transcription server, API key mask included, and
+            // the receiver imports a completed transcript, which has no
+            // failure to explain.
+            "transcriptionFailureReason",
         ]
         let storeEncoder = JSONEncoder()
         storeEncoder.dateEncodingStrategy = .iso8601
