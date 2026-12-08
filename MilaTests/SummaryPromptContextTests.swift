@@ -151,6 +151,34 @@ final class SummaryPromptContextTests: XCTestCase {
         XCTAssertEqual(SummaryPromptContext.loadContextFile(at: path), .ready("Dana leads Platform."))
     }
 
+    func test_reads_a_relative_symbolic_link_to_a_regular_file() throws {
+        try Data("  Dana leads Platform.  ".utf8).write(to: tempDir.appendingPathComponent("context.md"))
+        let link = tempDir.appendingPathComponent("linked.md")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "context.md")
+
+        XCTAssertEqual(SummaryPromptContext.loadContextFile(at: link.path), .ready("Dana leads Platform."))
+    }
+
+    func test_cancelling_a_context_read_releases_the_caller_while_the_worker_is_blocked() async {
+        let entered = expectation(description: "The utility worker started reading")
+        let returned = expectation(description: "The cancelled caller returned")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+
+        let task = Task {
+            let state = await SummaryPromptContext.readContextFile(at: "held.md") { _ in
+                entered.fulfill()
+                _ = release.wait(timeout: .now() + 15)
+                return .ready("Late context")
+            }
+            XCTAssertNil(state)
+            returned.fulfill()
+        }
+        await fulfillment(of: [entered], timeout: 3)
+        task.cancel()
+        await fulfillment(of: [returned], timeout: 3)
+    }
+
     func test_missing_file_and_directory_are_missing() {
         XCTAssertEqual(SummaryPromptContext.loadContextFile(
             at: tempDir.appendingPathComponent("nope.md").path), .missing)
