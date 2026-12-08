@@ -50,6 +50,7 @@ final class QuickActionsControllerTests: XCTestCase {
                                                 store: store,
                                                 transcription: service,
                                                 llm: LLMSettings(defaults: UserDefaults(suiteName: "QuickActionsControllerTests.llm")!)))
+        controller.meetingStartScreenIsLocked = { false }
     }
 
     override func tearDown() async throws {
@@ -1081,6 +1082,29 @@ final class QuickActionsControllerTests: XCTestCase {
         let message = service.lastError ?? ""
         XCTAssertTrue(message.contains("did not start") && message.contains("sleep"),
                       "the abandonment must win and name sleep, got \(message)")
+    }
+
+    func test_sleep_abandonment_with_a_permission_error_removes_the_unpublished_wav() async throws {
+        try FileManager.default.createDirectory(at: store.recordingsDirectory,
+                                                withIntermediateDirectories: true)
+        var partialOutput: URL?
+        session.system.bringUpOverride = { [unowned self] in
+            let url = try XCTUnwrap(self.session.fileURL)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+            partialOutput = url
+            self.controller.abandonStartingRecording(reason: .systemSleep)
+            throw SystemAudioRecorder.CaptureError.permissionDenied
+        }
+
+        await controller.startAppRecording(app: nil, includeMic: false)
+
+        let url = try XCTUnwrap(partialOutput)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertNil(session.fileURL)
+        XCTAssertEqual(controller.activeJob, .none)
+        XCTAssertTrue(store.recordings.isEmpty)
+        XCTAssertFalse(controller.screenRecordingPermissionMissing)
+        XCTAssertTrue(service.lastError?.contains("the Mac went to sleep") == true)
     }
 
     /// An automatic meeting start is a dedicated start-if-idle that carries the

@@ -79,6 +79,7 @@ final class RecordWhileDrainingTests: XCTestCase {
             transcription: service,
             languageSettings: languageSettings,
             postRecording: postRecording)
+        controller.meetingStartScreenIsLocked = { false }
         // The live sidecar is single-recording; only the drain that owns it
         // may close it. A long heartbeat keeps the timer out of the
         // assertions.

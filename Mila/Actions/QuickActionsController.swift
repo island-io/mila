@@ -154,6 +154,9 @@ final class QuickActionsController: ObservableObject {
     /// fresh by `beginStarting` and dropped by `endStartingWithoutRecording`,
     /// so one start's cancel can never reach the next.
     private var startCancellation: CaptureStartCancellation?
+    /// Used by both capture workers during a meeting start, including before
+    /// the lock notification reaches the main actor.
+    var meetingStartScreenIsLocked: @Sendable () -> Bool = { CaptureStartCancellation.currentScreenIsLocked() }
 
     /// Silence-watch tunables — exposed on the type so tests can override
     /// (we don't want the test suite to sleep for 10 seconds).
@@ -774,13 +777,15 @@ final class QuickActionsController: ObservableObject {
     /// existing recording off. Permission and capture awaits recheck the request.
     func startMeetingRecording(isStillValid: @escaping () -> Bool) async -> URL? {
         guard canStartMeetingRecording, isStillValid() else { return nil }
-        await startRecording(withSystemAudio: true, isStillValid: isStillValid)
+        await startRecording(withSystemAudio: true, isStillValid: isStillValid,
+                             screenIsLocked: meetingStartScreenIsLocked)
         guard isStillValid(), isRecording else { return nil }
         return session.fileURL
     }
 
     private func startRecording(withSystemAudio: Bool,
-                                isStillValid: () -> Bool = { true }) async {
+                                isStillValid: () -> Bool = { true },
+                                screenIsLocked: (@Sendable () -> Bool)? = nil) async {
         guard activeJob == .none, !isStoppingRecording, isStillValid() else { return }
         // Controller-side counterpart to HomeView's
         // `.disabled(... transcription.isPreparingModel)`. The button
@@ -805,7 +810,7 @@ final class QuickActionsController: ObservableObject {
         // From here on the click is accepted: publish `.starting` BEFORE the
         // first `await`, so the button flips the instant the user lets go of
         // it rather than whenever CoreAudio gets round to finishing (#293).
-        guard beginStarting(source: source) else { return }
+        guard beginStarting(source: source, screenIsLocked: screenIsLocked) else { return }
         // Every exit below that is not the success path must take `.starting`
         // back to `.none`, or the Record button and ⌘N stay on "Starting…"
         // for good. `endStartingWithoutRecording` is a no-op once `activeJob`
@@ -941,13 +946,14 @@ final class QuickActionsController: ObservableObject {
     /// `source` is what this start is about to bring up; it rides on the
     /// published state so the UI can describe the wait (see
     /// `ActiveJob.starting`).
-    private func beginStarting(source: RecordingSource) -> Bool {
+    private func beginStarting(source: RecordingSource,
+                               screenIsLocked: (@Sendable () -> Bool)? = nil) -> Bool {
         guard activeJob == .none else {
             quickActionsLog.log("record start ignored — another job already owns activeJob")
             return false
         }
         pendingStartAbandonReason = nil
-        startCancellation = CaptureStartCancellation()
+        startCancellation = CaptureStartCancellation(screenIsLocked: screenIsLocked)
         // Provisional live decision for the recording being started.
         // `prepareLivePipeline` takes the real snapshot after the permission
         // check, which can wait on a system prompt; until then

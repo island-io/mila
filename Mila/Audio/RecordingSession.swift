@@ -166,6 +166,7 @@ final class RecordingSession: ObservableObject {
         startInFlight = true
         defer { startInFlight = false }
         let fileAlreadyExisted = FileManager.default.fileExists(atPath: outputURL.path)
+        var partialOutput: URL?
         self.source = source
         self.fileURL = outputURL
         self.writesSinceStart = 0
@@ -191,6 +192,7 @@ final class RecordingSession: ObservableObject {
             ]
             self.audioFile = try AVAudioFile(forWriting: outputURL, settings: settings,
                                              commonFormat: .pcmFormatFloat32, interleaved: false)
+            if !fileAlreadyExisted { partialOutput = outputURL }
 
             if source == .microphone || source == .meeting {
                 _ = await mic.requestAccess()
@@ -234,18 +236,13 @@ final class RecordingSession: ObservableObject {
             // quotes in `localizedDescription`. The far more common failure
             // here (Screen Recording permission denied) is fully described by
             // the source + domain + code, which stay public. (Issue #213.)
-            await teardownPartialStart()
-            if error is StartCancelled {
-                if !fileAlreadyExisted { try? FileManager.default.removeItem(at: outputURL) }
-                throw error
-            }
+            await teardownPartialStart(removing: partialOutput)
+            if error is StartCancelled { throw error }
             let ns = error as NSError
             if error is CaptureStartCancellation.Cancelled {
                 // Deliberate (sleep / lock during Starting…, #328), not a
                 // bring-up failure — keep it out of the error-level lines a
-                // diagnostic report is triaged by. The WAV this attempt
-                // created is removed unless it pre-existed.
-                if !fileAlreadyExisted { try? FileManager.default.removeItem(at: outputURL) }
+                // diagnostic report is triaged by.
                 recLog.log("start(\(source.rawValue, privacy: .public)) cancelled before capture opened — tearing down partial session")
                 throw error
             }
@@ -264,8 +261,7 @@ final class RecordingSession: ObservableObject {
         // revocation that landed after the final leg still tears the partial
         // session down instead of being announced as a live recording.
         if !isStillValid() {
-            await teardownPartialStart()
-            if !fileAlreadyExisted { try? FileManager.default.removeItem(at: outputURL) }
+            await teardownPartialStart(removing: partialOutput)
             throw StartCancelled()
         }
 
@@ -281,9 +277,9 @@ final class RecordingSession: ObservableObject {
     /// Tear down whatever a failed or cancelled `start` had already brought
     /// up. Shared by the error path and the `isStillValid` cancellation path:
     /// cancels the consumer tasks, stops both engines, and drops the
-    /// half-created WAV so `state` returns cleanly to `.idle`. Idempotent —
-    /// safe to call after only some of the legs started.
-    private func teardownPartialStart() async {
+    /// WAV created for the failed attempt. The session is still idle, so its
+    /// consumers have never written audio to this file.
+    private func teardownPartialStart(removing partialOutput: URL?) async {
         micTask?.cancel(); micTask = nil
         systemTask?.cancel(); systemTask = nil
         await mic.stop()
@@ -291,6 +287,7 @@ final class RecordingSession: ObservableObject {
         audioFile = nil
         fileURL = nil
         pendingSystem.removeAll(keepingCapacity: false)
+        if let partialOutput { try? FileManager.default.removeItem(at: partialOutput) }
     }
 
     /// Drives the `elapsed` clock while a session is active. Kept running

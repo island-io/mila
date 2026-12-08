@@ -109,8 +109,7 @@ final class MeetingPromptCoordinator: ObservableObject {
          pollsDetector: Bool = true,
          screenLockNotifications: NotificationCenter = DistributedNotificationCenter.default(),
          screenIsLocked: @escaping () -> Bool = {
-             guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
-             return session["CGSSessionScreenIsLocked"] as? Bool ?? false
+             CaptureStartCancellation.currentScreenIsLocked()
          }) {
         self.detector = detector
         self.settings = settings

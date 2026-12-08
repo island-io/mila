@@ -1,5 +1,6 @@
 import XCTest
 import Combine
+import os
 import TranscriptionCore
 @testable import Mila
 
@@ -575,7 +576,11 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
     private var settings: MeetingDetectionSettings!
     private var detector: MeetingDetector!
     private var screenLockNotifications: NotificationCenter!
-    private var screenLocked = false
+    private let screenLockState = OSAllocatedUnfairLock(initialState: false)
+    private var screenLocked: Bool {
+        get { screenLockState.withLock { $0 } }
+        set { screenLockState.withLock { $0 = newValue } }
+    }
     private var controller: QuickActionsController!
     private var coordinator: MeetingPromptCoordinator!
     private var defaults: UserDefaults!
@@ -618,6 +623,8 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
                 transcription: service,
                 llm: LLMSettings(defaults: UserDefaults(suiteName: "MeetingAutoRecordingControllerTests.llm")!)))
         controller.microphonePermissionOverride = { true }
+        let screenLockState = self.screenLockState
+        controller.meetingStartScreenIsLocked = { screenLockState.withLock { $0 } }
         session.mic.bringUpOverride = { }
         session.system.bringUpOverride = { }
 
@@ -697,6 +704,54 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         let finished = await waitUntil { !controller.isStartingRecording }
         XCTAssertTrue(finished)
         XCTAssertEqual(session.mic.captureStartCount, 0)
+        XCTAssertFalse(controller.isRecording)
+        XCTAssertNil(session.fileURL)
+        XCTAssertTrue(store.recordings.isEmpty)
+        XCTAssertNil(service.lastError)
+    }
+
+    func test_screen_lock_before_notification_delivery_keeps_microphone_closed() async throws {
+        settings.setMode(.auto, forBundleID: zoom.bundleID)
+        let gate = MeetingStartGate()
+        session.mic.bringUpOverride = { await gate.wait() }
+        session.mic.bringUpTimeout = 30
+        detector.meetingStarted.send(zoom)
+        coordinator.performPrompt(id: try XCTUnwrap(coordinator.pending).id)
+        let entered = await waitForGateEntry(gate)
+        XCTAssertTrue(entered)
+
+        screenLocked = true
+        await gate.open()
+
+        let finished = await waitUntil { !controller.isStartingRecording }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(session.mic.captureStartCount, 0)
+        XCTAssertFalse(controller.isRecording)
+        XCTAssertNil(session.fileURL)
+        XCTAssertTrue(store.recordings.isEmpty)
+        XCTAssertNil(service.lastError)
+    }
+
+    func test_screen_lock_before_notification_delivery_keeps_system_capture_closed() async throws {
+        settings.setMode(.auto, forBundleID: zoom.bundleID)
+        let gate = MeetingStartGate()
+        session.system.bringUpOverride = { await gate.wait() }
+        var systemOpened = false
+        let observer = session.system.$isRunning.sink { if $0 { systemOpened = true } }
+        defer { observer.cancel() }
+        detector.meetingStarted.send(zoom)
+        coordinator.performPrompt(id: try XCTUnwrap(coordinator.pending).id)
+        let entered = await waitForGateEntry(gate)
+        XCTAssertTrue(entered)
+        XCTAssertTrue(session.mic.isRunning)
+
+        screenLocked = true
+        await gate.open()
+
+        let finished = await waitUntil { !controller.isStartingRecording }
+        XCTAssertTrue(finished)
+        XCTAssertFalse(systemOpened)
+        XCTAssertFalse(session.mic.isRunning)
         XCTAssertFalse(controller.isRecording)
         XCTAssertNil(session.fileURL)
         XCTAssertTrue(store.recordings.isEmpty)
