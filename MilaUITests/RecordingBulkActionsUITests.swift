@@ -64,9 +64,10 @@ final class RecordingBulkActionsUITests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = [
-            "--ui-test-clean-store", "--ui-test-seed-recording", "--ui-test-seed-transcript-lines",
+            "--ui-test-clean-store", "--ui-test-seed-recording",
             "-SUEnableAutomaticChecks", "NO"
         ]
+        app.launchEnvironment["MILA_UI_TEST_SEED_TRANSCRIPT_LINES"] = "1"
         app.launch()
         defer { app.terminate() }
 

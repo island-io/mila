@@ -1366,7 +1366,7 @@ struct MilaApp: App {
         let arguments = CommandLine.arguments
         guard arguments.contains("--ui-test-clean-store"),
               arguments.contains("--ui-test-seed-recording"),
-              arguments.contains("--ui-test-seed-transcript-lines"),
+              ProcessInfo.processInfo.environment["MILA_UI_TEST_SEED_TRANSCRIPT_LINES"] == "1",
               store.recordings.count == 1,
               var seed = store.recordings.first,
               seed.audioFileName == "seed.wav",
