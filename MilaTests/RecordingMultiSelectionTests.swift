@@ -1,0 +1,234 @@
+import XCTest
+import AppKit
+@testable import Mila
+
+/// Bulk actions on a multi-selection of recordings: the selection model, the
+/// keys that drive it, and the store's batch mutations.
+@MainActor
+final class RecordingMultiSelectionTests: XCTestCase {
+
+    private var tempRoot: URL!
+
+    override func setUp() {
+        super.setUp()
+        tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MilaTests-\(UUID())", isDirectory: true)
+    }
+
+    override func tearDown() {
+        if let tempRoot { try? FileManager.default.removeItem(at: tempRoot) }
+        super.tearDown()
+    }
+
+    private func store(with titles: [String]) -> (RecordingStore, [Recording]) {
+        let store = RecordingStore(rootDirectory: tempRoot)
+        let recs = titles.map { Recording(title: $0, source: .meeting, audioFileName: "\($0).m4a") }
+        recs.forEach { store.add($0) }
+        return (store, recs)
+    }
+
+    // MARK: - Selection model
+
+    func test_command_click_toggles_a_row() {
+        let ids = (0..<3).map { _ in UUID() }
+        let sel = RecordingMultiSelection()
+        sel.setVisible(ids)
+
+        sel.toggle(ids[1])
+        XCTAssertEqual(sel.ids, [ids[1]])
+        sel.toggle(ids[1])
+        XCTAssertTrue(sel.isEmpty)
+    }
+
+    func test_shift_click_adds_the_range_from_the_anchor_in_either_direction() {
+        let ids = (0..<6).map { _ in UUID() }
+        let sel = RecordingMultiSelection()
+        sel.setVisible(ids)
+
+        sel.toggle(ids[4])
+        sel.extend(to: ids[1])
+        XCTAssertEqual(sel.ids, Set(ids[1...4]))
+
+        sel.clear()
+        sel.toggle(ids[1])
+        sel.extend(to: ids[3])
+        XCTAssertEqual(sel.ids, Set(ids[1...3]))
+    }
+
+    /// No row toggled yet: ⇧-click picks just that row instead of a range
+    /// from nowhere.
+    func test_shift_click_without_an_anchor_selects_one_row() {
+        let ids = (0..<3).map { _ in UUID() }
+        let sel = RecordingMultiSelection()
+        sel.setVisible(ids)
+
+        sel.extend(to: ids[2])
+        XCTAssertEqual(sel.ids, [ids[2]])
+    }
+
+    func test_select_all_takes_every_visible_row() {
+        let ids = (0..<4).map { _ in UUID() }
+        let sel = RecordingMultiSelection()
+        sel.setVisible(ids)
+
+        XCTAssertFalse(sel.allVisibleSelected)
+        sel.selectAllVisible()
+        XCTAssertEqual(sel.ids, Set(ids))
+        XCTAssertTrue(sel.allVisibleSelected)
+    }
+
+    /// A row that leaves the list (trashed, moved, filtered out by search)
+    /// must not stay selected, or the next bulk action would hit a row the
+    /// user can no longer see.
+    func test_rows_that_leave_the_list_drop_out_of_the_selection() {
+        let ids = (0..<4).map { _ in UUID() }
+        let sel = RecordingMultiSelection()
+        sel.setVisible(ids)
+        sel.toggle(ids[0])
+        sel.toggle(ids[2])
+
+        sel.setVisible([ids[1], ids[2], ids[3]])
+
+        XCTAssertEqual(sel.ids, [ids[2]])
+        XCTAssertEqual(sel.anchor, ids[2], "the last toggled row is still listed")
+
+        sel.setVisible([ids[3]])
+        XCTAssertTrue(sel.isEmpty)
+        XCTAssertNil(sel.anchor, "a ⇧-click range can't start from a row that's gone")
+    }
+
+    func test_an_empty_permanent_delete_request_is_ignored() {
+        let sel = RecordingMultiSelection()
+        sel.requestPermanentDelete([])
+        XCTAssertNil(sel.pendingPermanentDelete)
+    }
+
+    // MARK: - Keys
+
+    func test_delete_and_command_delete_remain_distinct() {
+        for code in [RecordingListKey.deleteKeyCode, RecordingListKey.forwardDeleteKeyCode] {
+            XCTAssertEqual(RecordingListKey.classify(keyCode: code, modifiers: []), .delete)
+            XCTAssertEqual(RecordingListKey.classify(keyCode: code, modifiers: .command), .commandDelete)
+        }
+        // Forward delete reports fn on laptop keyboards; Caps Lock is noise.
+        XCTAssertEqual(RecordingListKey.classify(keyCode: RecordingListKey.forwardDeleteKeyCode,
+                                                 modifiers: [.function, .capsLock]), .delete)
+    }
+
+    /// ⌥⌫ and ⇧⌫ are text-editing chords elsewhere; they must not trash a
+    /// recording.
+    func test_other_delete_chords_are_ignored() {
+        for mods: NSEvent.ModifierFlags in [.option, .shift, .control, [.command, .shift]] {
+            XCTAssertNil(RecordingListKey.classify(keyCode: RecordingListKey.deleteKeyCode, modifiers: mods),
+                         "\(mods)")
+        }
+    }
+
+    func test_select_all_and_escape() {
+        XCTAssertEqual(RecordingListKey.classify(keyCode: RecordingListKey.aKeyCode, modifiers: .command), .selectAll)
+        XCTAssertNil(RecordingListKey.classify(keyCode: RecordingListKey.aKeyCode, modifiers: []))
+        XCTAssertEqual(RecordingListKey.classify(keyCode: RecordingListKey.escapeKeyCode, modifiers: []), .clearSelection)
+        XCTAssertNil(RecordingListKey.classify(keyCode: 13 /* w */, modifiers: .command))
+    }
+
+    func test_typing_in_an_editable_text_view_keeps_the_keys() {
+        let editable = NSTextView()
+        editable.isEditable = true
+        let readOnly = NSTextView()
+        readOnly.isEditable = false
+        let label = NSTextField(labelWithString: "x")
+
+        XCTAssertTrue(RecordingListKeyMonitor.Coordinator.isEditingText(editable))
+        XCTAssertFalse(RecordingListKeyMonitor.Coordinator.isEditingText(readOnly),
+                       "a selectable transcript is not text entry; Delete still trashes the recording")
+        XCTAssertFalse(RecordingListKeyMonitor.Coordinator.isEditingText(label))
+        XCTAssertFalse(RecordingListKeyMonitor.Coordinator.isEditingText(nil))
+    }
+
+    // MARK: - Store batch mutations
+
+    func test_bulk_soft_delete_trashes_only_the_given_rows_and_persists() {
+        let (store, recs) = store(with: ["A", "B", "C"])
+
+        XCTAssertEqual(store.softDelete(ids: [recs[0].id, recs[2].id]), 2)
+
+        XCTAssertEqual(Set(store.recordings(in: .recentlyDeleted).map(\.id)), [recs[0].id, recs[2].id])
+        let reloaded = RecordingStore(rootDirectory: tempRoot)
+        XCTAssertEqual(reloaded.recordings(in: .transcriptions).map(\.id), [recs[1].id])
+    }
+
+    /// Re-trashing a row already in the bin keeps its original deletion date,
+    /// so the trash's newest-first order doesn't reshuffle.
+    func test_bulk_soft_delete_leaves_already_trashed_rows_alone() {
+        let (store, recs) = store(with: ["A", "B"])
+        store.softDelete(recs[0])
+        let firstDeletedAt = store.recordings.first { $0.id == recs[0].id }?.deletedAt
+
+        XCTAssertEqual(store.softDelete(ids: [recs[0].id, recs[1].id]), 1)
+        XCTAssertEqual(store.recordings.first { $0.id == recs[0].id }?.deletedAt, firstDeletedAt)
+    }
+
+    func test_bulk_restore() {
+        let (store, recs) = store(with: ["A", "B", "C"])
+        store.softDelete(ids: Set(recs.map(\.id)))
+
+        XCTAssertEqual(store.restore(ids: [recs[0].id, recs[1].id]), 2)
+
+        XCTAssertEqual(store.recordings(in: .recentlyDeleted).map(\.id), [recs[2].id])
+    }
+
+    func test_bulk_move_to_folder_reuses_the_existing_folder_case_and_skips_trashed_rows() {
+        let (store, recs) = store(with: ["A", "B", "C"])
+        _ = store.createFolder("Work")
+        store.softDelete(recs[2])
+
+        XCTAssertEqual(store.assign(ids: Set(recs.map(\.id)), toFolder: " work "), 2)
+
+        XCTAssertEqual(store.folders, ["Work"])
+        XCTAssertEqual(Set(store.recordings(inFolder: "Work").map(\.id)), [recs[0].id, recs[1].id])
+        XCTAssertNil(store.recordings.first { $0.id == recs[2].id }?.folder)
+    }
+
+    func test_bulk_move_to_a_new_folder_creates_it_and_unfiling_clears_it() {
+        let (store, recs) = store(with: ["A", "B"])
+        let ids = Set(recs.map(\.id))
+
+        store.assign(ids: ids, toFolder: "1:1")
+        XCTAssertEqual(store.folders, ["1:1"])
+        XCTAssertEqual(store.recordings(inFolder: "1:1").count, 2)
+        let reloaded = RecordingStore(rootDirectory: tempRoot)
+        XCTAssertEqual(Set(reloaded.recordings(inFolder: "1:1").map(\.id)), ids)
+
+        store.assign(ids: ids, toFolder: nil)
+        XCTAssertEqual(store.unfiledRecordings().count, 2)
+    }
+
+    /// A permanent delete only removes rows already in the trash, so a stray
+    /// live id can never skip the undo step.
+    func test_bulk_permanent_delete_removes_only_trashed_rows_and_their_audio() throws {
+        let store = RecordingStore(rootDirectory: tempRoot)
+        var recs: [Recording] = []
+        var urls: [URL] = []
+        for title in ["A", "B", "C"] {
+            let url = store.freshAudioURL(suggestedName: title)
+            try Data(repeating: 0, count: 512).write(to: url)
+            let rec = Recording(title: title, source: .meeting, audioFileName: url.lastPathComponent)
+            store.add(rec)
+            recs.append(rec)
+            urls.append(url)
+        }
+        store.softDelete(ids: [recs[0].id, recs[1].id])
+        var announced: [UUID] = []
+        let sub = store.permanentlyDeleted.sink { announced += $0 }
+        defer { sub.cancel() }
+
+        let removed = store.permanentlyDelete(ids: [recs[0].id, recs[2].id])
+
+        XCTAssertEqual(removed, 1)
+        XCTAssertEqual(announced, [recs[0].id])
+        XCTAssertEqual(Set(store.recordings.map(\.id)), [recs[1].id, recs[2].id])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: urls[0].path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: urls[2].path),
+                      "a live recording's audio must survive a permanent delete")
+    }
+}
