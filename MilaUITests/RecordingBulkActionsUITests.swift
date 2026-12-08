@@ -45,14 +45,16 @@ final class RecordingBulkActionsUITests: XCTestCase {
         XCTAssertTrue(restore.waitForExistence(timeout: 5))
 
         app.typeKey(.delete, modifierFlags: [])
-        let cancel = app.buttons["Cancel"].firstMatch
+        // The Touch Bar mirrors these labels. Click the on-screen sheet.
+        let sheet = app.sheets.firstMatch
+        let cancel = sheet.buttons.matching(NSPredicate(format: "label == %@", "Cancel")).firstMatch
         XCTAssertTrue(cancel.waitForExistence(timeout: 5))
         cancel.click()
         XCTAssertTrue(cancel.waitForNonExistence(timeout: 5))
         XCTAssertTrue(historyRecording.exists, "Cancel must leave the recording in Trash")
 
         app.typeKey(.delete, modifierFlags: [])
-        let confirm = app.buttons["Delete Permanently"].firstMatch
+        let confirm = sheet.buttons.matching(NSPredicate(format: "label == %@", "Delete Permanently")).firstMatch
         XCTAssertTrue(confirm.waitForExistence(timeout: 5))
         confirm.click()
         XCTAssertTrue(historyRecording.waitForNonExistence(timeout: 5))
