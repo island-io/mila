@@ -17,7 +17,7 @@ struct HistoryListView: View {
     }
 
     var body: some View {
-        ScrollView {
+        RecordingListWithBulkActions(inTrash: category == .recentlyDeleted) {
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
                     Text(category.displayName)
@@ -40,16 +40,6 @@ struct HistoryListView: View {
             .padding(.bottom, 24)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        // Force the ScrollView to fit the detail pane height instead of
-        // expanding to its content's intrinsic height. Without this,
-        // NavigationSplitView's column layout misaligned both the
-        // detail pane and the sidebar (visible as the sidebar's
-        // Home/Queue/More items being scrolled off the top of the
-        // visible area).
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            RecordingBulkActionBar(inTrash: category == .recentlyDeleted)
-        }
     }
 }
 
@@ -63,7 +53,7 @@ struct FolderListView: View {
     @EnvironmentObject private var store: RecordingStore
 
     var body: some View {
-        ScrollView {
+        RecordingListWithBulkActions(inTrash: false) {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(spacing: 8) {
                     Image(systemName: "folder.fill").foregroundStyle(.tint)
@@ -82,10 +72,6 @@ struct FolderListView: View {
             .padding(.bottom, 24)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            RecordingBulkActionBar(inTrash: false)
-        }
         .accessibilityIdentifier("folder.list.\(folderName)")
     }
 }
@@ -100,7 +86,7 @@ struct DefaultFolderListView: View {
     @EnvironmentObject private var store: RecordingStore
 
     var body: some View {
-        ScrollView {
+        RecordingListWithBulkActions(inTrash: false) {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(spacing: 8) {
                     Image(systemName: "tray.fill").foregroundStyle(.tint)
@@ -119,11 +105,22 @@ struct DefaultFolderListView: View {
             .padding(.bottom, 24)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            RecordingBulkActionBar(inTrash: false)
-        }
         .accessibilityIdentifier("folder.list.default")
+    }
+}
+
+private struct RecordingListWithBulkActions<Content: View>: View {
+    let inTrash: Bool
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Constrain the content to the detail pane and give the action
+            // bar its own hit-test area outside the scroll view.
+            ScrollView { content }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            RecordingBulkActionBar(inTrash: inTrash)
+        }
     }
 }
 
