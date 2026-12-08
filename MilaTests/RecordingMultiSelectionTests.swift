@@ -196,6 +196,8 @@ final class RecordingMultiSelectionTests: XCTestCase {
         store.assign(ids: ids, toFolder: "1:1")
         XCTAssertEqual(store.folders, ["1:1"])
         XCTAssertEqual(store.recordings(inFolder: "1:1").count, 2)
+        let reloaded = RecordingStore(rootDirectory: tempRoot)
+        XCTAssertEqual(Set(reloaded.recordings(inFolder: "1:1").map(\.id)), ids)
 
         store.assign(ids: ids, toFolder: nil)
         XCTAssertEqual(store.unfiledRecordings().count, 2)

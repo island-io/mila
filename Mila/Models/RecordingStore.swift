@@ -1726,7 +1726,7 @@ final class RecordingStore: ObservableObject {
             folders.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
             persistFolders()
         }
-        persist()
+        persistNow()
         return count
     }
 
@@ -1902,7 +1902,7 @@ final class RecordingStore: ObservableObject {
             recordings[idx].deletedAt = now
             count += 1
         }
-        if count > 0 { persist() }
+        if count > 0 { persistNow() }
         return count
     }
 
