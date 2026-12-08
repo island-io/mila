@@ -28,7 +28,7 @@ struct ContentView: View {
     /// the brief flicker the user sees on sidebar reopen.
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
 
-    var body: some View {
+    private var recordingNavigation: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView(selection: $selection)
                 .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 320)
@@ -93,6 +93,11 @@ struct ContentView: View {
                 }
             }
         }
+
+    }
+
+    var body: some View {
+        recordingNavigation
         .environmentObject(multiSelection)
         .background(RecordingListKeyMonitor(handler: handleListKey))
         // Leaving a list (or opening a recording from it) drops the bulk
