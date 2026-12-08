@@ -485,6 +485,7 @@ private struct SidebarFooter: View {
                            : Color.clear),
                     in: RoundedRectangle(cornerRadius: 6)
                 )
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
