@@ -105,10 +105,10 @@ final class RecordingMultiSelectionTests: XCTestCase {
 
     // MARK: - Keys
 
-    func test_delete_and_command_delete_both_delete() {
+    func test_delete_and_command_delete_remain_distinct() {
         for code in [RecordingListKey.deleteKeyCode, RecordingListKey.forwardDeleteKeyCode] {
             XCTAssertEqual(RecordingListKey.classify(keyCode: code, modifiers: []), .delete)
-            XCTAssertEqual(RecordingListKey.classify(keyCode: code, modifiers: .command), .delete)
+            XCTAssertEqual(RecordingListKey.classify(keyCode: code, modifiers: .command), .commandDelete)
         }
         // Forward delete reports fn on laptop keyboards; Caps Lock is noise.
         XCTAssertEqual(RecordingListKey.classify(keyCode: RecordingListKey.forwardDeleteKeyCode,

@@ -70,6 +70,7 @@ final class RecordingMultiSelection: ObservableObject {
 /// key and modifier combinations count.
 enum RecordingListKey: Equatable {
     case delete
+    case commandDelete
     case selectAll
     case clearSelection
 
@@ -85,7 +86,8 @@ enum RecordingListKey: Equatable {
             .subtracting([.capsLock, .function, .numericPad])
         switch keyCode {
         case deleteKeyCode, forwardDeleteKeyCode:
-            return (mods.isEmpty || mods == .command) ? .delete : nil
+            if mods.isEmpty { return .delete }
+            return mods == .command ? .commandDelete : nil
         case aKeyCode:
             return mods == .command ? .selectAll : nil
         case escapeKeyCode:

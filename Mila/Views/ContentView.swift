@@ -321,6 +321,9 @@ struct ContentView: View {
             return true
         case .delete:
             return deleteFromKeyboard()
+        case .commandDelete:
+            // The open recording uses Command-Delete to trim transcript lines.
+            return isShowingRecordingList && deleteFromKeyboard()
         }
     }
 
