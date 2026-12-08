@@ -114,6 +114,7 @@ enum SummaryPromptContext {
         case ready(String)
         case missing
         case unreadable
+        case unavailable
         case tooLarge
         case empty
 
@@ -124,6 +125,31 @@ enum SummaryPromptContext {
         }
     }
 
+    // Canceling an await cannot interrupt a filesystem syscall already in
+    // progress. Bound those reads independently of the summary slots.
+    private static let contextReadSlots = DispatchSemaphore(value: 4)
+
+    /// Deliver one result, or nil when the caller cancels. The utility worker
+    /// retains its read slot until the filesystem responds.
+    static func readContextFile(
+        at path: String,
+        load: @escaping @Sendable (String) -> ContextFileState = { loadContextFile(at: $0) }
+    ) async -> ContextFileState? {
+        guard !Task.isCancelled else { return nil }
+        guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .notSet }
+        guard contextReadSlots.wait(timeout: .now()) == .success else { return .unavailable }
+
+        let (results, sink) = AsyncStream.makeStream(of: ContextFileState.self)
+        DispatchQueue.global(qos: .utility).async {
+            let result = load(path)
+            contextReadSlots.signal()
+            sink.yield(result)
+            sink.finish()
+        }
+        var iterator = results.makeAsyncIterator()
+        return await iterator.next()
+    }
+
     /// Read the context file at `path` (`~` expanded). Every failure is a
     /// state, not a throw: the summary must still run without its briefing,
     /// and Settings names which state the file is in.
@@ -132,6 +158,7 @@ enum SummaryPromptContext {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .notSet }
         let url = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath)
+            .resolvingSymlinksInPath()
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory),
               !isDirectory.boolValue else { return .missing }

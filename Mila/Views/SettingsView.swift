@@ -1531,10 +1531,8 @@ private struct SummaryContextFileRow: View {
             let current = path
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled else { return }
-            let loaded = await Task.detached(priority: .utility) {
-                SummaryPromptContext.loadContextFile(at: current)
-            }.value
-            guard !Task.isCancelled else { return }
+            guard let loaded = await SummaryPromptContext.readContextFile(at: current),
+                  !Task.isCancelled else { return }
             state = loaded
         }
     }
@@ -1549,6 +1547,8 @@ private struct SummaryContextFileRow: View {
             return "No file at this path. Summaries run without it."
         case .unreadable:
             return "This file can\u{2019}t be read as UTF-8 text. Summaries run without it."
+        case .unavailable:
+            return "Mila can\u{2019}t check this file right now. Summaries run without it if it\u{2019}s unavailable."
         case .tooLarge:
             return "This file is over \(SummaryPromptContext.maxContextFileBytes / 1024) KB. Summaries run without it."
         case .empty:

@@ -651,12 +651,9 @@ final class RecordingSummarizer: ObservableObject {
                 // A file on a disconnected/slow volume must not freeze the
                 // recording controls. Never read it in summaryInputs, which
                 // is also used synchronously by the dedup guard.
-                let path = inputs.contextFilePath
-                let context = await Task.detached(priority: .utility) {
-                    SummaryPromptContext.loadContextFile(at: path)
-                }.value
+                let context = await SummaryPromptContext.readContextFile(at: inputs.contextFilePath)
                 try Task.checkCancellation()
-                let prompt = SummaryPromptContext.prompt(inputs.prompt, withContext: context.text)
+                let prompt = SummaryPromptContext.prompt(inputs.prompt, withContext: context?.text)
                 let raw = try await runLLM(
                     inputs.tool,
                     prompt,
