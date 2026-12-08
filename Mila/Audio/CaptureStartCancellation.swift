@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import os
 
@@ -21,10 +22,25 @@ final class CaptureStartCancellation: Sendable {
     struct Cancelled: Error, Equatable {}
 
     private let flag = OSAllocatedUnfairLock(initialState: false)
+    private let screenIsLocked: (@Sendable () -> Bool)?
 
-    init() {}
+    init(screenIsLocked: (@Sendable () -> Bool)? = nil) {
+        self.screenIsLocked = screenIsLocked
+    }
 
-    var isCancelled: Bool { flag.withLock { $0 } }
+    var isCancelled: Bool {
+        if flag.withLock({ $0 }) { return true }
+        guard let screenIsLocked else { return false }
+        // A meeting start must not depend on delivery of the lock notification.
+        // Query outside the lock so explicit cancellation never waits on it.
+        if screenIsLocked() { cancel() }
+        return flag.withLock { $0 }
+    }
+
+    static func currentScreenIsLocked() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
+        return session["CGSSessionScreenIsLocked"] as? Bool ?? false
+    }
 
     func cancel() { flag.withLock { $0 = true } }
 
