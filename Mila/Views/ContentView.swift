@@ -96,7 +96,7 @@ struct ContentView: View {
 
     }
 
-    var body: some View {
+    private var navigationWithAlerts: some View {
         recordingNavigation
         .environmentObject(multiSelection)
         .background(RecordingListKeyMonitor(handler: handleListKey))
@@ -221,6 +221,10 @@ struct ContentView: View {
                 Text("macOS hasn't granted Mila access to system audio. In System Settings → Privacy & Security → Screen & System Audio Recording, remove any existing Mila entry, then check the box for this build. (Stale entries from previous builds can look granted but are no longer valid.)")
             }
         )
+    }
+
+    var body: some View {
+        navigationWithAlerts
         .sheet(isPresented: $actions.isAppPickerShown) {
             AppPickerSheet()
         }
