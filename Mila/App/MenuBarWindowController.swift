@@ -124,7 +124,7 @@ final class MenuBarWindowController: NSObject {
         presenter(window, MenuBarFirstCloseNotice.forStatus(status)) { [weak self, weak window] acknowledged in
             guard let self else { return }
             self.noticeInFlight = false
-            guard acknowledged, let window else { return }
+            guard acknowledged, !self.isTerminating, let window else { return }
             // Persist only after acknowledgement, then hide. The recording,
             // if any, has been running behind the sheet the whole time.
             store.markExplained()
@@ -185,8 +185,9 @@ final class MenuBarWindowController: NSObject {
         alert.informativeText = notice.message
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Continue")
-        alert.beginSheetModal(for: window) { _ in
-            Task { @MainActor in completion(true) }
+        alert.beginSheetModal(for: window) { response in
+            let acknowledged = response == .alertFirstButtonReturn
+            Task { @MainActor in completion(acknowledged) }
         }
     }
 }

@@ -2738,7 +2738,8 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// Dock click / `open` on the running app brings the SAME resident window
     /// back (deminiaturizing first), rather than creating a second window.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        menuBarWindow.restoreMainWindow()
+        // AppKit should only handle reopening if we have no resident window.
+        !menuBarWindow.restoreMainWindow()
     }
 
     func applicationWillTerminate(_ notification: Notification) {

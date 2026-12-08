@@ -182,6 +182,50 @@ final class MenuBarWindowLifecycleTests: XCTestCase {
         XCTAssertFalse(MenuBarFirstCloseStore(defaults: defaults).hasExplained)
     }
 
+    func test_quit_ignores_a_late_notice_acknowledgement() {
+        let controller = makeController(acknowledgeImmediately: false)
+        let window = makeWindow()
+        controller.attach(window: window)
+        window.orderFront(nil)
+        window.performClose(nil)
+        XCTAssertEqual(presentations.count, 1)
+
+        controller.beginTermination()
+        pendingAcknowledgement?()
+
+        XCTAssertTrue(window.isVisible, "The notice must not hide the window during Quit")
+        XCTAssertFalse(MenuBarFirstCloseStore(defaults: defaults).hasExplained)
+    }
+
+    func test_dismissing_the_native_sheet_without_continue_does_not_acknowledge() async throws {
+        let completed = expectation(description: "The native sheet finished dismissing")
+        let controller = MenuBarWindowController(
+            defaults: defaults,
+            presenter: { window, notice, completion in
+                MenuBarWindowController.presentNativeNotice(window, notice) { acknowledged in
+                    completion(acknowledged)
+                    completed.fulfill()
+                }
+            },
+            activate: {}
+        )
+        let window = makeWindow()
+        controller.attach(window: window)
+        window.orderFront(nil)
+        defer {
+            controller.detach(window: window)
+            window.close()
+        }
+        window.performClose(nil)
+
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        window.endSheet(sheet, returnCode: .abort)
+        await fulfillment(of: [completed], timeout: 5)
+
+        XCTAssertTrue(window.isVisible)
+        XCTAssertFalse(MenuBarFirstCloseStore(defaults: defaults).hasExplained)
+    }
+
     func test_minimized_window_is_deminiaturized_by_restore() async {
         let controller = makeController()
         let window = makeWindow()
@@ -225,11 +269,17 @@ final class MenuBarWindowLifecycleTests: XCTestCase {
         window.orderOut(nil)
         XCTAssertFalse(window.isVisible)
 
-        let handled = delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
-        XCTAssertTrue(handled)
+        let shouldUseDefaultReopen = delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
+        XCTAssertFalse(shouldUseDefaultReopen, "AppKit must not handle reopening after the resident window was restored")
         XCTAssertTrue(window.isVisible)
+        XCTAssertTrue(delegate.menuBarWindow.mainWindow === window)
         XCTAssertFalse(delegate.applicationShouldTerminateAfterLastWindowClosed(NSApp),
                        "The app must stay alive after the last window is hidden/closed")
+    }
+
+    func test_dock_reopen_uses_default_behavior_without_a_resident_window() {
+        let delegate = MilaAppDelegate()
+        XCTAssertTrue(delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false))
     }
 
     func test_swiftui_original_delegate_still_receives_optional_callbacks() {
