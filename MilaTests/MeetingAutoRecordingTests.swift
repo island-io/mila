@@ -853,7 +853,7 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         settings.setMode(.off, forBundleID: zoom.bundleID)
         await gate.open()
         _ = await waitUntil {
-            !self.controller.isStartingRecording && !self.controller.captureStartInFlight
+            !self.controller.isStartingRecording
         }
 
         // The prior attempt is gone; a manual start is its own task.

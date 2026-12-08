@@ -87,6 +87,13 @@ final class RecordingSession: ObservableObject {
     /// `transcriber.start()` wipes `segments` / `fullText` — the whole
     /// transcript the user has been reading.
     private(set) var captureEpoch: Int = 0
+    /// Watches the mic leg for a dead microphone — exact digital silence, the
+    /// closed-MacBook-lid signature (#451). Per buffer, so it is plain state,
+    /// not `@Published`: only its verdict flipping reaches `meters`.
+    private var micSilenceWatch = DigitalSilenceWatch()
+    /// The MacBook lid state, read once when the microphone goes silent.
+    /// A seam so tests don't depend on the machine they run on.
+    var lidClosedProvider: () -> Bool? = LidState.isClosed
     private var timerTask: Task<Void, Never>?
     private var micTask: Task<Void, Never>?
     private var systemTask: Task<Void, Never>?
@@ -265,6 +272,7 @@ final class RecordingSession: ObservableObject {
         startTime = Date()
         pausedAt = nil
         totalPaused = 0
+        resetMicSilence()
         captureEpoch += 1
         state = .recording
         startElapsedTimer()
@@ -352,6 +360,10 @@ final class RecordingSession: ObservableObject {
         // pre-pause reading and read as "still listening".
         meters.micLevel = 0
         meters.systemLevel = 0
+        // Nothing is listening to the microphone while paused, so nothing
+        // can say it is still dead — and a run of zeros must not be counted
+        // across the gap. A dead mic is noticed again 5 s after resuming.
+        resetMicSilence(keepingTotal: true)
         recLog.log("pause: source=\(self.source.rawValue, privacy: .public) elapsed=\(self.elapsed, privacy: .public)")
     }
 
@@ -396,6 +408,7 @@ final class RecordingSession: ObservableObject {
         startTime = Date()
         pausedAt = nil
         totalPaused = 0
+        resetMicSilence()
         captureEpoch += 1
         state = .recording
         startElapsedTimer()
@@ -421,6 +434,10 @@ final class RecordingSession: ObservableObject {
         if (source == .microphone || source == .meeting) && micFrames == 0 {
             recLog.error("recording stopped with 0 microphone frames (source=\(self.source.rawValue, privacy: .public)) — dead/muted input device, wrong input selected, or failed format conversion")
         }
+        if micSilenceWatch.totalSilentSeconds > 0 {
+            let silent = String(format: "%.1f", micSilenceWatch.totalSilentSeconds)
+            recLog.log("stop: the microphone delivered \(silent, privacy: .public)s of exact digital silence")
+        }
         // SCK delivers buffers even for silence, so a session with an app-audio
         // leg that saw none never received app audio at all. In meeting mode
         // `writes` is driven by the mic clock and looks normal regardless.
@@ -434,6 +451,7 @@ final class RecordingSession: ObservableObject {
         pausedAt = nil
         totalPaused = 0
         meters.elapsed = 0
+        resetMicSilence()
         isFakeForTesting = false
         state = .idle
         return url
@@ -456,9 +474,43 @@ final class RecordingSession: ObservableObject {
         pausedAt = nil
         totalPaused = 0
         meters.elapsed = 0
+        resetMicSilence()
         isFakeForTesting = false
         pendingSystem.removeAll(keepingCapacity: false)
         state = .idle
+    }
+
+    // MARK: - Dead microphone (#451)
+
+    /// Feed one mic buffer to the silence watch, and publish only when its
+    /// verdict flips — at most twice per silent stretch, never per buffer, so
+    /// the leaf views that observe `meters` for it don't add churn of their
+    /// own and the session itself never publishes from here.
+    private func checkMicSilence(_ samples: [Float], sampleRate: Double) {
+        let silent = micSilenceWatch.observe(samples, sampleRate: sampleRate)
+        guard silent != (meters.silentMicrophone != nil) else { return }
+        if silent {
+            let warning = SilentMicrophoneWarning.diagnose(device: mic.currentInputDevice,
+                                                          lidClosed: lidClosedProvider(),
+                                                          source: source)
+            meters.silentMicrophone = warning
+            let seconds = String(format: "%.1f", micSilenceWatch.silentRunSeconds)
+            recLog.error("""
+                microphone has delivered exact digital silence for \(seconds, privacy: .public)s \
+                (source=\(self.source.rawValue, privacy: .public) \
+                cause=\(warning.logLabel, privacy: .public)) — showing the silent-microphone warning
+                """)
+        } else {
+            meters.silentMicrophone = nil
+            recLog.log("microphone signal is back after digital silence — clearing the warning")
+        }
+    }
+
+    /// Forget any silent stretch and take the warning down. Assigns only when
+    /// a warning is up, so the common case publishes nothing.
+    private func resetMicSilence(keepingTotal: Bool = false) {
+        micSilenceWatch.reset(keepingTotal: keepingTotal)
+        if meters.silentMicrophone != nil { meters.silentMicrophone = nil }
     }
 
     // MARK: - Mixing
@@ -478,6 +530,9 @@ final class RecordingSession: ObservableObject {
         // would leave the meter lit at a live-looking level for the rest of
         // the pause with nothing still running to clear it.
         meters.micLevel = AudioMeter.level(from: buffer)
+        // On the mic's own samples, before any mixing: in meeting mode the
+        // app's audio would otherwise hide a dead microphone.
+        checkMicSilence(samples, sampleRate: buffer.format.sampleRate)
         if source == .microphone {
             // Mic-only: the live feed and the saved file are both just the
             // mic, so drive the live transcriber here and write directly.
@@ -654,4 +709,12 @@ final class RecordingMeters: ObservableObject {
     @Published fileprivate(set) var elapsed: TimeInterval = 0
     @Published fileprivate(set) var micLevel: Float = 0
     @Published fileprivate(set) var systemLevel: Float = 0
+    /// Set while the microphone has been sending exact digital silence for
+    /// `DigitalSilenceWatch.defaultThresholdSeconds` or longer — almost
+    /// always a MacBook with its lid closed (#451) — and nil otherwise.
+    /// Unlike the levels it flips rarely, and `RecordingSession` assigns it
+    /// only on a flip; it lives here rather than on the session because the
+    /// session is an App-level `@StateObject` that must not publish while
+    /// recording.
+    @Published fileprivate(set) var silentMicrophone: SilentMicrophoneWarning?
 }

@@ -41,6 +41,32 @@ enum TranscriptTrim {
         return cut
     }
 
+    /// Where "Split Conversation Here" on `segmentID` divides the audio:
+    /// `cut` is where the first part's audio ends (exactly what "End
+    /// Conversation Here" on the line BEFORE would use), and `newStart` is
+    /// where the second part's audio begins. They are the same point except
+    /// when the lines on either side overlap, in which case the second part
+    /// starts at its first line rather than clip it. nil for the first line,
+    /// an unknown id, or unusable timestamps.
+    static func splitPoint(at segmentID: TranscriptSegment.ID,
+                           in segments: [TranscriptSegment]) -> (cut: Double, newStart: Double)? {
+        guard let index = segments.firstIndex(where: { $0.id == segmentID }), index > 0,
+              let cut = audioCutTime(endingAt: segments[index - 1].id, in: segments) else { return nil }
+        let firstMovedStart = segments[index...].map(\.start).min() ?? cut
+        let newStart = max(0, min(cut, firstMovedStart))
+        guard newStart.isFinite else { return nil }
+        return (cut, newStart)
+    }
+
+    /// How many lines "Split Conversation Here" on `segmentID` would move into
+    /// the new recording: the line itself and everything after it. Zero for
+    /// the first line or an unknown id, which disables the menu item.
+    static func linesMoved(from segmentID: TranscriptSegment.ID,
+                           in segments: [TranscriptSegment]) -> Int {
+        guard let index = segments.firstIndex(where: { $0.id == segmentID }), index > 0 else { return 0 }
+        return segments.count - index
+    }
+
     /// How many lines "End Conversation Here" on `segmentID` would remove.
     /// Zero for the last line or an unknown id, which is what disables the
     /// menu item.
@@ -101,6 +127,118 @@ extension Recording {
         if let cut = TranscriptTrim.audioCutTime(endingAt: segmentID, in: segments),
            let items = actionItems {
             copy.actionItems = items.filter { !($0.timestampSeconds > cut) }
+        }
+        return copy
+    }
+}
+
+extension Recording {
+
+    /// The second half of "Split Conversation Here": a NEW recording holding
+    /// `segmentID` and every line after it, with times shifted so they count
+    /// from `newStart` (where its own audio file begins). nil for the first
+    /// line or an unknown id.
+    ///
+    /// Carries over what describes the conversation (source, app, folder,
+    /// language, speaker names) and drops what is tied to the original row's
+    /// identity or history: the Voice Memos id (the importer dedups on it),
+    /// re-transcription state, and the AI summary, which describes the whole
+    /// original. Live-AI action items stamped past `newStart` move with their
+    /// lines; untranscribed spans past it move too, clipped and shifted.
+    ///
+    /// A Voice Memo's folder origin (`voiceMemoFolderUUID`) is KEPT while its
+    /// memo id is dropped: the second part is half of that memo, so
+    /// un-selecting the folder (`RecordingStore.softDeleteVoiceMemos`) moves
+    /// both halves to Recently Deleted rather than leave one behind. Neither
+    /// half comes back on a re-sync — the importer skips the memo as long as
+    /// the first part holds its id, trashed or not — and both can be restored
+    /// from Recently Deleted.
+    ///
+    /// The transcription status is carried WITH what explains it: a stopped
+    /// live draft (`.failed` + `transcriptionDeferredAt`) splits into two
+    /// stopped drafts. Dropping the marker alone would turn the second part
+    /// into a "failed" transcription the user never had.
+    ///
+    /// nil for a recording in Recently Deleted: the result is a live row, so
+    /// it would bring trashed content back (`RecordingStore.splitConversation`
+    /// refuses first; this keeps the rule true for any other caller).
+    ///
+    /// `createdAt` moves on by `newStart` but never past `now`: it is when a
+    /// Voice Memo STARTED but when a live capture STOPPED (the row is stamped
+    /// on save), so for a live recording split soon after it ended the offset
+    /// alone would date the second part in the future.
+    func splittingOff(from segmentID: TranscriptSegment.ID,
+                      newStart: Double,
+                      newID: UUID = UUID(),
+                      audioFileName: String,
+                      duration: Double,
+                      now: Date = Date()) -> Recording? {
+        guard !isTrashed,
+              let index = segments.firstIndex(where: { $0.id == segmentID }), index > 0 else { return nil }
+        let moved = segments[index...].map { seg in
+            TranscriptSegment(start: max(0, seg.start - newStart),
+                              end: max(0, seg.end - newStart),
+                              text: seg.text,
+                              speaker: seg.speaker)
+        }
+        var copy = self
+        copy.id = newID
+        copy.title = Self.nextPartTitle(after: title)
+        copy.createdAt = min(createdAt.addingTimeInterval(newStart), max(createdAt, now))
+        copy.duration = duration
+        copy.audioFileName = audioFileName
+        copy.segments = moved
+        copy.fullText = TranscriptFormatter.joinedFullText(segments: moved)
+        copy.summary = nil
+        copy.voiceMemoUniqueID = nil
+        copy.retranscriptionPriorState = nil
+        if let items = actionItems {
+            copy.actionItems = items
+                .filter { $0.timestampSeconds > newStart }
+                .map { item in
+                    var shifted = item
+                    shifted.timestampSeconds -= newStart
+                    return shifted
+                }
+        }
+        if let spans = untranscribedSpans {
+            let kept = spans.compactMap { span -> UntranscribedSpan? in
+                guard span.end > newStart else { return nil }
+                return UntranscribedSpan(start: max(0, span.start - newStart),
+                                         end: span.end - newStart,
+                                         unreadable: span.unreadable)
+            }.filter(\.isValid)
+            copy.untranscribedSpans = kept.isEmpty ? nil : kept
+        }
+        copy.speakerNameSuggestions = copy.speakerNameSuggestionsSurvivingEdit
+        return copy
+    }
+
+    /// "Call" → "Call (part 2)", "Call (part 2)" → "Call (part 3)", so
+    /// splitting a part again does not stack suffixes.
+    static func nextPartTitle(after title: String) -> String {
+        if let range = title.range(of: #" \(part (\d+)\)$"#, options: .regularExpression) {
+            let digits = title[range].filter(\.isNumber)
+            if let n = Int(digits), n < 999 {
+                return title[..<range.lowerBound] + " (part \(n + 1))"
+            }
+        }
+        return "\(title) (part 2)"
+    }
+
+    /// The first half of "Split Conversation Here": `endingConversation` on
+    /// the line before `segmentID`, plus untranscribed spans that start past
+    /// the audio cut dropped (they now belong to the second part).
+    func keepingConversation(before segmentID: TranscriptSegment.ID, cut: Double) -> Recording? {
+        guard let index = segments.firstIndex(where: { $0.id == segmentID }), index > 0,
+              var copy = endingConversation(at: segments[index - 1].id) else { return nil }
+        if let spans = untranscribedSpans {
+            let kept = spans.compactMap { span -> UntranscribedSpan? in
+                guard span.start < cut else { return nil }
+                return UntranscribedSpan(start: span.start, end: min(span.end, cut),
+                                         unreadable: span.unreadable)
+            }.filter(\.isValid)
+            copy.untranscribedSpans = kept.isEmpty ? nil : kept
         }
         return copy
     }

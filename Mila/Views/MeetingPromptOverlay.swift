@@ -16,8 +16,7 @@ protocol MeetingRecordingActions: AnyObject {
 extension QuickActionsController: MeetingRecordingActions {
     var meetingRecordingURL: URL? { isRecording ? session.fileURL : nil }
     var canStartMeetingRecording: Bool {
-        activeJob == .none && !captureStartInFlight && !isStoppingRecording
-            && !transcription.isPreparingModel
+        activeJob == .none && !isStoppingRecording && !modelPreparationBlocksRecordStart
     }
     var meetingRecordingChanges: AnyPublisher<Void, Never> {
         $activeJob.map { _ in () }.eraseToAnyPublisher()
