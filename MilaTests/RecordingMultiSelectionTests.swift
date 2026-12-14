@@ -113,6 +113,44 @@ final class RecordingMultiSelectionTests: XCTestCase {
         XCTAssertNil(sel.anchor, "a ⇧-click range can't start from a row that's gone")
     }
 
+    /// The bar's Select All is disabled while every visible row is checked.
+    /// A recording arriving in such a list changes that without changing
+    /// `ids`, so the selection must publish for the bar to re-enable it.
+    func test_a_row_joining_a_fully_checked_list_re_enables_select_all() {
+        let ids = (0..<3).map { _ in UUID() }
+        let sel = RecordingMultiSelection()
+        sel.setVisible(Array(ids[0...1]))
+        sel.selectAllVisible()
+        XCTAssertTrue(sel.allVisibleSelected)
+        var publishes = 0
+        let sub = sel.objectWillChange.sink { publishes += 1 }
+        defer { sub.cancel() }
+
+        sel.setVisible(ids)
+
+        XCTAssertFalse(sel.allVisibleSelected)
+        XCTAssertEqual(publishes, 1)
+
+        sel.setVisible(ids)
+        XCTAssertEqual(publishes, 1, "the same order again changes nothing")
+    }
+
+    /// A list appearing (or changing) with nothing checked must not publish:
+    /// every row and context menu observing the selection would re-render.
+    func test_a_list_with_nothing_checked_publishes_nothing_on_order_changes() {
+        let ids = (0..<3).map { _ in UUID() }
+        let sel = RecordingMultiSelection()
+        var publishes = 0
+        let sub = sel.objectWillChange.sink { publishes += 1 }
+        defer { sub.cancel() }
+
+        sel.setVisible(ids)
+        sel.setVisible(Array(ids.reversed()))
+        sel.setVisible([])
+
+        XCTAssertEqual(publishes, 0)
+    }
+
     /// What `ContentView` does when the list itself goes away with the
     /// sidebar selection unchanged (Home's search cleared): nothing stays
     /// checked for a bulk action, and ⌘A has no rows to take.

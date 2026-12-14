@@ -58,8 +58,17 @@ final class RecordingMultiSelection: ObservableObject {
     }
 
     func setVisible(_ order: [UUID]) {
-        visibleOrder = order
         let pruned = ids.intersection(order)
+        // `allVisibleSelected` (the bar's Select All) depends on the order
+        // too, and the order is not published: a row arriving in a fully
+        // checked list makes Select All useful again with `ids` unchanged.
+        // Publish that flip alone, so a list appearing with nothing checked
+        // still costs its rows nothing.
+        let allSelectedAfter = !order.isEmpty && pruned.isSuperset(of: order)
+        if pruned == ids, allSelectedAfter != allVisibleSelected {
+            objectWillChange.send()
+        }
+        visibleOrder = order
         if pruned != ids { ids = pruned }
         if let anchor, !order.contains(anchor) { self.anchor = nil }
     }
