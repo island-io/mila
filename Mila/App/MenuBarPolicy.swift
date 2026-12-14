@@ -80,10 +80,12 @@ struct MenuBarStatusInput {
 
 enum MenuBarPolicy {
     /// Priority: a stop or start in flight, then active capture (paused or
-    /// running), then model preparation, background transcription work and
-    /// imports, then the idle states. Active capture deliberately outranks
-    /// preparation/processing: the user's recording is the thing they must
-    /// still be able to stop from the menu.
+    /// running), then model preparation, imports and background
+    /// transcription work, then the idle states. Active capture deliberately
+    /// outranks preparation/processing: the user's recording is the thing
+    /// they must still be able to stop from the menu. Importing outranks
+    /// processing because a file import transcribes as it goes, and its
+    /// `.importingFile` job is what holds Start: the title has to name that.
     static func status(for input: MenuBarStatusInput) -> MenuBarStatus {
         if input.isStoppingRecording || input.sessionState == .stopping {
             return .stopping
@@ -97,11 +99,11 @@ enum MenuBarPolicy {
         if input.isModelPreparationBlockingStart {
             return .preparing
         }
-        if input.isTranscriptionBusy {
-            return .processing
-        }
         if input.isImporting {
             return .importing
+        }
+        if input.isTranscriptionBusy {
+            return .processing
         }
         if !input.microphoneEnabled && !input.appAudioEnabled {
             return .chooseSource
@@ -154,23 +156,24 @@ enum MenuBarPolicy {
     /// Caption describing exactly what Start will capture, or why it can't.
     /// Deliberately absent while capture is live or changing, so the menu
     /// never claims a source that is not the one currently being captured.
-    /// Background transcription does not block Start, so `.processing` gets
-    /// the idle caption; under `.preparing` / `.importing` the status already
-    /// names what holds Start, and the caption adds only a missing source,
-    /// which would still hold it afterwards.
+    /// It follows `canStart`, not the status: "Start records …" only when
+    /// Start is enabled, and nothing when something else holds it (model
+    /// preparation, a file import), because the status already names that.
+    /// A missing source is always explained, since it would still hold
+    /// Start once the rest clears.
     static func sourceCaption(for input: MenuBarStatusInput) -> String? {
         switch status(for: input) {
         case .stopping, .starting, .paused, .recording:
             return nil
-        case .preparing, .importing:
-            return input.microphoneEnabled || input.appAudioEnabled ? nil : chooseSourceCaption
-        case .ready, .chooseSource, .processing:
-            switch (input.microphoneEnabled, input.appAudioEnabled) {
-            case (true, true): return "Start records the microphone and app audio."
-            case (true, false): return "Start records the microphone."
-            case (false, true): return "Start records app audio."
-            case (false, false): return chooseSourceCaption
-            }
+        case .preparing, .importing, .processing, .chooseSource, .ready:
+            break
+        }
+        guard input.microphoneEnabled || input.appAudioEnabled else { return chooseSourceCaption }
+        guard canStart(input) else { return nil }
+        switch (input.microphoneEnabled, input.appAudioEnabled) {
+        case (true, true): return "Start records the microphone and app audio."
+        case (true, false): return "Start records the microphone."
+        default: return "Start records app audio."
         }
     }
 }

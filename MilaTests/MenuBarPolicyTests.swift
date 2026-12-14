@@ -58,6 +58,20 @@ final class MenuBarPolicyTests: XCTestCase {
         XCTAssertNil(MenuBarPolicy.sourceCaption(for: input { $0.isModelPreparationBlockingStart = true }))
     }
 
+    func test_file_import_is_named_over_its_own_transcription() {
+        // A file import transcribes as it goes, so the service is busy too.
+        let fileImport = input {
+            $0.activeJob = .importingFile(URL(fileURLWithPath: "/tmp/a.wav"))
+            $0.isImporting = true
+            $0.isTranscriptionBusy = true
+        }
+        XCTAssertEqual(MenuBarPolicy.status(for: fileImport), .importing,
+                       "The title must name what holds Start")
+        XCTAssertFalse(MenuBarPolicy.canStart(fileImport))
+        XCTAssertNil(MenuBarPolicy.sourceCaption(for: fileImport),
+                     "Never \"Start records …\" while Start is disabled")
+    }
+
     func test_stopping_outranks_every_other_state() {
         let stopping = input {
             $0.isStoppingRecording = true
