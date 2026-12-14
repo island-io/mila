@@ -542,8 +542,8 @@ private struct RecordingChip: View {
 
     var body: some View {
         // One read of the paused state for the whole chip — the dot, the
-        // clock and the capsule border must agree, or a paused recording
-        // still reads as live from the border alone.
+        // clock and (before macOS 26) the capsule border must agree, or a
+        // paused recording still reads as live from one of them.
         let paused = session.state == .paused
         return HStack(spacing: 10) {
             Circle()
