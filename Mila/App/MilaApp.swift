@@ -567,9 +567,11 @@ struct MilaApp: App {
         }
         let liveDiar = LiveSpeakerDiarizer()
         let liveSession = LiveAISession(llmSettings: llm, liveAISettings: liveAI)
+        let speakerIdentity = SpeakerIdentitySettings()
         let summarizer = RecordingSummarizer(store: store,
                                              llmSettings: llm,
-                                             liveAISettings: liveAI)
+                                             liveAISettings: liveAI,
+                                             myName: { [speakerIdentity] in speakerIdentity.resolvedName })
         // Speaker-name SUGGESTIONS (issue #348): "Your name" for the one voice
         // on a mic-only recording, and names the transcript states, offered
         // for one-click accept. Runs once per fresh completion, after that
@@ -577,7 +579,6 @@ struct MilaApp: App {
         // `finalizeTail`, `suggestIfPending` in `onSummaryFinished`). Owned
         // by `actions` (strong, like its other late-bound collaborators);
         // every closure here holds it weakly.
-        let speakerIdentity = SpeakerIdentitySettings()
         let nameSuggester = SpeakerNameSuggester(store: store,
                                                  llmSettings: llm,
                                                  liveAISettings: liveAI,
@@ -917,6 +918,20 @@ struct MilaApp: App {
         svc.onTranscriptionCompleted = { [offlineEmbedder] rec, wasRetranscription in
             existingCallback?(rec, wasRetranscription)
             offlineEmbedder.matchAfterPass(recordingID: rec.id)
+        }
+
+        // The summary the callback above starts waits, bounded, for the
+        // names this match writes and (when its prompt uses `{{TITLE}}`) for
+        // the auto-title job, so neither arrives mid-call and makes it run
+        // twice. The match is registered in the same synchronous turn as the
+        // summary request, before the summary's task body can run. See
+        // `RecordingSummarizer.awaitAutomaticUpdates`.
+        summarizer.awaitAutomaticUpdates = { [weak offlineEmbedder, weak coordinator] recordingID, includingTitle in
+            var waited = await offlineEmbedder?.awaitMatch(for: recordingID) ?? false
+            if includingTitle, await coordinator?.awaitAutoTitle(for: recordingID) ?? false {
+                waited = true
+            }
+            return waited
         }
 
         // Auto-drop accidental short+empty captures (issue #61). A recording

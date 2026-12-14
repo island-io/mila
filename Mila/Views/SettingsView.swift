@@ -1486,6 +1486,107 @@ private struct AIFeatureRow<Content: View>: View {
     }
 }
 
+/// The optional context file for the automatic summary: a path field, a
+/// Choose button, and one line saying what state the file is in. The file is
+/// read off the main actor when the path changes, never in `body`: this row
+/// re-renders with the rest of Settings, and a path on a slow or unmounted
+/// volume must not stall that.
+private struct SummaryContextFileRow: View {
+    @Binding var path: String
+    var isEnabled = true
+    @State private var state: SummaryPromptContext.ContextFileState = .notSet
+    /// Bumped when Mila becomes active again, so a file fixed in Finder (or a
+    /// share that came back) is re-checked rather than keeping a stale line.
+    @State private var recheck = 0
+
+    private struct Check: Equatable {
+        let path: String
+        let generation: Int
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Context file")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            HStack {
+                TextField("(none) e.g. ~/notes/meeting-context.md", text: $path)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.body, design: .monospaced))
+                    .accessibilityIdentifier("llm.summary.contextFile.field")
+                Button("Choose\u{2026}") { choose() }
+                    .accessibilityIdentifier("llm.summary.contextFile.choose")
+            }
+            .disabled(!isEnabled)
+            Text(caption)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        // Keyed on the path, so typing re-checks and a superseded wait is
+        // cancelled; the short pause keeps a keystroke from costing a read.
+        // Also re-run when the user comes back to Mila (`recheck`): the file
+        // can change state without the path changing.
+        .task(id: Check(path: path, generation: recheck)) {
+            let current = path
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            while !Task.isCancelled {
+                guard let loaded = await SummaryPromptContext.readContextFile(at: current),
+                      !Task.isCancelled else { return }
+                state = loaded
+                guard loaded == .unavailable else { return }
+                // The read is still out (a share that stopped answering).
+                // Asking again now would only wait on that same read, so wait
+                // for it to come back, then check once more: the line then
+                // says what the file is rather than "can't check" for good.
+                repeat {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                } while !Task.isCancelled && SummaryPromptContext.isReadingContextFile(at: current)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            // Already saying "can't check" with this path's read still out:
+            // the loop above is waiting on that read and reports when it comes
+            // back, so starting over would only wait on it again. Any other
+            // line is re-checked, since it can be stale (a summary's read may
+            // be the one stuck), and the re-check shares that read.
+            guard !(state == .unavailable && SummaryPromptContext.isReadingContextFile(at: path)) else { return }
+            recheck += 1
+        }
+    }
+
+    private var caption: String {
+        switch state {
+        case .notSet:
+            return "Optional. A text or Markdown file sent before the prompt on every summary: who the people are, product names, house style. Only its text is sent, to the same provider as the transcript."
+        case .ready(let text):
+            return "Sent before the prompt on every summary (\(text.count) characters). Read again each time, so edits apply to the next summary."
+        case .missing:
+            return "No file at this path. Summaries run without it."
+        case .unreadable:
+            return "Mila can\u{2019}t open this file. Check that it\u{2019}s a regular file Mila is allowed to read. Summaries run without it."
+        case .notText:
+            return "This file isn\u{2019}t UTF-8 text. Summaries run without it."
+        case .unavailable:
+            return "Mila can\u{2019}t check this file right now. Summaries run without it if it\u{2019}s unavailable."
+        case .tooLarge:
+            return "This file is over \(SummaryPromptContext.maxContextFileBytes / 1024) KB. Summaries run without it."
+        case .empty:
+            return "This file is empty. Summaries run without it."
+        }
+    }
+
+    private func choose() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            path = url.path
+        }
+    }
+}
+
 /// A prompt editor with a "Reset to default" affordance. Used by three of the
 /// four feature rows and by Live AI.
 ///
@@ -1879,8 +1980,10 @@ private struct AIFeaturesSettingsTab: View {
                                    // user wonder where the extra list came
                                    // from — or delete it from their own prompt
                                    // and find it still arriving.
-                                   caption: "Sent with the full transcript. Mila also asks for the action items alongside it. `{{LANGUAGE}}` becomes the output language above.",
+                                   caption: "Sent with the full transcript. Mila also asks for the action items alongside it. `{{LANGUAGE}}` becomes the output language above. Also available: `{{TITLE}}`, `{{DATE}}`, `{{DURATION}}`, `{{SPEAKERS}}`, `{{MY_NAME}}`.",
                                    isEnabled: settings.summaryEnabled)
+                    SummaryContextFileRow(path: $settings.summaryContextFile,
+                                          isEnabled: settings.summaryEnabled)
                 }
                 Divider()
 
@@ -2685,11 +2788,13 @@ private struct DiarizationSettingsTabContent: View {
     }
 }
 
-/// Settings → Speakers → "Your name" (issue #348): who "me" is. Used only to
+/// Settings → Speakers → "Your name" (issue #348): who "me" is. Used to
 /// SUGGEST a name for the single voice in a recording made from this Mac's
 /// microphone (or a Voice Memo) — see `SpeakerIdentitySettings` for why
-/// meetings are not covered. Committing the field also adds the name to the
-/// known-speakers list so it is one click away in every rename popover.
+/// meetings are not covered — and as `{{MY_NAME}}` in the summary prompt,
+/// the only place this setting itself is sent to an LLM provider. Committing
+/// the field also adds the name to the known-speakers list so it is one click
+/// away in every rename popover.
 private struct YourNameSection: View {
     @EnvironmentObject private var identity: SpeakerIdentitySettings
     @EnvironmentObject private var directory: SpeakerDirectory
@@ -2704,7 +2809,7 @@ private struct YourNameSection: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Your name")
                 .font(.callout.weight(.semibold))
-            Text("When a recording from your microphone has a single voice, Mila suggests your name for it. Accept it once with voice recognition on and Mila recognises you in later recordings, meetings included.")
+            Text("When a recording from your microphone has a single voice, Mila suggests your name for it. Accept it once with voice recognition on and Mila recognises you in later recordings, meetings included. If your summary prompt uses `{{MY_NAME}}`, the name is sent with it to the summary\u{2019}s provider.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
