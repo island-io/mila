@@ -73,6 +73,14 @@ final class RecordingMultiSelection: ObservableObject {
         if let anchor, !order.contains(anchor) { self.anchor = nil }
     }
 
+    /// What a drag that starts on `id` carries: every checked row, in list
+    /// order, when `id` is one of several checked rows (as in Finder);
+    /// otherwise just `id`, checked or not.
+    func dragIDs(for id: UUID) -> [UUID] {
+        guard ids.count > 1, ids.contains(id) else { return [id] }
+        return visibleOrder.filter { ids.contains($0) }
+    }
+
     func requestPermanentDelete(_ ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
         pendingPermanentDelete = ids

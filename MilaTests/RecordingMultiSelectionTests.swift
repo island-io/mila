@@ -151,6 +151,23 @@ final class RecordingMultiSelectionTests: XCTestCase {
         XCTAssertEqual(publishes, 0)
     }
 
+    /// Dragging one of several checked rows onto a folder or the Trash moves
+    /// all of them, as in Finder. Any other row drags alone.
+    func test_a_drag_from_a_checked_row_carries_the_whole_selection() {
+        let ids = (0..<4).map { _ in UUID() }
+        let sel = RecordingMultiSelection()
+        sel.setVisible(ids)
+        XCTAssertEqual(sel.dragIDs(for: ids[1]), [ids[1]], "nothing checked")
+
+        sel.toggle(ids[3])
+        XCTAssertEqual(sel.dragIDs(for: ids[3]), [ids[3]], "the only checked row")
+
+        sel.toggle(ids[1])
+        XCTAssertEqual(sel.dragIDs(for: ids[3]), [ids[1], ids[3]], "every checked row, in list order")
+        XCTAssertEqual(sel.dragIDs(for: ids[0]), [ids[0]], "an unchecked row drags alone")
+        XCTAssertEqual(RecordingDragPayload(id: ids[0]).ids, [ids[0]])
+    }
+
     /// What `ContentView` does when the list itself goes away with the
     /// sidebar selection unchanged (Home's search cleared): nothing stays
     /// checked for a bulk action, and ⌘A has no rows to take.

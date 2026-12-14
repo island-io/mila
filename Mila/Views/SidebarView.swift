@@ -33,7 +33,18 @@ extension SidebarSelection {
 /// sidebar folder. Transferable-conforming so SwiftUI's `.draggable` /
 /// `.dropDestination` can carry it without manual NSItemProvider plumbing.
 struct RecordingDragPayload: Codable, Transferable, Hashable {
+    /// The row the drag started on.
     let id: UUID
+    /// Every recording the drag carries: the whole bulk selection when it
+    /// started on one of several checked rows, as in Finder
+    /// (`RecordingMultiSelection.dragIDs(for:)`), otherwise just `id`. The
+    /// drop targets act on all of them.
+    let ids: [UUID]
+
+    init(id: UUID, ids: [UUID]? = nil) {
+        self.id = id
+        self.ids = ids ?? [id]
+    }
 
     static var transferRepresentation: some TransferRepresentation {
         CodableRepresentation(contentType: .islandWhisperRecording)
@@ -91,9 +102,8 @@ struct SidebarView: View {
                     expanded: $allTranscriptionsExpanded,
                     hasRecordings: !unfiled.isEmpty
                 ) { payload in
-                    if let id = payload?.id,
-                       let rec = store.recordings.first(where: { $0.id == id }) {
-                        store.assign(rec, toFolder: nil)
+                    if let ids = payload?.ids {
+                        store.assign(ids: Set(ids), toFolder: nil)
                     }
                 }
 
@@ -108,9 +118,8 @@ struct SidebarView: View {
                               systemImage: "folder",
                               selection: .folder(name),
                               identifier: "sidebar.folder.\(name)") { payload in
-                        if let id = payload?.id,
-                           let rec = store.recordings.first(where: { $0.id == id }) {
-                            store.assign(rec, toFolder: name)
+                        if let ids = payload?.ids {
+                            store.assign(ids: Set(ids), toFolder: name)
                         }
                     }
                     .contextMenu {
@@ -503,12 +512,7 @@ private struct SidebarFooter: View {
             .foregroundStyle(.secondary)
             .accessibilityIdentifier("sidebar.trash")
             .dropDestination(for: RecordingDragPayload.self) { items, _ in
-                if let id = items.first?.id,
-                   let rec = store.recordings.first(where: { $0.id == id }) {
-                    store.softDelete(rec)
-                    return true
-                }
-                return false
+                store.softDelete(ids: Set(items.flatMap(\.ids))) > 0
             } isTargeted: { trashTargeted = $0 }
         }
     }

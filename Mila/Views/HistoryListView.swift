@@ -319,10 +319,11 @@ private struct HistoryRow: View {
         // Trashed rows can't be dragged into a folder — they're already in
         // the bin, restoring them via drag would be a UX surprise. Other
         // rows carry their id as a `RecordingDragPayload` so the sidebar
-        // folder rows can pick them up via `.dropDestination`.
+        // folder rows can pick them up via `.dropDestination`; one of several
+        // checked rows carries the whole selection.
         .draggable(recording.isTrashed
                    ? RecordingDragPayload(id: UUID())   // unused — won't be matched
-                   : RecordingDragPayload(id: recording.id))
+                   : RecordingDragPayload(id: recording.id, ids: multi.dragIDs(for: recording.id)))
         .recordingContextMenu(recording: recording, selection: $selection)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(isChecked ? .isSelected : [])
