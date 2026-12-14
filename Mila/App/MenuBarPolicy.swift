@@ -149,22 +149,28 @@ enum MenuBarPolicy {
         }
     }
 
-    /// Idle-only caption describing exactly what Start will capture. It is
-    /// deliberately absent while busy or recording so the menu never claims
-    /// a source that is not the one currently being captured.
+    static let chooseSourceCaption = "Turn on Microphone or App audio in Open Mila to start."
+
+    /// Caption describing exactly what Start will capture, or why it can't.
+    /// Deliberately absent while capture is live or changing, so the menu
+    /// never claims a source that is not the one currently being captured.
+    /// Background transcription does not block Start, so `.processing` gets
+    /// the idle caption; under `.preparing` / `.importing` the status already
+    /// names what holds Start, and the caption adds only a missing source,
+    /// which would still hold it afterwards.
     static func sourceCaption(for input: MenuBarStatusInput) -> String? {
         switch status(for: input) {
-        case .ready:
+        case .stopping, .starting, .paused, .recording:
+            return nil
+        case .preparing, .importing:
+            return input.microphoneEnabled || input.appAudioEnabled ? nil : chooseSourceCaption
+        case .ready, .chooseSource, .processing:
             switch (input.microphoneEnabled, input.appAudioEnabled) {
             case (true, true): return "Start records the microphone and app audio."
             case (true, false): return "Start records the microphone."
             case (false, true): return "Start records app audio."
-            case (false, false): return "Turn on a source in Open Mila to record."
+            case (false, false): return chooseSourceCaption
             }
-        case .chooseSource:
-            return "Turn on Microphone or App audio in Open Mila to start."
-        default:
-            return nil
         }
     }
 }

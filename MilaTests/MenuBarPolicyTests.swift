@@ -30,6 +30,34 @@ final class MenuBarPolicyTests: XCTestCase {
                        "Start records app audio.")
     }
 
+    func test_busy_states_still_explain_a_missing_source() {
+        let busyStates: [(inout MenuBarStatusInput) -> Void] = [
+            { $0.isTranscriptionBusy = true },
+            { $0.isImporting = true },
+            { $0.isModelPreparationBlockingStart = true }
+        ]
+        for busy in busyStates {
+            let noSources = input {
+                busy(&$0)
+                $0.microphoneEnabled = false
+                $0.appAudioEnabled = false
+            }
+            XCTAssertFalse(MenuBarPolicy.canStart(noSources))
+            XCTAssertEqual(MenuBarPolicy.sourceCaption(for: noSources),
+                           MenuBarPolicy.chooseSourceCaption,
+                           "\(MenuBarPolicy.status(for: noSources)) must say why Start is off")
+        }
+
+        // Processing alone leaves Start enabled, so say what it records.
+        let processing = input { $0.isTranscriptionBusy = true; $0.appAudioEnabled = false }
+        XCTAssertTrue(MenuBarPolicy.canStart(processing))
+        XCTAssertEqual(MenuBarPolicy.sourceCaption(for: processing), "Start records the microphone.")
+
+        // Importing / preparing with a source: the status is the reason.
+        XCTAssertNil(MenuBarPolicy.sourceCaption(for: input { $0.isImporting = true }))
+        XCTAssertNil(MenuBarPolicy.sourceCaption(for: input { $0.isModelPreparationBlockingStart = true }))
+    }
+
     func test_stopping_outranks_every_other_state() {
         let stopping = input {
             $0.isStoppingRecording = true
