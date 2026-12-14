@@ -173,6 +173,21 @@ final class HotkeySettingsTests: XCTestCase {
                      "no default to register: Reset only clears it")
     }
 
+    /// Bugbot on #392: two languages stored the same combo and the earlier
+    /// one, which the binder gives it to, failed to register. The later one
+    /// must not block the retry; the earlier one still blocks the later.
+    func test_a_later_duplicate_does_not_block_the_earlier_languages_retry() throws {
+        let settings = HotkeySettings(defaults: defaults)
+        let ru = HotkeyAction(languageCode: "ru")
+        let englishDefault = try XCTUnwrap(HotkeyAction.defaults[.dictateEnglish])
+        settings.setBinding(englishDefault, for: ru)
+
+        XCTAssertNil(settings.otherAction(using: englishDefault, besides: .dictateEnglish, in: offered))
+        XCTAssertNil(settings.resetRefusal(for: .dictateEnglish, in: offered) { _ in true })
+        XCTAssertEqual(settings.otherAction(using: englishDefault, besides: ru, in: offered),
+                       .dictateEnglish)
+    }
+
     // MARK: - Legacy keys
 
     /// Builds with the two-case enum stored custom combos under

@@ -53,16 +53,22 @@ final class HotkeySettings: ObservableObject {
 
     // MARK: - Rules for Settings
 
-    /// The first of `languages` other than `action`'s own that is bound to
-    /// `binding`, or nil when the combo is free. Both ways of giving a language
-    /// a combo ask this: recording one, and resetting to the seed default,
-    /// which may by then belong to someone else.
+    /// The first of `languages` other than `action`'s own that keeps `binding`
+    /// from it, or nil when `action` may have the combo. Both ways of giving a
+    /// language a combo ask this: recording one, and resetting to the seed
+    /// default, which may by then belong to someone else.
+    ///
+    /// For a new combo any other holder counts. For the combo `action` already
+    /// has (a retry) only a holder listed above it does: the combo goes to the
+    /// first in list order (`DictationHotkeyBinder.wanted`).
     func otherAction(using binding: HotkeyBinding,
                      besides action: HotkeyAction,
                      in languages: [RecordingLanguage]) -> HotkeyAction? {
-        languages.lazy
-            .map { HotkeyAction(languageCode: $0.code) }
-            .first { $0 != action && self.bindings[$0] == binding }
+        var rivals = languages.map { HotkeyAction(languageCode: $0.code) }
+        if bindings[action] == binding {
+            rivals = Array(rivals.prefix { $0 != action })
+        }
+        return rivals.first { $0 != action && bindings[$0] == binding }
     }
 
     /// Why Reset must leave `action` alone.
