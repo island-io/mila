@@ -46,6 +46,17 @@ final class DictationController: ObservableObject {
     /// `state = .recording` — the two awaits in that window (mic permission,
     /// engine bring-up) are where a hotkey double-press could re-enter.
     private var isStarting = false
+    /// The language of the start in flight, set while `isStarting`.
+    private var startingAction: HotkeyAction?
+
+    /// The language whose hotkey is needed to end a dictation: from the press
+    /// that starts it (the state reads `.idle` until the mic is up) to the
+    /// press that stops it. Removing that language would unregister the
+    /// hotkey with the microphone still on.
+    var capturingLanguageCode: String? {
+        if case .recording(let action) = state { return action.languageCode }
+        return startingAction?.languageCode
+    }
     /// The start in flight's "stop bringing the microphone up" token. A
     /// sleep or screen-lock cancel (`cancelInFlight`) and a quit
     /// (`beginShutdown()`) trip it. The bring-up checks it between its slow
@@ -136,8 +147,7 @@ final class DictationController: ObservableObject {
 
     private let store: RecordingStore
     private let transcription: TranscriptionService
-    private let hotkeySettings: HotkeySettings
-    private var bindingsObserver: AnyCancellable?
+    private var hotkeyBinder: DictationHotkeyBinder?
     /// Late-bound by MilaApp. Enforces the storage cap for dictation too,
     /// so a full library blocks new clips consistently with Settings copy.
     var storageSettings: RecordingStorageSettings?
@@ -150,6 +160,7 @@ final class DictationController: ObservableObject {
     init(store: RecordingStore,
          transcription: TranscriptionService,
          hotkeySettings: HotkeySettings,
+         languageSettings: RecordingLanguageSettings,
          liveTranscriber: LiveTranscriber,
          registersHotkeys: Bool = true,
          promptsForAccessibility: Bool = true,
@@ -166,23 +177,14 @@ final class DictationController: ObservableObject {
         self.promptsForAccessibility = promptsForAccessibility
         self.store = store
         self.transcription = transcription
-        self.hotkeySettings = hotkeySettings
         self.liveTranscriber = liveTranscriber
         guard registersHotkeys else { return }
-        registerHotkeys()
-        bindingsObserver = hotkeySettings.$bindings
-            .dropFirst()
-            .sink { [weak self] _ in self?.registerHotkeys() }
-    }
-
-    // MARK: - Hotkey wiring
-
-    private func registerHotkeys() {
-        for action in HotkeyAction.allCases {
-            let binding = hotkeySettings.binding(for: action)
-            HotkeyManager.shared.register(action, binding: binding) { [weak self] in
-                Task { await self?.toggle(action: action) }
-            }
+        // One global hotkey per visible language with a binding; the binder
+        // re-registers whenever either the list or a binding changes.
+        hotkeyBinder = DictationHotkeyBinder(hotkeys: hotkeySettings,
+                                             languages: languageSettings,
+                                             registrar: HotkeyManager.shared) { [weak self] action in
+            Task { await self?.toggle(action: action) }
         }
     }
 
@@ -200,7 +202,7 @@ final class DictationController: ObservableObject {
         case .ignore:
             // The beep is all the user hears, so leave the reason in the log.
             dictationLog.log("""
-                press of \(action.rawValue, privacy: .public) ignored: \
+                press of \(action.id, privacy: .public) ignored: \
                 state=\(String(describing: self.state), privacy: .public) \
                 stopping=\(self.isStopping) cancelling=\(self.cancelsTearingDown)
                 """)
@@ -209,7 +211,7 @@ final class DictationController: ObservableObject {
             // No beep: Mila is on its way out.
             if !loggedPressWhileQuitting {
                 loggedPressWhileQuitting = true
-                dictationLog.log("press of \(action.rawValue, privacy: .public) ignored: Mila is quitting")
+                dictationLog.log("press of \(action.id, privacy: .public) ignored: Mila is quitting")
             }
         }
     }
@@ -589,17 +591,19 @@ final class DictationController: ObservableObject {
         // first without cancelling it and the recorder was restarted
         // mid-flight. Set synchronously, so the second entry bails.
         guard !isStarting else {
-            dictationLog.log("press of \(action.rawValue, privacy: .public) ignored: a start is already in progress")
+            dictationLog.log("press of \(action.id, privacy: .public) ignored: a start is already in progress")
             NSSound.beep()
             return
         }
         isStarting = true
+        startingAction = action
         // This start's own token (see `startCancellation`). Kept in a local
         // as well, so every check below reads this start's token.
         let cancellation = CaptureStartCancellation()
         startCancellation = cancellation
         defer {
             isStarting = false
+            startingAction = nil
             startCancellation = nil
         }
 
