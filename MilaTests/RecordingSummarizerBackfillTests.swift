@@ -262,11 +262,6 @@ final class RecordingSummarizerBackfillTests: XCTestCase {
         XCTAssertLessThan(midIdx, oldIdx, "Middle should be processed before Oldest")
     }
 
-    // MARK: - Helpers
-
-    /// Rebuild `summarizer` with a deterministic `runLLM` stub. Call after
-    /// configuring `llm` / `liveAI` (and before `maxConcurrent` tweaks,
-    /// which are applied on the rebuilt instance).
     /// The launch-time sweep builds its calls the same way a fresh
     /// completion does, so a diarized recording it fills in is summarized
     /// from the speaker-named transcript too.
@@ -297,6 +292,11 @@ final class RecordingSummarizerBackfillTests: XCTestCase {
         XCTAssertEqual(sent, ["Dana: I will send it\nSPEAKER_01: thanks"])
     }
 
+    // MARK: - Helpers
+
+    /// Rebuild `summarizer` with a deterministic `runLLM` stub. Call after
+    /// configuring `llm` / `liveAI` (and before `maxConcurrent` tweaks,
+    /// which are applied on the rebuilt instance).
     private func useStubRunner(_ run: @escaping RecordingSummarizer.RunLLM) {
         summarizer = RecordingSummarizer(store: store,
                                          llmSettings: llm,

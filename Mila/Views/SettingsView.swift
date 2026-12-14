@@ -1486,16 +1486,6 @@ private struct AIFeatureRow<Content: View>: View {
     }
 }
 
-/// A prompt editor with a "Reset to default" affordance. Used by three of the
-/// four feature rows and by Live AI.
-///
-/// "Reset to default" and the Examples list next to it each replace a
-/// hand-written prompt in one click, and used to do it irrecoverably — `⌘Z` did
-/// nothing anywhere in Settings (#176). The editor is now `UndoableTextEditor`,
-/// which gives this field a real per-editor undo stack that covers typing *and*
-/// those overwrites, however they reach the binding. `⌘Z` is what users try
-/// first; the "Undo" link is here because a recovery path you can see beats one
-/// that depends on where first responder happens to be.
 /// The optional context file for the automatic summary: a path field, a
 /// Choose button, and one line saying what state the file is in. The file is
 /// read off the main actor when the path changes, never in `body`: this row
@@ -1582,6 +1572,16 @@ private struct SummaryContextFileRow: View {
     }
 }
 
+/// A prompt editor with a "Reset to default" affordance. Used by three of the
+/// four feature rows and by Live AI.
+///
+/// "Reset to default" and the Examples list next to it each replace a
+/// hand-written prompt in one click, and used to do it irrecoverably — `⌘Z` did
+/// nothing anywhere in Settings (#176). The editor is now `UndoableTextEditor`,
+/// which gives this field a real per-editor undo stack that covers typing *and*
+/// those overwrites, however they reach the binding. `⌘Z` is what users try
+/// first; the "Undo" link is here because a recovery path you can see beats one
+/// that depends on where first responder happens to be.
 private struct AIPromptEditor: View {
     let title: String
     @Binding var text: String

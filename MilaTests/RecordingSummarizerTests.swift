@@ -2559,9 +2559,6 @@ final class RecordingSummarizerTests: XCTestCase {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Rebuild `summarizer` with a deterministic `runLLM` stub so the
-    /// end-to-end tests don't depend on a real subprocess. Call after
-    /// configuring `llm` / `liveAI` for the test.
     /// A completed two-speaker recording whose `fullText` is the plain join
     /// of its segments, the way the transcription pipeline stores it.
     private func addDiarizedRecording(names: [String: String]) throws -> Recording {
@@ -2583,6 +2580,9 @@ final class RecordingSummarizerTests: XCTestCase {
         return rec
     }
 
+    /// Rebuild `summarizer` with a deterministic `runLLM` stub so the
+    /// end-to-end tests don't depend on a real subprocess. Call after
+    /// configuring `llm` / `liveAI` for the test.
     private func useStubRunner(_ run: @escaping RecordingSummarizer.RunLLM) {
         summarizer = RecordingSummarizer(store: store,
                                          llmSettings: llm,
