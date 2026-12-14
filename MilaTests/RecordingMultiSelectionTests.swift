@@ -113,6 +113,23 @@ final class RecordingMultiSelectionTests: XCTestCase {
         XCTAssertNil(sel.anchor, "a ⇧-click range can't start from a row that's gone")
     }
 
+    /// What `ContentView` does when the list itself goes away with the
+    /// sidebar selection unchanged (Home's search cleared): nothing stays
+    /// checked for a bulk action, and ⌘A has no rows to take.
+    func test_a_list_that_goes_away_leaves_nothing_selected() {
+        let ids = (0..<3).map { _ in UUID() }
+        let sel = RecordingMultiSelection()
+        sel.setVisible(ids)
+        sel.toggle(ids[0])
+        sel.extend(to: ids[2])
+
+        sel.setVisible([])
+
+        XCTAssertTrue(sel.isEmpty)
+        XCTAssertNil(sel.anchor)
+        XCTAssertTrue(sel.visibleOrder.isEmpty)
+    }
+
     func test_an_empty_permanent_delete_request_is_ignored() {
         let sel = RecordingMultiSelection()
         sel.requestPermanentDelete([])

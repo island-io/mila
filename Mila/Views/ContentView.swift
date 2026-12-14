@@ -110,6 +110,13 @@ struct ContentView: View {
         // Leaving a list (or opening a recording from it) drops the bulk
         // selection, as switching folders does in Finder.
         .onChange(of: selection) { _, _ in multiSelection.clear() }
+        // So does a list that goes away while `selection` stays put: Home's
+        // search results when the query is cleared, or a recording's live
+        // view taking over. Rows checked there are no longer on screen, and
+        // a bulk action (the sidebar's context menu) must not reach them.
+        .onChange(of: isShowingRecordingList) { _, showing in
+            if !showing { multiSelection.setVisible([]) }
+        }
         .confirmationDialog(
             permanentDeleteTitle,
             isPresented: Binding(
