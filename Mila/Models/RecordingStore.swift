@@ -1705,7 +1705,8 @@ final class RecordingStore: ObservableObject {
     }
 
     /// Bulk form of `assign(_:toFolder:)` for a multi-selection: same folder
-    /// normalization, one persist for the whole batch. Trashed rows are
+    /// normalization and the same write, once for the whole batch: on disk
+    /// before returning only when the move creates a folder. Trashed rows are
     /// skipped, as a trashed row has no "Move to Folder" either. Returns how
     /// many recordings were filed.
     @discardableResult
@@ -1725,8 +1726,10 @@ final class RecordingStore: ObservableObject {
             folders.append(target)
             folders.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
             persistFolders()
+            persistNow()  // same turn as folders.json, as in `assign(_:toFolder:)`
+        } else {
+            persist()
         }
-        persistNow()
         return count
     }
 
