@@ -115,7 +115,9 @@ enum MenuBarPolicy {
     /// capture internals.
     static func canStart(_ input: MenuBarStatusInput) -> Bool {
         guard input.activeJob == .none else { return false }
-        guard !input.isStoppingRecording else { return false }
+        // The same two stop signals `status` and `canStop` read, so Start is
+        // never offered under a "Stopping Recording" title.
+        guard !input.isStoppingRecording, input.sessionState != .stopping else { return false }
         guard !input.isModelPreparationBlockingStart else { return false }
         guard !input.isImporting else { return false }
         return input.microphoneEnabled || input.appAudioEnabled

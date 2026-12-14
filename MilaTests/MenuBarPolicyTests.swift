@@ -132,6 +132,14 @@ final class MenuBarPolicyTests: XCTestCase {
         XCTAssertFalse(MenuBarPolicy.canStart(input { $0.isModelPreparationBlockingStart = true }))
     }
 
+    func test_session_teardown_alone_disables_start() {
+        let tearingDown = input { $0.sessionState = .stopping }
+        XCTAssertEqual(MenuBarPolicy.status(for: tearingDown), .stopping)
+        XCTAssertFalse(MenuBarPolicy.canStart(tearingDown),
+                       "Start must not be offered while the status reads Stopping")
+        XCTAssertFalse(MenuBarPolicy.canStop(tearingDown))
+    }
+
     func test_every_state_has_a_unique_shape_and_named_accessibility_text() {
         XCTAssertEqual(MenuBarStatus.allCases.count, 9)
         XCTAssertEqual(Set(MenuBarStatus.allCases.map(\.symbolName)).count,
