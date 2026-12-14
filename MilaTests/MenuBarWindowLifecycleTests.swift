@@ -153,6 +153,29 @@ final class MenuBarWindowLifecycleTests: XCTestCase {
         XCTAssertTrue(MenuBarFirstCloseStore(defaults: defaults).hasExplained)
     }
 
+    func test_prompt_that_appears_behind_the_notice_keeps_the_window_up() {
+        var blocking = false
+        let controller = makeController(acknowledgeImmediately: false)
+        controller.blockingStateProvider = { blocking }
+        let window = makeWindow()
+        controller.attach(window: window)
+        window.orderFront(nil)
+        defer { controller.detach(window: window) }
+
+        window.performClose(nil)
+        // e.g. a background transcription error queued behind the notice.
+        blocking = true
+        pendingAcknowledgement?()
+
+        XCTAssertTrue(window.isVisible,
+                      "Its reveal was a no-op behind the sheet; hiding now would bury it")
+        XCTAssertTrue(MenuBarFirstCloseStore(defaults: defaults).hasExplained)
+
+        // A prompt that was already up when the user closed does not stop it.
+        window.performClose(nil)
+        XCTAssertFalse(window.isVisible)
+    }
+
     func test_settings_window_is_not_registered_and_closes_normally() {
         let controller = makeController()
         let main = makeWindow()

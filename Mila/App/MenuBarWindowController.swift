@@ -49,10 +49,12 @@ final class MenuBarWindowController: NSObject {
     /// whether a toggle will do anything.
     private var fullScreenTransition: FullScreenTransition?
     /// Set while a close waits on full screen before ordering the window out
-    /// (see `hide(_:)`). Cleared on every outcome: the exit, a failed
-    /// transition, the deadline, a reopen, or detaching.
+    /// (see `hide(_:blockingAtClose:)`). Cleared on every outcome: the exit,
+    /// a failed transition, the deadline, a reopen, or detaching.
     private var pendingHide: PendingHide?
-    private var blockingAtHide = false
+    /// The blocking-UI state when the close was requested, kept for a close
+    /// waiting on full screen (see `hide(_:blockingAtClose:)`).
+    private var blockingAtClose = false
     private var pendingHideDeadline: Task<Void, Never>?
     /// Testable read-only view of `pendingHide`.
     var isHidingAfterFullScreen: Bool { pendingHide != nil }
@@ -157,9 +159,12 @@ final class MenuBarWindowController: NSObject {
         // A repeated close while the explanation is up is a no-op.
         guard !noticeInFlight else { return false }
 
+        // Taken now, not when the window is finally ordered out: a prompt
+        // that comes up after this point must keep the window on screen.
+        let blockingAtClose = blockingStateProvider?() ?? false
         let store = MenuBarFirstCloseStore(defaults: defaults)
         if store.hasExplained {
-            hide(window)
+            hide(window, blockingAtClose: blockingAtClose)
             return false
         }
 
@@ -172,23 +177,33 @@ final class MenuBarWindowController: NSObject {
             // Persist only after acknowledgement, then hide. The recording,
             // if any, has been running behind the sheet the whole time.
             store.markExplained()
-            self.hide(window)
+            self.hide(window, blockingAtClose: blockingAtClose)
         }
         return false
     }
 
+    /// Both close paths come through here: a plain close, and the
+    /// first-close notice's Continue, which can come long after the close.
+    ///
+    /// Neither may hide a prompt that came up after the close was requested
+    /// (an error alert queued behind the notice, the rename sheet during a
+    /// full-screen exit). Its reveal was a no-op while the window still
+    /// counted as visible, and the reveal fires only on that edge, so
+    /// hiding the window now would bury it until Mila is reopened.
+    ///
     /// `orderOut` on a full-screen window leaves its Space behind, empty and
-    /// black. Leave full screen first and order the window out once AppKit
-    /// reports the exit. Both close paths come through here, so the
-    /// first-close notice's Continue is covered too.
-    private func hide(_ window: NSWindow) {
+    /// black, so a full-screen window leaves full screen first and is
+    /// ordered out once AppKit reports the exit.
+    private func hide(_ window: NSWindow, blockingAtClose: Bool) {
         // A close already waiting on full screen will hide the window.
         guard pendingHide == nil else { return }
         guard fullScreenTransition != nil || fullScreen.isFullScreen(window) else {
-            window.orderOut(nil)
+            if !promptAppeared(since: blockingAtClose) {
+                window.orderOut(nil)
+            }
             return
         }
-        blockingAtHide = blockingStateProvider?() ?? false
+        self.blockingAtClose = blockingAtClose
         switch fullScreenTransition {
         case .entering:
             // A toggle now would be dropped: leave once the entry finishes.
@@ -269,13 +284,17 @@ final class MenuBarWindowController: NSObject {
     }
 
     private func finishPendingHide(_ window: NSWindow) {
-        // A prompt that appeared during the transition was "revealed" while
-        // the window still counted as visible (a no-op), and the reveal fires
-        // only on that edge: hiding now would bury it.
-        let promptAppeared = !blockingAtHide && (blockingStateProvider?() ?? false)
+        let keepUp = promptAppeared(since: blockingAtClose)
         clearPendingHide()
-        guard !isTerminating, !promptAppeared else { return }
+        guard !isTerminating, !keepUp else { return }
         window.orderOut(nil)
+    }
+
+    /// True when blocking UI came up after the close was requested (see
+    /// `hide(_:blockingAtClose:)`). A prompt that was already showing does
+    /// not stop the close: the user closed the window over it.
+    private func promptAppeared(since blockingAtClose: Bool) -> Bool {
+        !blockingAtClose && (blockingStateProvider?() ?? false)
     }
 
     private func armPendingHideDeadline(for window: NSWindow) {
@@ -294,7 +313,7 @@ final class MenuBarWindowController: NSObject {
 
     private func clearPendingHide() {
         pendingHide = nil
-        blockingAtHide = false
+        blockingAtClose = false
         pendingHideDeadline?.cancel()
         pendingHideDeadline = nil
     }
