@@ -2788,11 +2788,13 @@ private struct DiarizationSettingsTabContent: View {
     }
 }
 
-/// Settings → Speakers → "Your name" (issue #348): who "me" is. Used only to
+/// Settings → Speakers → "Your name" (issue #348): who "me" is. Used to
 /// SUGGEST a name for the single voice in a recording made from this Mac's
 /// microphone (or a Voice Memo) — see `SpeakerIdentitySettings` for why
-/// meetings are not covered. Committing the field also adds the name to the
-/// known-speakers list so it is one click away in every rename popover.
+/// meetings are not covered — and as `{{MY_NAME}}` in the summary prompt,
+/// the only place this setting itself is sent to an LLM provider. Committing
+/// the field also adds the name to the known-speakers list so it is one click
+/// away in every rename popover.
 private struct YourNameSection: View {
     @EnvironmentObject private var identity: SpeakerIdentitySettings
     @EnvironmentObject private var directory: SpeakerDirectory
@@ -2807,7 +2809,7 @@ private struct YourNameSection: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Your name")
                 .font(.callout.weight(.semibold))
-            Text("When a recording from your microphone has a single voice, Mila suggests your name for it. Accept it once with voice recognition on and Mila recognises you in later recordings, meetings included.")
+            Text("When a recording from your microphone has a single voice, Mila suggests your name for it. Accept it once with voice recognition on and Mila recognises you in later recordings, meetings included. If your summary prompt uses `{{MY_NAME}}`, the name is sent with it to the summary\u{2019}s provider.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

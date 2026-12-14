@@ -20,4 +20,4 @@ Not filed. Two changes, on two stacked branches.
 
 **Deliberately left out.** Path delivery for the context file (the unattended summary stays inline, same reasoning as #179). `.milaconfig` / MDM support. Per-folder prompts. Calendar attendees (`{{ATTENDEES}}` belongs with #384).
 
-**Privacy.** The file's text goes to the same provider the transcript already goes to. The diagnostic report exports the setting as `<set>` / `<not set>`, never the path.
+**Privacy.** The file's text goes to the same provider the transcript already goes to. So does the Settings → Speakers "Your name" value, but only when the prompt uses `{{MY_NAME}}`; a prompt without it does not send the name. The diagnostic report exports the setting as `<set>` / `<not set>`, never the path.

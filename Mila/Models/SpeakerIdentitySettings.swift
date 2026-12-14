@@ -21,7 +21,11 @@ import Combine
 /// recognition on, naming that speaker creates the user's voice profile, and
 /// from then on recognition names them automatically — in meetings too.
 ///
-/// Local only: the name is never sent to the LLM.
+/// The suggestion is made locally: the name is not sent to the LLM for it.
+/// It IS sent to the summary's LLM provider when the summary prompt uses
+/// `{{MY_NAME}}` (`SummaryPromptContext.resolveVariables`), and once accepted
+/// as a speaker's name it is a label like any other, sent with the transcript
+/// wherever speaker names are.
 @MainActor
 final class SpeakerIdentitySettings: ObservableObject {
 
