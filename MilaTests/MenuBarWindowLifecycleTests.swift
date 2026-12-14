@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import Combine
 @testable import Mila
 
 @MainActor
@@ -425,6 +426,44 @@ final class MenuBarWindowLifecycleTests: XCTestCase {
         fake.isFullScreen = false
         post(NSWindow.didExitFullScreenNotification, window)
         XCTAssertFalse(window.isVisible)
+    }
+
+    func test_every_hide_posts_did_hide_and_a_window_kept_up_does_not() {
+        let fake = FakeFullScreen()
+        var blocking = false
+        let (controller, window) = makeFullScreenController(fake, blocking: { blocking })
+        defer { controller.detach(window: window) }
+        // What RecordingDetailView pauses its player on: hiding keeps the
+        // views alive, so their onDisappear never runs.
+        var hides = 0
+        let subscription = NotificationCenter.default
+            .publisher(for: MenuBarWindowController.didHideMainWindow, object: window)
+            .sink { _ in hides += 1 }
+        defer { subscription.cancel() }
+
+        // Full screen: posted once the exit has ordered the window out.
+        window.performClose(nil)
+        XCTAssertEqual(hides, 0, "Nothing is hidden until the exit finishes")
+        fake.isFullScreen = false
+        post(NSWindow.didExitFullScreenNotification, window)
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(hides, 1)
+
+        // Windowed: posted straight away.
+        XCTAssertTrue(controller.restoreMainWindow())
+        window.performClose(nil)
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(hides, 2)
+
+        // A window kept up for a new prompt is not hidden, so nothing pauses.
+        XCTAssertTrue(controller.restoreMainWindow())
+        fake.isFullScreen = true
+        window.performClose(nil)
+        blocking = true
+        fake.isFullScreen = false
+        post(NSWindow.didExitFullScreenNotification, window)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(hides, 2)
     }
 
     func test_reopen_during_the_exit_keeps_the_window() {

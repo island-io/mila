@@ -28,6 +28,12 @@ final class MenuBarWindowController: NSObject {
         )
     }
 
+    /// Posted (object: the window) once a close has ordered the main window
+    /// out. Hiding keeps its views alive, so their `onDisappear` never runs:
+    /// anything that relies on it to stop audible or continuous work —
+    /// `RecordingDetailView`'s playback — has to stop on this instead.
+    static let didHideMainWindow = Notification.Name("MenuBarWindowController.didHideMainWindow")
+
     /// What a close of a full-screen window is waiting for before it hides.
     private enum PendingHide { case enteredFullScreen, exitedFullScreen }
     private enum FullScreenTransition { case entering, exiting }
@@ -199,7 +205,7 @@ final class MenuBarWindowController: NSObject {
         guard pendingHide == nil else { return }
         guard fullScreenTransition != nil || fullScreen.isFullScreen(window) else {
             if !promptAppeared(since: blockingAtClose) {
-                window.orderOut(nil)
+                orderOut(window)
             }
             return
         }
@@ -287,7 +293,12 @@ final class MenuBarWindowController: NSObject {
         let keepUp = promptAppeared(since: blockingAtClose)
         clearPendingHide()
         guard !isTerminating, !keepUp else { return }
+        orderOut(window)
+    }
+
+    private func orderOut(_ window: NSWindow) {
         window.orderOut(nil)
+        NotificationCenter.default.post(name: Self.didHideMainWindow, object: window)
     }
 
     /// True when blocking UI came up after the close was requested (see

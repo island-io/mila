@@ -124,6 +124,14 @@ struct RecordingDetailView: View {
         // the player for the new one.
         .onAppear { configurePlayer() }
         .onDisappear { teardownPlayer() }
+        // Closing the main window only hides it (the menu-bar design), so
+        // `onDisappear` does not run and playback would carry on with no
+        // window and no pause control. Pause, don't tear down: reopening
+        // shows the same position. A paused player also stops the 30 Hz
+        // time observer, which fires only while time advances.
+        .onReceive(NotificationCenter.default.publisher(for: MenuBarWindowController.didHideMainWindow)) { _ in
+            player?.pause()
+        }
         // A `.milashare` import that replaces THIS recording keeps its id —
         // so nothing above rebuilds — but swaps the audio file and deletes
         // the old one. Re-point the player or it keeps playing a file that
