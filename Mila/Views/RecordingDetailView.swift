@@ -142,6 +142,9 @@ struct RecordingDetailView: View {
         // (count changes) or a re-transcription (new ids; status settles).
         .onChange(of: recording.segments.count) { _, _ in pruneSelection() }
         .onChange(of: recording.status) { _, _ in pruneSelection() }
+        // Selected lines own the Delete key: ContentView must not take it to
+        // move the whole recording to the trash.
+        .preference(key: TranscriptLinesSelectedKey.self, value: !selection.isEmpty)
         .recordingShareSheet(selection: $shareSelection, recording: recording, store: store)
         .onChange(of: playbackSpeed) { _, newValue in
             let rate = Float(PlaybackSpeed.nearest(to: newValue).rawValue)

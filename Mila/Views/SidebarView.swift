@@ -17,6 +17,18 @@ enum SidebarSelection: Hashable {
     case recording(Recording.ID)
 }
 
+extension SidebarSelection {
+    /// Where the detail pane goes once the open recording is moved to the
+    /// trash: the folder it was filed in, or All Transcriptions (an unfiled
+    /// recording's row in the sidebar sits under it).
+    static func afterTrashing(_ recording: Recording, folders: [String]) -> SidebarSelection {
+        if let folder = recording.folder, folders.contains(folder) {
+            return .folder(folder)
+        }
+        return .defaultFolder
+    }
+}
+
 /// Wire payload for drag-and-drop of recordings from a list row onto a
 /// sidebar folder. Transferable-conforming so SwiftUI's `.draggable` /
 /// `.dropDestination` can carry it without manual NSItemProvider plumbing.

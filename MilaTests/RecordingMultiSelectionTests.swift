@@ -199,7 +199,7 @@ final class RecordingMultiSelectionTests: XCTestCase {
 
         XCTAssertTrue(RecordingListKeyMonitor.Coordinator.isEditingText(editable))
         XCTAssertFalse(RecordingListKeyMonitor.Coordinator.isEditingText(readOnly),
-                       "a selectable transcript is not text entry; Delete still trashes the recording")
+                       "a selectable transcript is not text entry")
         XCTAssertFalse(RecordingListKeyMonitor.Coordinator.isEditingText(label))
         XCTAssertFalse(RecordingListKeyMonitor.Coordinator.isEditingText(nil))
     }

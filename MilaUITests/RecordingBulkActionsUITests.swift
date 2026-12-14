@@ -21,6 +21,14 @@ final class RecordingBulkActionsUITests: XCTestCase {
         inlineRecording.click()
         XCTAssertTrue(detailTitle.waitForExistence(timeout: 10))
         app.typeKey(.delete, modifierFlags: [])
+        // An open recording asks before it goes to the trash.
+        let keep = sheetButton(app, "Cancel")
+        XCTAssertTrue(keep.waitForExistence(timeout: 5))
+        keep.click()
+        XCTAssertTrue(keep.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(detailTitle.exists, "Cancel must leave the recording open")
+        app.typeKey(.delete, modifierFlags: [])
+        confirmMoveToTrash(app)
         XCTAssertTrue(detailTitle.waitForNonExistence(timeout: 5))
         XCTAssertTrue(inlineRecording.waitForNonExistence(timeout: 5))
 
@@ -38,6 +46,7 @@ final class RecordingBulkActionsUITests: XCTestCase {
         inlineRecording.click()
         XCTAssertTrue(detailTitle.waitForExistence(timeout: 5))
         app.typeKey(.delete, modifierFlags: [])
+        confirmMoveToTrash(app)
         XCTAssertTrue(detailTitle.waitForNonExistence(timeout: 5))
         trash.click()
         XCTAssertTrue(historyRecording.waitForExistence(timeout: 10))
@@ -82,6 +91,13 @@ final class RecordingBulkActionsUITests: XCTestCase {
         XCTAssertTrue(second.exists)
         first.click()
 
+        // With a line selected, plain Delete is about the line: it must not
+        // trash the recording, nor even offer to.
+        app.typeKey(.delete, modifierFlags: [])
+        XCTAssertFalse(app.sheets.firstMatch.waitForExistence(timeout: 2),
+                       "Delete with transcript lines selected must not ask to trash the recording")
+        XCTAssertTrue(recording.exists)
+
         app.typeKey(.delete, modifierFlags: .command)
         let sheet = app.sheets.firstMatch
         XCTAssertTrue(text(sheet, "Delete this line?").waitForExistence(timeout: 5))
@@ -93,6 +109,17 @@ final class RecordingBulkActionsUITests: XCTestCase {
         XCTAssertTrue(second.exists)
         XCTAssertTrue(element(app, "detail.title.label").exists)
         XCTAssertTrue(recording.exists, "Deleting a transcript line must keep the recording out of Trash")
+    }
+
+    /// The Touch Bar mirrors dialog labels, so match the on-screen sheet.
+    private func sheetButton(_ app: XCUIApplication, _ label: String) -> XCUIElement {
+        app.sheets.firstMatch.buttons.matching(NSPredicate(format: "label == %@", label)).firstMatch
+    }
+
+    private func confirmMoveToTrash(_ app: XCUIApplication) {
+        let confirm = sheetButton(app, "Move to Trash")
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.click()
     }
 
     private func text(_ parent: XCUIElement, _ value: String) -> XCUIElement {

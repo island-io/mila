@@ -106,6 +106,16 @@ enum RecordingListKey: Equatable {
     }
 }
 
+/// Whether the open recording has transcript lines selected (#357). A click
+/// on a line selects it, and while any is selected a Delete is about those
+/// lines, never about the recording: `ContentView` leaves the key alone.
+struct TranscriptLinesSelectedKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 /// Installs a local key-down monitor while its window is key and hands the
 /// recordings-list keys to `handler`. The handler returns whether it used the
 /// key; an unused key goes on to the responder chain as usual.
