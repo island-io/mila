@@ -2864,6 +2864,13 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// Existing blocking UI in ContentView. The leaf observes this set and
     /// reveals the resident window when one appears while it is hidden,
     /// leaving the original alerts/sheets/errors untouched.
+    ///
+    /// Only UI that waits for the user belongs here. `postRecording`'s
+    /// activity banner is left out even when it is an error: `postStatus`
+    /// clears it after 5 s, so revealing a hidden window for it stole focus
+    /// for a toast that was gone by the time anyone looked. And because the
+    /// reveal fires on the set's false→true edge, a banner already up hid
+    /// the edge of a real prompt appearing behind it.
     static func hasBlockingUIState(actions: QuickActionsController,
                                    transcription: TranscriptionService,
                                    postRecording: PostRecordingCoordinator,
@@ -2877,7 +2884,6 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
             || actions.sleepInterruption != nil
             || actions.noSoundWarningShown
             || postRecording.pending != nil
-            || (postRecording.activityIsError && postRecording.activityStatus != nil)
             || configImporter.pending != nil
             || configImporter.errorMessage != nil
             || shareImporter.pending != nil
