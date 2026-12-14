@@ -82,11 +82,19 @@ enum RecordingListKey: Equatable {
     static let forwardDeleteKeyCode: UInt16 = 117
     static let escapeKeyCode: UInt16 = 53
 
-    /// `characters` is the event's `charactersIgnoringModifiers`. Delete and
-    /// Esc are matched by key code (they sit in the same place on every
-    /// layout); ⌘A by the character the key types. Key code 0 is A only on
-    /// QWERTY: on AZERTY it types Q, and ⌘Q there must still quit rather than
-    /// select every row.
+    static func classify(_ event: NSEvent) -> RecordingListKey? {
+        classify(keyCode: event.keyCode, characters: event.characters, modifiers: event.modifierFlags)
+    }
+
+    /// `characters` is the event's `characters`, which macOS produces with
+    /// the modifiers applied. Delete and Esc are matched by key code (they sit
+    /// in the same place on every layout); ⌘A by the character the key types
+    /// WITH ⌘ held:
+    /// - Key code 0 is A only on QWERTY. On AZERTY it types Q, and ⌘Q there
+    ///   must still quit rather than select every row.
+    /// - Hebrew and Russian type their own letter on that key (ש, ф), and
+    ///   `charactersIgnoringModifiers` reports that letter. With ⌘ held those
+    ///   layouts type "a", so matching `characters` keeps ⌘A working there.
     static func classify(keyCode: UInt16,
                          characters: String?,
                          modifiers: NSEvent.ModifierFlags) -> RecordingListKey? {
@@ -174,9 +182,7 @@ struct RecordingListKeyMonitor: NSViewRepresentable {
                   window.isKeyWindow,
                   window.attachedSheet == nil,
                   !Self.isEditingText(window.firstResponder),
-                  let key = RecordingListKey.classify(keyCode: event.keyCode,
-                                                      characters: event.charactersIgnoringModifiers,
-                                                      modifiers: event.modifierFlags)
+                  let key = RecordingListKey.classify(event)
             else { return false }
             return handler(key)
         }

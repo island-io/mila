@@ -189,15 +189,38 @@ final class RecordingMultiSelectionTests: XCTestCase {
         XCTAssertNil(RecordingListKey.classify(keyCode: 13, characters: "w", modifiers: .command))
     }
 
-    /// ⌘A is the key that TYPES "a", wherever it sits. On AZERTY the A and Q
-    /// keys swap places: the QWERTY-A key types Q, and ⌘Q must still reach
-    /// the app to quit it.
-    func test_select_all_follows_the_keyboard_layout() {
+    /// A key-down as macOS reports it: `characters` with the modifiers
+    /// applied, `charactersIgnoringModifiers` without them.
+    private func keyDown(_ keyCode: UInt16, characters: String, ignoringModifiers: String,
+                         modifiers: NSEvent.ModifierFlags = .command) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                       timestamp: 0, windowNumber: 0, context: nil,
+                                       characters: characters,
+                                       charactersIgnoringModifiers: ignoringModifiers,
+                                       isARepeat: false, keyCode: keyCode))
+    }
+
+    /// ⌘A is the key that types "a" WITH ⌘ held, wherever it sits and
+    /// whatever it types without ⌘. The character pairs are what the layouts
+    /// produce for key code 0 (QWERTY's A) and 12 (QWERTY's Q).
+    func test_select_all_follows_the_keyboard_layout() throws {
         let qwertyA: UInt16 = 0, qwertyQ: UInt16 = 12
-        XCTAssertNil(RecordingListKey.classify(keyCode: qwertyA, characters: "q", modifiers: .command),
+        // Hebrew and Russian type their own letter on the key, and "a" with ⌘.
+        XCTAssertEqual(RecordingListKey.classify(try keyDown(qwertyA, characters: "a", ignoringModifiers: "ש")),
+                       .selectAll, "Hebrew ⌘A")
+        XCTAssertEqual(RecordingListKey.classify(try keyDown(qwertyA, characters: "a", ignoringModifiers: "א")),
+                       .selectAll, "Hebrew-QWERTY ⌘A")
+        XCTAssertEqual(RecordingListKey.classify(try keyDown(qwertyA, characters: "a", ignoringModifiers: "ф")),
+                       .selectAll, "Russian ⌘A")
+        // AZERTY swaps the A and Q keys, with ⌘ held too: ⌘Q must still
+        // reach the app to quit it.
+        XCTAssertNil(RecordingListKey.classify(try keyDown(qwertyA, characters: "q", ignoringModifiers: "q")),
                      "AZERTY ⌘Q")
-        XCTAssertEqual(RecordingListKey.classify(keyCode: qwertyQ, characters: "a", modifiers: .command),
+        XCTAssertEqual(RecordingListKey.classify(try keyDown(qwertyQ, characters: "a", ignoringModifiers: "a")),
                        .selectAll, "AZERTY ⌘A")
+        // Typing "a" without ⌘ is not Select All on any layout.
+        XCTAssertNil(RecordingListKey.classify(try keyDown(qwertyA, characters: "a", ignoringModifiers: "a",
+                                                           modifiers: [])))
         XCTAssertNil(RecordingListKey.classify(keyCode: qwertyA, characters: nil, modifiers: .command))
     }
 
