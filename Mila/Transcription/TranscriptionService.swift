@@ -113,6 +113,32 @@ final class TranscriptionService: ObservableObject {
     /// to clipping levels and produce ghost transcripts.
     static let minimumAudioPeak: Float = 0.005
 
+    /// Peak at or below which decoded audio counts as digital silence. Not
+    /// exactly 0: a silent recording compressed to `.m4a` can decode with
+    /// AAC residue around 1e-7, and a re-transcription of it should still
+    /// say what it said the first time. Far below any real room tone
+    /// (~1e-3), and ten times under the RMS `AdaptiveGainController` already
+    /// treats as dead silence.
+    static let digitalSilencePeak: Float = 1e-5
+
+    /// The failure reason for audio rejected by the two thresholds above.
+    /// A microphone recording long enough to judge with a digitally silent
+    /// peak is not quiet speech but a microphone that sent nothing (#451);
+    /// anything else keeps the general "too short or too quiet". A too-short
+    /// clip of zeros keeps the general reason too — "too short" is true of
+    /// it, and it is usually auto-dropped anyway. So does audio that had no
+    /// microphone in it (system audio, an imported voice memo): the silent
+    /// reason blames the microphone and the MacBook lid.
+    nonisolated static func unusableAudioFailureReason(durationSeconds: Double, peak: Float,
+                                                       source: RecordingSource) -> String {
+        let recordsMicrophone = source == .microphone || source == .meeting
+        if recordsMicrophone, peak <= digitalSilencePeak,
+           durationSeconds >= minimumAudioDurationSeconds {
+            return Recording.silentAudioFailureReason
+        }
+        return Recording.unusableAudioFailureReason
+    }
+
     /// Shown when capture produced no samples at all — the microphone's
     /// problem, surfaced as the microphone's problem. See the guard in
     /// `transcribeOnceSegments`.
@@ -1773,6 +1799,11 @@ final class TranscriptionService: ObservableObject {
             // confident-looking transcript — that's the "every empty
             // recording got the same Hebrew test phrase" bug.
             if durationSeconds < Self.minimumAudioDurationSeconds || peak < Self.minimumAudioPeak {
+                // Exact digital silence is not "too quiet": the microphone
+                // sent nothing at all — almost always a MacBook recorded with
+                // its lid closed (#451) — and the reason should say so.
+                let rowReason = Self.unusableAudioFailureReason(
+                    durationSeconds: durationSeconds, peak: peak, source: working.source)
                 // Silently mark the recording failed instead of popping a
                 // modal alert. Queue-driven transcription runs in the
                 // background (post-record, crash recovery on launch,
@@ -1794,8 +1825,10 @@ final class TranscriptionService: ObservableObject {
                 // otherwise see an unchanged transcript with no explanation.
                 if settleUnusableRerun(
                     id: recordingID,
-                    alert: "Re-transcription skipped: the audio is too short or too quiet to transcribe. The earlier transcript was kept.",
-                    rowReason: Recording.unusableAudioFailureReason
+                    alert: rowReason == Recording.silentAudioFailureReason
+                        ? "Re-transcription skipped: the recording is completely silent. The earlier transcript was kept."
+                        : "Re-transcription skipped: the audio is too short or too quiet to transcribe. The earlier transcript was kept.",
+                    rowReason: rowReason
                 ) { return }
                 working.status = .failed
                 working.fullText = ""
@@ -1813,7 +1846,7 @@ final class TranscriptionService: ObservableObject {
                     $0.status = working.status
                     $0.fullText = working.fullText
                     $0.segments = working.segments
-                    $0.transcriptionFailureReason = Recording.unusableAudioFailureReason
+                    $0.transcriptionFailureReason = rowReason
                 }
                 return
             }

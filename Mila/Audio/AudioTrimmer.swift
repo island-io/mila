@@ -2,10 +2,11 @@ import Foundation
 import AVFoundation
 
 /// Writes the leading part of a recording's audio to a new file — the audio
-/// half of "End Conversation Here" (island-io/mila#357). The caller
-/// (`RecordingStore.trimAudio`) writes to a temporary file next to the
-/// original and swaps it in only once this has succeeded, so a failure here
-/// never touches the recording's audio.
+/// half of "End Conversation Here" (island-io/mila#357) — or the trailing
+/// part, for the second recording "Split Conversation Here" creates (#443).
+/// The callers (`RecordingStore.trimAudio`, `splitConversation`) write to a
+/// temporary file next to the original and use it only once this has
+/// succeeded, so a failure here never touches the recording's audio.
 ///
 /// Only the two formats Mila itself stores are rewritten: the live-capture
 /// `.wav` and the compressed `.m4a` (`AudioCompressor`). Anything else is
@@ -33,11 +34,29 @@ enum AudioTrimmer {
         }.value
     }
 
-    /// Synchronous body of `writePrefix`. A separate function so the output
+    /// Write everything from `seconds` to the end of `source` to
+    /// `destination` — the second half of "Split Conversation Here". Returns
+    /// the written length in seconds, or nil (writing nothing) when `seconds`
+    /// is at or past the end of the audio.
+    static func writeSuffix(of source: URL, from seconds: Double, to destination: URL) async throws -> Double? {
+        try await Task.detached(priority: .userInitiated) {
+            try AudioTrimmer.writeRangeSync(of: source, from: seconds, until: nil, to: destination)
+        }.value
+    }
+
+    private static func writePrefixSync(of source: URL, seconds: Double, to destination: URL) throws -> Double? {
+        guard seconds.isFinite, seconds > 0 else { throw TrimError.unsupportedFormat }
+        return try writeRangeSync(of: source, from: 0, until: seconds, to: destination)
+    }
+
+    /// Synchronous body of the writers above: `[start, end)` of `source`, or
+    /// `[start, EOF)` when `end` is nil. A separate function so the output
     /// `AVAudioFile` is released — which is what finalises its header — before
     /// the caller moves the file into place.
-    private static func writePrefixSync(of source: URL, seconds: Double, to destination: URL) throws -> Double? {
-        guard supports(source), seconds.isFinite, seconds > 0 else { throw TrimError.unsupportedFormat }
+    private static func writeRangeSync(of source: URL, from start: Double, until end: Double?,
+                                       to destination: URL) throws -> Double? {
+        guard supports(source), start.isFinite, start >= 0 else { throw TrimError.unsupportedFormat }
+        if let end { guard end.isFinite, end > start else { throw TrimError.unsupportedFormat } }
         // A WAV recovered after a crash can still carry an unfinalized header
         // (`data` size 0), which AVAudioFile reads as an empty file — the cut
         // would then look like "nothing to trim". Repair it first, as the
@@ -48,11 +67,29 @@ enum AudioTrimmer {
         let input = try AVAudioFile(forReading: source)
         let format = input.processingFormat
         guard format.sampleRate > 0 else { throw TrimError.unsupportedFormat }
-        let requested = (seconds * format.sampleRate).rounded(.down)
-        // The audio, as decoded, already ends at or before `seconds`. The
-        // caller reports this to the user rather than treating it as done.
-        guard requested < Double(input.length) else { return nil }
-        let endFrame = AVAudioFramePosition(requested)
+        // Bounded as Doubles BEFORE either becomes a frame position: the
+        // times come from persisted segments, and a finite but huge one
+        // (`1e18` s) overflows `AVAudioFramePosition` — a trap no `catch`
+        // sees, where it should be "nothing to cut"
+        // (`bugbot-rules/untrusted-persisted-data.md`).
+        let fileLength = Double(input.length)
+        let startPosition = (start * format.sampleRate).rounded(.down)
+        let endPosition: Double
+        if let end {
+            let requested = (end * format.sampleRate).rounded(.down)
+            // The audio, as decoded, already ends at or before `end`. The
+            // caller reports this to the user rather than treating it as done.
+            guard requested < fileLength else { return nil }
+            endPosition = requested
+        } else {
+            endPosition = fileLength
+        }
+        // Nothing left past `start` (which is also what keeps a huge `start`
+        // from reaching the conversion below).
+        guard startPosition < endPosition else { return nil }
+        let startFrame = AVAudioFramePosition(startPosition)
+        let endFrame = AVAudioFramePosition(endPosition)
+        input.framePosition = startFrame
 
         let settings: [String: Any]
         if source.pathExtension.lowercased() == "m4a" {
@@ -84,8 +121,11 @@ enum AudioTrimmer {
         // an attempt past the end of the file.
         var written: AVAudioFramePosition = 0
         while input.framePosition < endFrame {
-            let remaining = AVAudioFrameCount(endFrame - input.framePosition)
-            try input.read(into: buffer, frameCount: min(chunk, remaining))
+            // Clamped in 64 bits before narrowing: more than `UInt32.max`
+            // frames left (about 25 h at 48 kHz, or a WAV header claiming
+            // more) would trap converting to `AVAudioFrameCount`.
+            let remaining = min(AVAudioFramePosition(chunk), endFrame - input.framePosition)
+            try input.read(into: buffer, frameCount: AVAudioFrameCount(remaining))
             if buffer.frameLength == 0 { break }
             try output.write(from: buffer)
             written += AVAudioFramePosition(buffer.frameLength)

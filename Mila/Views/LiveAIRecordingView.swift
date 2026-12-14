@@ -51,6 +51,11 @@ struct LiveAIRecordingView: View {
                 ConnectionInterruptedBanner()
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
+            // The microphone is sending nothing at all — usually a MacBook
+            // with its lid closed (#451). A leaf that observes the meters
+            // itself, so this body still doesn't; it renders nothing while
+            // the microphone is fine.
+            SilentMicrophoneBanner()
             // Action items pane is rendered only when Live AI is on +
             // a CLI is configured. When AI is off the live transcript
             // takes the whole detail pane so the user still sees what

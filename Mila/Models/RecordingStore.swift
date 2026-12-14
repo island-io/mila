@@ -1220,6 +1220,185 @@ final class RecordingStore: ObservableObject {
         return EndConversationResult(recording: current, audio: audio)
     }
 
+    /// What "Split Conversation Here" did: the first part (the original row,
+    /// trimmed), the second part (a new row), and what became of the first
+    /// part's audio cut.
+    struct SplitConversationResult {
+        let original: Recording
+        let newRecording: Recording
+        let audio: AudioTrimOutcome
+    }
+
+    /// Split a recording in two at `segmentID`: that line and everything
+    /// after it become a NEW recording with its own audio file (the original
+    /// audio from `TranscriptTrim.splitPoint`'s `newStart` to the end), and
+    /// the original keeps the lines before it with its audio cut at `cut` —
+    /// exactly "End Conversation Here" on the previous line.
+    ///
+    /// Ordered so a failure part-way loses nothing: the second part's audio
+    /// is written to a hidden temp file and the new row saved BEFORE the
+    /// original is touched. If the original's transcript edit then fails the
+    /// lines exist twice (reported through `trimNotice`), never zero times.
+    /// Requires audio this build can cut (`canTrimAudio`); without it a
+    /// second part would have no audio, so the split is not offered.
+    ///
+    /// Never on a recording in Recently Deleted: the second part is a new,
+    /// LIVE row, so splitting a trashed recording would bring the moved
+    /// lines and their audio back out of the trash
+    /// (`bugbot-rules/deleted-data-stays-deleted.md`). Checked up front and
+    /// again after the off-main audio write, because a delete can arrive
+    /// while it runs.
+    ///
+    /// Returns nil when nothing was created.
+    @discardableResult
+    func splitConversation(atSegment segmentID: UUID, recordingID: UUID) async -> SplitConversationResult? {
+        // Gone, in the trash, or another split / End Here already running on
+        // it: nothing the user would want a notice about.
+        guard let live = recordings.first(where: { $0.id == recordingID }),
+              !live.isTrashed,
+              !audioTrimPendingIDs.contains(recordingID) else { return nil }
+        // The detail view checked these before it asked; something changed
+        // between the question and the answer (the audio went missing, a
+        // pass started, the line is gone). Say so rather than do nothing.
+        guard canEditTranscriptNow(live),
+              canTrimAudio(for: live),
+              TranscriptTrim.splitPoint(at: segmentID, in: live.segments) != nil else {
+            trimNotice = "Mila couldn't split the recording because it changed after you chose to split it. Nothing was changed."
+            return nil
+        }
+        // Same lock as `endConversation`: no re-transcription may start until
+        // both halves are written.
+        audioTrimPendingIDs.insert(recordingID)
+        defer {
+            audioTrimPendingIDs.remove(recordingID)
+            // A compression turned away while the second part's audio was
+            // being written. The success path's `trimAudio` re-runs it; every
+            // early return would otherwise leave the recording an
+            // uncompressed WAV until the next "Compress existing recordings".
+            resumeCompressionDeferredByTrim(recordingID)
+        }
+
+        // Let a post-transcription compression land first (it renames the
+        // audio), as `performAudioTrim` does.
+        var waits = 0
+        while compressingIDs.contains(recordingID), waits < 600 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            waits += 1
+        }
+        guard !compressingIDs.contains(recordingID),
+              !trimmingAudioIDs.contains(recordingID),
+              let rec = recordings.first(where: { $0.id == recordingID }),
+              !rec.isTrashed,
+              canEditTranscriptNow(rec),
+              canTrimAudio(for: rec),
+              let point = TranscriptTrim.splitPoint(at: segmentID, in: rec.segments) else {
+            trimNotice = "Mila couldn't split the recording because it changed while the split was starting. Nothing was changed."
+            return nil
+        }
+
+        // 1. The second part's audio, into a hidden temp file.
+        let source = audioURL(for: rec)
+        let ext = source.pathExtension
+        let temp = recordingsDirectory.appendingPathComponent(
+            "\(Self.audioTrimTempPrefix)\(UUID().uuidString).\(ext)")
+        trimmingAudioIDs.insert(recordingID)
+        let length: Double?
+        do {
+            length = try await splitAudioWriter(source, point.newStart, temp)
+        } catch {
+            trimmingAudioIDs.remove(recordingID)
+            try? fileManager.removeItem(at: temp)
+            logTrimFailure(recordingID, stage: "split-write", error)
+            trimNotice = "Mila couldn't split the recording because writing the second part's audio failed. Nothing was changed."
+            return nil
+        }
+        trimmingAudioIDs.remove(recordingID)
+        guard let length, length > 0 else {
+            try? fileManager.removeItem(at: temp)
+            trimNotice = "Mila couldn't split the recording because the audio file ends before that line. Nothing was changed."
+            return nil
+        }
+
+        // 2. Re-check the row after the off-main write, then save the new
+        //    recording. Deleted (or moved to Recently Deleted), re-queued,
+        //    renamed by a compression, or its lines edited meanwhile: the
+        //    audio just written no longer describes anything the user still
+        //    wants split.
+        guard let now = recordings.first(where: { $0.id == recordingID }),
+              !now.isTrashed,
+              now.audioFileName == rec.audioFileName,
+              now.segments == rec.segments,
+              canEditTranscriptNow(now) else {
+            try? fileManager.removeItem(at: temp)
+            trimNotice = "Mila couldn't split the recording because it changed while the audio was being cut. Nothing was changed."
+            return nil
+        }
+        // The title is the user's text, and `freshAudioURL` appends what it is
+        // given as a path component: a "/" would name a folder that does not
+        // exist (the move fails) and a "../" one outside the library, and a
+        // leading "." would hide the file — `.mila-trim-…` would even be swept
+        // as a leftover at the next launch. `directoryComponent` rules out all
+        // three; an empty result falls back to "Recording".
+        let partTitle = Recording.nextPartTitle(after: now.title)
+        let stem = ObsidianPathSanitizer.directoryComponent(partTitle)
+        let finalURL = freshAudioURL(suggestedName: stem.isEmpty ? nil : stem)
+            .deletingPathExtension().appendingPathExtension(ext)
+        do {
+            try fileManager.moveItem(at: temp, to: finalURL)
+        } catch {
+            try? fileManager.removeItem(at: temp)
+            logTrimFailure(recordingID, stage: "split-move", error)
+            trimNotice = "Mila couldn't split the recording because the second part's audio couldn't be saved. Nothing was changed."
+            return nil
+        }
+        guard let second = now.splittingOff(from: segmentID,
+                                            newStart: point.newStart,
+                                            audioFileName: finalURL.lastPathComponent,
+                                            duration: length) else {
+            try? fileManager.removeItem(at: finalURL)
+            trimNotice = "Mila couldn't split the recording because it changed while the audio was being cut. Nothing was changed."
+            return nil
+        }
+        if upsertImported(second) == .notSaved {
+            try? fileManager.removeItem(at: finalURL)
+            trimNotice = "Mila couldn't split the recording because the library couldn't be saved. Check that the recordings folder is available and has free space. Nothing was changed."
+            return nil
+        }
+        writeSRTIfCompleted(second.id)
+        // A compression of the original was turned away while the write held
+        // its file (`trimAudio` below re-runs that one). The second part was
+        // cut from the same uncompressed audio and did not exist when the
+        // request was made, so nothing else would ever compress it.
+        if compressionDeferredByTrim.contains(recordingID) {
+            let secondID = second.id
+            Task { [weak self] in await self?.compressRecordingAudio(id: secondID) }
+        }
+        recStoreLog.log("""
+            split \(recordingID, privacy: .public) at \(point.cut, privacy: .public)s → \
+            new recording \(second.id, privacy: .public) (\(second.segments.count, privacy: .public) segments)
+            """)
+
+        // 3. Trim the original: transcript first, then its audio.
+        guard let edited = applyTranscriptEdit(recordingID: recordingID,
+                                               { $0.keepingConversation(before: segmentID, cut: point.cut) })
+        else {
+            // Same turn as the save above, so the row cannot have become
+            // uneditable: the only way here is recordings.json refusing the
+            // edit. The lines are already gone from the original on screen
+            // and in its `.txt`, so "they appear in both" would be false.
+            trimNotice = "Mila created the second part, but couldn't save the change to the original recording, and its audio was not cut. Check that the recordings folder is available and has free space; until it saves, the moved lines may come back in the original after Mila restarts."
+            let original = recordings.first(where: { $0.id == recordingID }) ?? now
+            return SplitConversationResult(original: original, newRecording: second, audio: .abandoned)
+        }
+        let audio = await trimAudio(recordingID: recordingID, toSeconds: point.cut)
+        if let problem = Self.audioTrimProblem(audio) {
+            trimNotice = problem
+        }
+        let original = recordings.first(where: { $0.id == recordingID }) ?? edited
+        let stored = recordings.first(where: { $0.id == second.id }) ?? second
+        return SplitConversationResult(original: original, newRecording: stored, audio: audio)
+    }
+
     /// Set when "End Conversation Here" trimmed a transcript but not its
     /// audio. Lives on the store, not the detail view, because the audio
     /// work can outlive the view that started it; `ContentView` presents it
@@ -1391,14 +1570,30 @@ final class RecordingStore: ObservableObject {
     /// "Compress existing recordings".
     func trimAudio(recordingID: UUID, toSeconds seconds: Double) async -> AudioTrimOutcome {
         let outcome = await performAudioTrim(recordingID: recordingID, toSeconds: seconds)
-        if compressionDeferredByTrim.remove(recordingID) != nil {
-            Task { [weak self] in await self?.compressRecordingAudio(id: recordingID) }
-        }
+        resumeCompressionDeferredByTrim(recordingID)
         return outcome
     }
 
     /// Compressions that arrived while a trim held the audio file.
     private var compressionDeferredByTrim: Set<UUID> = []
+
+    /// Re-run a compression that `compressRecordingAudio` turned away while
+    /// a trim (or a split's audio write) held the file. No-op when none was.
+    private func resumeCompressionDeferredByTrim(_ recordingID: UUID) {
+        if compressionDeferredByTrim.remove(recordingID) != nil {
+            Task { [weak self] in await self?.compressRecordingAudio(id: recordingID) }
+        }
+    }
+
+    /// Writes the second part's audio for `splitConversation`: everything
+    /// from `start` seconds to the end of `source`, into `destination`.
+    /// Returns the written length, or nil when the audio ends at or before
+    /// `start`. A seam so tests can delete, trash or edit the row while the
+    /// write is in flight — the window `splitConversation`'s re-check exists
+    /// for, which a real write is too quick to hit reliably.
+    var splitAudioWriter: @MainActor (_ source: URL, _ start: Double, _ destination: URL) async throws -> Double? = {
+        try await AudioTrimmer.writeSuffix(of: $0, from: $1, to: $2)
+    }
 
     /// File-name prefix of the in-progress trim output. Hidden (leading dot)
     /// so orphan recovery skips it; swept at load by
@@ -1759,6 +1954,9 @@ final class RecordingStore: ObservableObject {
     /// `.voiceMemo` recordings with a matching recorded origin are returned —
     /// legacy imports (nil origin) and the user's own recordings are excluded,
     /// so the un-select cleanup can never sweep up something it didn't import.
+    /// A part split off an import ("Split Conversation Here") keeps the
+    /// folder origin and is included: it is half of that imported memo
+    /// (see `Recording.splittingOff`).
     func voiceMemoRecordings(fromFolderID folderID: String) -> [Recording] {
         recordings.filter {
             !$0.isTrashed

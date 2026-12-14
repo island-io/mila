@@ -68,6 +68,29 @@ final class MeetingAppTests: XCTestCase {
         XCTAssertEqual(MeetingApp.zoom.info.displayName, "Zoom")
         XCTAssertEqual(MeetingApp.teams.info.displayName, "Microsoft Teams")
         XCTAssertEqual(MeetingApp.googleMeet.info.displayName, "Google Meet")
+        XCTAssertEqual(MeetingApp.slack.info.displayName, "Slack")
+    }
+
+    /// A recording captured from the Slack desktop app (or one of its
+    /// Electron helpers) gets the Slack badge; lookalike IDs do not.
+    func test_matching_finds_slack_by_bundle_id() {
+        XCTAssertEqual(MeetingApp.matching(bundleID: "com.tinyspeck.slackmacgap"), .slack)
+        XCTAssertEqual(MeetingApp.matching(bundleID: "com.tinyspeck.slackmacgap.helper"), .slack)
+        XCTAssertEqual(MeetingApp.matching(bundleID: "COM.TINYSPECK.SLACKMACGAP"), .slack)
+        XCTAssertNil(MeetingApp.matching(bundleID: "com.tinyspeck.other"))
+        XCTAssertNil(MeetingApp.matching(bundleID: "net.com.tinyspeck.slackmacgap"))
+    }
+
+    /// The text fallback also reads user-editable meeting titles, where
+    /// "slack" is an everyday word — so it needs "slack huddle", the way
+    /// Teams needs "microsoft teams" rather than "teams".
+    func test_slack_text_match_needs_the_huddle_not_just_the_word() {
+        XCTAssertEqual(MeetingApp.matching(text: "Slack huddle with Dana"), .slack)
+        for text in ["Slack", "Slack bot rollout", "Cutting some slack on Q3",
+                     "Slackline club", "Slacker review"] {
+            XCTAssertNil(MeetingApp.matching(text: text),
+                         "\(text) must not be read as a Slack recording")
+        }
     }
 
     /// Google Meet's only bundle-ID prefix is the detector's synthetic
