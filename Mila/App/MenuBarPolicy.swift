@@ -70,7 +70,10 @@ struct MenuBarStatusInput {
     var sessionState: RecordingSession.State = .idle
     var isStoppingRecording = false
     var isModelPreparationBlockingStart = false
-    /// A share import or a file import is holding/occupying the app.
+    /// A share import or a file import is in progress. Shown in the status
+    /// only, not a Start gate: Home's Record button has no share-import gate
+    /// either, and a file import already holds Start through its
+    /// `.importingFile` job.
     var isImporting = false
     /// Transcription/diarization job state — never `progress`.
     var isTranscriptionBusy = false
@@ -121,7 +124,6 @@ enum MenuBarPolicy {
         // never offered under a "Stopping Recording" title.
         guard !input.isStoppingRecording, input.sessionState != .stopping else { return false }
         guard !input.isModelPreparationBlockingStart else { return false }
-        guard !input.isImporting else { return false }
         return input.microphoneEnabled || input.appAudioEnabled
     }
 

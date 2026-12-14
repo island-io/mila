@@ -225,6 +225,7 @@ final class MenuBarControllerTests: XCTestCase {
         XCTAssertFalse(controller.canStart)
 
         state.input.isModelPreparationBlockingStart = false
+        state.input.activeJob = .importingFile(URL(fileURLWithPath: "/tmp/a.wav"))
         state.input.isImporting = true
         controller.refresh()
         XCTAssertEqual(controller.status, .importing)

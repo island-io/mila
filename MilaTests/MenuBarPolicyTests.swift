@@ -53,8 +53,11 @@ final class MenuBarPolicyTests: XCTestCase {
         XCTAssertTrue(MenuBarPolicy.canStart(processing))
         XCTAssertEqual(MenuBarPolicy.sourceCaption(for: processing), "Start records the microphone.")
 
-        // Importing / preparing with a source: the status is the reason.
-        XCTAssertNil(MenuBarPolicy.sourceCaption(for: input { $0.isImporting = true }))
+        // A file import or preparation with a source: the status is the reason.
+        XCTAssertNil(MenuBarPolicy.sourceCaption(for: input {
+            $0.activeJob = .importingFile(URL(fileURLWithPath: "/tmp/a.wav"))
+            $0.isImporting = true
+        }))
         XCTAssertNil(MenuBarPolicy.sourceCaption(for: input { $0.isModelPreparationBlockingStart = true }))
     }
 
@@ -157,9 +160,21 @@ final class MenuBarPolicyTests: XCTestCase {
         XCTAssertTrue(MenuBarPolicy.canStart(processing),
                       "Transcription queue alone does not block a new recording")
 
-        let importing = input { $0.isImporting = true }
-        XCTAssertEqual(MenuBarPolicy.status(for: importing), .importing)
-        XCTAssertFalse(MenuBarPolicy.canStart(importing))
+        let fileImport = input {
+            $0.activeJob = .importingFile(URL(fileURLWithPath: "/tmp/a.wav"))
+            $0.isImporting = true
+        }
+        XCTAssertEqual(MenuBarPolicy.status(for: fileImport), .importing)
+        XCTAssertFalse(MenuBarPolicy.canStart(fileImport))
+    }
+
+    func test_share_import_is_shown_but_does_not_block_start() {
+        // Home's Record button has no share-import gate, so neither does the menu.
+        let shareImport = input { $0.isImporting = true }
+        XCTAssertEqual(MenuBarPolicy.status(for: shareImport), .importing)
+        XCTAssertTrue(MenuBarPolicy.canStart(shareImport))
+        XCTAssertEqual(MenuBarPolicy.sourceCaption(for: shareImport),
+                       "Start records the microphone and app audio.")
     }
 
     func test_start_is_enabled_only_for_an_idle_controller_with_a_source() {
