@@ -18,6 +18,19 @@ struct ContentView: View {
 
     @State private var selection: SidebarSelection? = .home
     @State private var search: String = ""
+    /// Rows checked in the visible recordings list for a bulk action.
+    /// `@State`, not `@StateObject`, so ContentView does not observe it: a
+    /// ⌘-click would otherwise re-run this body and, through it, the list's
+    /// filtering (#408). The rows, the bulk bar and
+    /// `PermanentDeleteConfirmation` observe it; this view only reads it
+    /// when a key arrives.
+    @State private var multiSelection = RecordingMultiSelection()
+    /// The open recording has transcript lines selected
+    /// (`TranscriptLinesSelectedKey`): Delete is theirs, not the recording's.
+    @State private var openRecordingHasLineSelection = false
+    /// The open recording the Delete key asked to move to the trash, waiting
+    /// on the confirmation.
+    @State private var pendingTrashRecordingID: UUID?
     /// `search` after a short pause, handed to the recordings lists. Each
     /// list re-filters every transcript whenever its body runs, and a new
     /// query is one of the things that makes it run, so the query must not
@@ -33,7 +46,7 @@ struct ContentView: View {
     /// the brief flicker the user sees on sidebar reopen.
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
 
-    var body: some View {
+    private var recordingNavigation: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView(selection: $selection)
                 .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 320)
@@ -41,6 +54,11 @@ struct ContentView: View {
             ZStack(alignment: .top) {
                 detailContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // Read here, inside the detail column, so the value goes
+                    // back to false once no recording is open.
+                    .onPreferenceChange(TranscriptLinesSelectedKey.self) { selected in
+                        openRecordingHasLineSelection = selected
+                    }
 
                 VStack(spacing: 8) {
                     if let progress = activeDownloadProgress() {
@@ -97,6 +115,41 @@ struct ContentView: View {
                     }
                 }
             }
+        }
+
+    }
+
+    private var navigationWithAlerts: some View {
+        recordingNavigation
+        .environmentObject(multiSelection)
+        .background(RecordingListKeyMonitor(handler: handleListKey))
+        // Leaving a list (or opening a recording from it) drops the bulk
+        // selection, as switching folders does in Finder.
+        .onChange(of: selection) { _, _ in multiSelection.clear() }
+        // So does a list that goes away while `selection` stays put: Home's
+        // search results when the query is cleared, or a recording's live
+        // view taking over. Rows checked there are no longer on screen, and
+        // a bulk action (the sidebar's context menu) must not reach them.
+        .onChange(of: isShowingRecordingList) { _, showing in
+            if !showing { multiSelection.setVisible([]) }
+        }
+        .modifier(PermanentDeleteConfirmation(multi: multiSelection,
+                                              title: permanentDeleteTitle(for:),
+                                              onConfirm: confirmPermanentDelete(_:)))
+        .confirmationDialog(
+            trashOpenRecordingTitle,
+            isPresented: Binding(
+                get: { pendingTrashRecordingID != nil },
+                set: { if !$0 { pendingTrashRecordingID = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Move to Trash", role: .destructive) {
+                confirmTrashOpenRecording()
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("You can restore it from Recently Deleted.")
         }
         .searchable(text: $search, placement: .toolbar, prompt: "Search")
         .task(id: search) {
@@ -209,6 +262,10 @@ struct ContentView: View {
                 Text("macOS hasn't granted Mila access to system audio. In System Settings → Privacy & Security → Screen & System Audio Recording, remove any existing Mila entry, then check the box for this build. (Stale entries from previous builds can look granted but are no longer valid.)")
             }
         )
+    }
+
+    var body: some View {
+        navigationWithAlerts
         .sheet(isPresented: $actions.isAppPickerShown) {
             AppPickerSheet()
         }
@@ -266,6 +323,113 @@ struct ContentView: View {
     private var isViewingTrash: Bool {
         if case .category(.recentlyDeleted) = selection { return true }
         return false
+    }
+
+    /// True while the detail pane is a recordings list that rows can be
+    /// checked in: a folder, a category, or Home showing search results.
+    private var isShowingRecordingList: Bool {
+        switch selection ?? .home {
+        case .category, .defaultFolder, .folder:
+            return true
+        case .home:
+            // The debounced query, as Home's routing uses (#408): the raw
+            // one turns non-empty a moment before Home shows the results.
+            return !shouldShowLiveAIRecordingView
+                && !debouncedSearch.trimmingCharacters(in: .whitespaces).isEmpty
+        case .queue, .more, .recording:
+            return false
+        }
+    }
+
+    private func permanentDeleteTitle(for ids: Set<UUID>) -> String {
+        if ids.count == 1, let rec = store.recordings.first(where: { ids.contains($0.id) }) {
+            return "Delete \u{201C}\(rec.title)\u{201D} permanently?"
+        }
+        return "Delete \(ids.count) recordings permanently?"
+    }
+
+    /// Delete / ⌘⌫, ⌘A and Esc for the recordings lists and the open
+    /// recording. Returns false for a key that does nothing here, so it
+    /// reaches the rest of the app.
+    private func handleListKey(_ key: RecordingListKey) -> Bool {
+        switch key {
+        case .selectAll:
+            guard isShowingRecordingList, !multiSelection.visibleOrder.isEmpty else { return false }
+            multiSelection.selectAllVisible()
+            return true
+        case .clearSelection:
+            guard isShowingRecordingList, !multiSelection.isEmpty else { return false }
+            multiSelection.clear()
+            return true
+        case .delete:
+            return deleteFromKeyboard()
+        case .commandDelete:
+            // The open recording uses Command-Delete to trim transcript lines.
+            return isShowingRecordingList && deleteFromKeyboard()
+        }
+    }
+
+    /// Checked rows in a list go to the trash (or, in the trash, ask to be
+    /// deleted for good). With nothing checked, the open recording asks to do
+    /// the same.
+    private func deleteFromKeyboard() -> Bool {
+        if isShowingRecordingList {
+            guard !multiSelection.isEmpty else { return false }
+            if isViewingTrash {
+                multiSelection.requestPermanentDelete(multiSelection.ids)
+            } else {
+                store.softDelete(ids: multiSelection.ids)
+                multiSelection.clear()
+            }
+            return true
+        }
+        guard let id = selectedRecordingID,
+              let rec = store.recordings.first(where: { $0.id == id }) else { return false }
+        // Selected transcript lines are what a Delete is about (⌘⌫ removes
+        // them). Never the whole recording, nor even a dialog offering it,
+        // which a user who meant the lines could confirm by reflex.
+        guard !openRecordingHasLineSelection else { return false }
+        if rec.isTrashed {
+            multiSelection.requestPermanentDelete([id])
+        } else {
+            // Unlike a checked row, an open recording was never picked for
+            // deletion, so a stray keypress (a Backspace just after Return
+            // committed a title edit) must not trash it on its own.
+            pendingTrashRecordingID = id
+        }
+        return true
+    }
+
+    private var trashOpenRecordingTitle: String {
+        let title = pendingTrashRecordingID
+            .flatMap { id in store.recordings.first(where: { $0.id == id }) }?.title
+        return title.map { "Move \u{201C}\($0)\u{201D} to Trash?" } ?? "Move this recording to Trash?"
+    }
+
+    private func confirmTrashOpenRecording() {
+        guard let id = pendingTrashRecordingID else { return }
+        pendingTrashRecordingID = nil
+        guard let rec = store.recordings.first(where: { $0.id == id }), !rec.isTrashed else { return }
+        store.softDelete(rec)
+        if selectedRecordingID == id {
+            selection = .afterTrashing(rec, folders: store.folders)
+        }
+    }
+
+    private func confirmPermanentDelete(_ ids: Set<UUID>) {
+        // An open trashed recording that is about to vanish: land on the
+        // trash list rather than the "Recording not found" placeholder.
+        if let id = selectedRecordingID, ids.contains(id) {
+            selection = .category(.recentlyDeleted)
+        }
+        store.permanentlyDelete(ids: ids)
+        multiSelection.clear()
+    }
+
+    /// The recording id the sidebar selection currently points at, if any.
+    private var selectedRecordingID: UUID? {
+        if case .recording(let id)? = selection { return id }
+        return nil
     }
 
     /// True iff the detail pane is currently rendering `LiveAIRecordingView`
@@ -390,6 +554,36 @@ struct ContentView: View {
                     description: Text("The recording may have been deleted.")
                 )
             }
+        }
+    }
+}
+
+/// The one permanent-delete confirmation, which the bulk bar, the context
+/// menu and the Delete key all ask for through `RecordingMultiSelection`.
+/// A modifier of its own because it has to observe the selection to present,
+/// and `ContentView` must not (see `multiSelection` there).
+private struct PermanentDeleteConfirmation: ViewModifier {
+    @ObservedObject var multi: RecordingMultiSelection
+    let title: (Set<UUID>) -> String
+    let onConfirm: (Set<UUID>) -> Void
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog(
+            title(multi.pendingPermanentDelete ?? []),
+            isPresented: Binding(
+                get: { multi.pendingPermanentDelete != nil },
+                set: { if !$0 { multi.pendingPermanentDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Delete Permanently", role: .destructive) {
+                guard let ids = multi.pendingPermanentDelete else { return }
+                multi.pendingPermanentDelete = nil
+                onConfirm(ids)
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("The audio files and any transcripts will be permanently deleted. This can't be undone.")
         }
     }
 }
