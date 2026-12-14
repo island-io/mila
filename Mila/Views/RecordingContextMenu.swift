@@ -96,8 +96,10 @@ private struct RecordingContextMenu: ViewModifier {
                                 titleVisibility: .visible) {
                 Button("Delete Permanently", role: .destructive) {
                     store.permanentlyDelete(recording)
+                    // To the trash list it was deleted from, as the Delete
+                    // key does (`ContentView.confirmPermanentDelete`).
                     if case .recording(let id) = selection, id == recording.id {
-                        selection = .home
+                        selection = .category(.recentlyDeleted)
                     }
                 }
                 Button("Cancel", role: .cancel) { }
