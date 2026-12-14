@@ -19,7 +19,8 @@ final class RecordingMultiSelection: ObservableObject {
 
     /// Row order as the list shows it, top to bottom.
     private(set) var visibleOrder: [UUID] = []
-    /// Where a ⇧-click range starts: the last row toggled with ⌘-click.
+    /// Where a ⇧-click range starts: the last row toggled with ⌘-click, or
+    /// the row a ⇧-click picked when there was none.
     private(set) var anchor: UUID?
 
     var isEmpty: Bool { ids.isEmpty }
@@ -33,12 +34,15 @@ final class RecordingMultiSelection: ObservableObject {
     }
 
     /// Add every row between the anchor and `id`, inclusive. With no anchor
-    /// (or one that is no longer listed) it behaves like a ⌘-click.
+    /// (or one that is no longer listed) it adds just that row, which starts
+    /// the next range. Never a toggle: ⌘A sets no anchor, and a ⇧-click right
+    /// after it would otherwise uncheck the row it was meant to extend to.
     func extend(to id: UUID) {
         guard let anchor,
               let from = visibleOrder.firstIndex(of: anchor),
               let to = visibleOrder.firstIndex(of: id) else {
-            toggle(id)
+            ids.insert(id)
+            anchor = id
             return
         }
         ids.formUnion(visibleOrder[min(from, to)...max(from, to)])

@@ -64,6 +64,22 @@ final class RecordingMultiSelectionTests: XCTestCase {
 
         sel.extend(to: ids[2])
         XCTAssertEqual(sel.ids, [ids[2]])
+        XCTAssertEqual(sel.anchor, ids[2], "the next ⇧-click ranges from here")
+        sel.extend(to: ids[0])
+        XCTAssertEqual(sel.ids, Set(ids))
+    }
+
+    /// ⌘A sets no anchor. A ⇧-click after it must not fall back to a toggle
+    /// and uncheck the row the user clicked.
+    func test_shift_click_after_select_all_keeps_every_row() {
+        let ids = (0..<5).map { _ in UUID() }
+        let sel = RecordingMultiSelection()
+        sel.setVisible(ids)
+
+        sel.selectAllVisible()
+        sel.extend(to: ids[3])
+
+        XCTAssertEqual(sel.ids, Set(ids))
     }
 
     func test_select_all_takes_every_visible_row() {
