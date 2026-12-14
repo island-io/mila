@@ -113,8 +113,10 @@ final class OfflineVoiceEmbedder {
     private let embed: Embed
 
     /// In-flight extractions, keyed by a token so each clears its own entry.
-    /// Exists for `awaitPending()` — see there.
-    private var pending: [UUID: Task<Void, Never>] = [:]
+    /// `matching` is the recording a `matchAfterPass` extraction is for (nil
+    /// for an on-demand learn, which writes no labels). Exists for
+    /// `awaitPending()` and `awaitMatch(for:)` — see there.
+    private var pending: [UUID: (matching: UUID?, task: Task<Void, Never>)] = [:]
 
     /// What the pass whose completion is being announced right now took off
     /// the row, waiting for the `matchAfterPass` that follows it.
@@ -359,7 +361,7 @@ final class OfflineVoiceEmbedder {
               rec.speakerNames.isEmpty else { return }
         let spans = Self.longestSpans(in: rec)
         guard !spans.isEmpty else { return }
-        spawn { [self] in
+        spawn(matching: recordingID) { [self] in
             let embeddings = await extract(spans: spans, for: recordingID)
             guard !embeddings.isEmpty else { return }
             await MainActor.run {
@@ -513,20 +515,40 @@ final class OfflineVoiceEmbedder {
 
     // MARK: - Test seam
 
-    private func spawn(_ body: @escaping @Sendable () async -> Void) {
+    private func spawn(matching recordingID: UUID? = nil,
+                       _ body: @escaping @Sendable () async -> Void) {
         let token = UUID()
-        pending[token] = Task.detached(priority: .utility) { [weak self] in
+        pending[token] = (recordingID, Task.detached(priority: .utility) { [weak self] in
             await body()
             await MainActor.run { self?.pending[token] = nil }
-        }
+        })
     }
 
     /// Await every in-flight extraction. Test seam only — nothing in the app
     /// waits on these, by design: they are background corrections, and the
     /// UI stays responsive while Python runs.
     func awaitPending() async {
-        while let task = pending.values.first {
-            _ = await task.value
+        while let entry = pending.values.first {
+            _ = await entry.task.value
         }
+    }
+
+    /// Await the post-pass match for `recordingID`, if one is running, and
+    /// say whether there was one. When it returns, any names the match wrote
+    /// are on the row.
+    ///
+    /// The one wait the app makes on this object: the summary a pass starts
+    /// asks first, bounded (`RecordingSummarizer.awaitAutomaticUpdates`),
+    /// so the names arrive before its call is built rather than mid-call,
+    /// where they made the run stale and cost a second call. Nothing here
+    /// blocks on it, and an on-demand learn (no labels written) is not
+    /// waited for.
+    func awaitMatch(for recordingID: UUID) async -> Bool {
+        var waited = false
+        while let entry = pending.values.first(where: { $0.matching == recordingID }) {
+            waited = true
+            _ = await entry.task.value
+        }
+        return waited
     }
 }

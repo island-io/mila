@@ -295,6 +295,128 @@ final class RecordingSummarizerTests: XCTestCase {
         XCTAssertEqual(final.summary, "SECOND", "the stale-name output must never be stored")
     }
 
+    // MARK: - Waiting for the app's own post-pass writes
+
+    /// The voice match after a pass names recognised speakers a moment after
+    /// the summary is requested. Waiting for it first means one call, with
+    /// the names in it — not a call that the names then make stale, thrown
+    /// away for a second full one.
+    func test_automatic_naming_before_the_call_costs_one_call_with_the_names() async throws {
+        llm.tool = .claude
+        var sent: [String] = []
+        useStubRunner { _, _, transcript, _, _, _, _, _, _, _, _ in
+            sent.append(transcript)
+            return "summary"
+        }
+        summarizer.awaitAutomaticUpdates = { [store] id, _ in
+            await Task.yield()
+            store!.setSpeakerName("Yossi", forSpeaker: "SPEAKER_01", recordingID: id)
+            return true
+        }
+
+        let rec = try addDiarizedRecording(names: ["SPEAKER_00": "Dana"])
+        summarizer.summarizeIfNeeded(rec)
+        await summarizer.awaitInFlight(rec.id)
+
+        XCTAssertEqual(sent, ["Dana: I will send the contract\nYossi: by Tuesday please"],
+                       "one call, carrying the name the match wrote")
+        XCTAssertEqual(store.recordings.first { $0.id == rec.id }?.summary, "summary")
+    }
+
+    /// Only the app's own writes are waited for. A rename the user makes
+    /// while the call is out still makes the run stale, so the summary
+    /// follows the user.
+    func test_a_user_rename_during_the_call_still_reruns_after_the_wait() async throws {
+        llm.tool = .claude
+        let gate = TestGate()
+        var sent: [String] = []
+        useStubRunner { _, _, transcript, _, _, _, _, _, _, _, _ in
+            sent.append(transcript)
+            if sent.count == 1 {
+                await gate.wait()
+                return "FIRST"
+            }
+            return "SECOND"
+        }
+        summarizer.awaitAutomaticUpdates = { [store] id, _ in
+            store!.setSpeakerName("Yossi", forSpeaker: "SPEAKER_01", recordingID: id)
+            return true
+        }
+
+        let rec = try addDiarizedRecording(names: [:])
+        summarizer.summarizeIfNeeded(rec)
+        await waitUntil { sent.count == 1 }
+        store.setSpeakerName("Dana", forSpeaker: "SPEAKER_00", recordingID: rec.id)
+        gate.open()
+        await summarizer.awaitInFlight(rec.id)
+        await waitUntil { sent.count == 2 }
+        await summarizer.awaitInFlight(rec.id)
+
+        XCTAssertEqual(sent, ["SPEAKER_00: I will send the contract\nYossi: by Tuesday please",
+                              "Dana: I will send the contract\nYossi: by Tuesday please"])
+        XCTAssertEqual(store.recordings.first { $0.id == rec.id }?.summary, "SECOND")
+    }
+
+    /// The auto-title job is waited for only when the prompt uses the title.
+    func test_the_title_is_waited_for_only_when_the_prompt_uses_it() async throws {
+        llm.tool = .claude
+        var prompts: [String] = []
+        var askedForTitle: [Bool] = []
+        useStubRunner { _, prompt, _, _, _, _, _, _, _, _, _ in
+            prompts.append(prompt)
+            return "summary"
+        }
+        summarizer.awaitAutomaticUpdates = { [store] id, includingTitle in
+            askedForTitle.append(includingTitle)
+            guard includingTitle,
+                  var live = store!.recordings.first(where: { $0.id == id }) else { return false }
+            live.title = "Pricing review"
+            store!.update(live)
+            return true
+        }
+
+        let plain = try addRecording(named: "Plain", text: "we discussed the roadmap")
+        summarizer.summarizeIfNeeded(plain)
+        await summarizer.awaitInFlight(plain.id)
+
+        liveAI.summaryPrompt = "Summarize {{TITLE}}."
+        let titled = try addRecording(named: "Recording 1", text: "we discussed pricing")
+        summarizer.summarizeIfNeeded(titled)
+        await summarizer.awaitInFlight(titled.id)
+
+        XCTAssertEqual(askedForTitle, [false, true])
+        XCTAssertEqual(prompts.count, 2, "the auto-title must not cost a second call")
+        XCTAssertTrue(prompts[1].contains("Summarize Pricing review."), "got: \(prompts[1].prefix(80))")
+    }
+
+    /// A wait that never finishes (a voice match stuck in Python) must not
+    /// hold the summary: past the bound the call goes out with the row as
+    /// it is.
+    func test_an_automatic_update_wait_that_never_finishes_does_not_hold_the_summary() async throws {
+        llm.tool = .claude
+        let stuck = TestGate()
+        defer { stuck.open() }
+        var sent: [String] = []
+        useStubRunner { _, _, transcript, _, _, _, _, _, _, _, _ in
+            sent.append(transcript)
+            return "summary"
+        }
+        summarizer.automaticUpdatesTimeout = 0.2
+        summarizer.awaitAutomaticUpdates = { _, _ in
+            await stuck.wait()
+            return true
+        }
+
+        let rec = try addRecording(named: "Stuck", text: "we discussed the roadmap")
+        let started = Date()
+        summarizer.summarizeIfNeeded(rec)
+        await summarizer.awaitInFlight(rec.id)
+
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+        XCTAssertEqual(sent, ["we discussed the roadmap"])
+        XCTAssertEqual(store.recordings.first { $0.id == rec.id }?.summary, "summary")
+    }
+
     // MARK: - Prompt variables and context file
 
     /// The user's prompt gets this recording's facts before it is sent.

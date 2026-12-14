@@ -920,6 +920,20 @@ struct MilaApp: App {
             offlineEmbedder.matchAfterPass(recordingID: rec.id)
         }
 
+        // The summary the callback above starts waits, bounded, for the
+        // names this match writes and (when its prompt uses `{{TITLE}}`) for
+        // the auto-title job, so neither arrives mid-call and makes it run
+        // twice. The match is registered in the same synchronous turn as the
+        // summary request, before the summary's task body can run. See
+        // `RecordingSummarizer.awaitAutomaticUpdates`.
+        summarizer.awaitAutomaticUpdates = { [weak offlineEmbedder, weak coordinator] recordingID, includingTitle in
+            var waited = await offlineEmbedder?.awaitMatch(for: recordingID) ?? false
+            if includingTitle, await coordinator?.awaitAutoTitle(for: recordingID) ?? false {
+                waited = true
+            }
+            return waited
+        }
+
         // Auto-drop accidental short+empty captures (issue #61). A recording
         // that finishes transcription with no text AND under the user's
         // minimum-duration threshold (Settings ▸ Storage, default 5s, 0 = keep
