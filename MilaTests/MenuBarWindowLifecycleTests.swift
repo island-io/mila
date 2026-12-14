@@ -111,6 +111,9 @@ final class MenuBarWindowLifecycleTests: XCTestCase {
         sameSuite.detach(window: sameWindow)
 
         // A different test-owned suite has its own acknowledgement state.
+        // `tearDown` removes only the suite in use at the end, so drop the
+        // first one here.
+        defaults.removePersistentDomain(forName: suiteName)
         suiteName = "MenuBarWindowLifecycleTests.other.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suiteName)!
         let otherSuite = makeController()
