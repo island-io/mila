@@ -67,7 +67,9 @@ struct MenuBarMenuView: View {
         Button("Quit Mila") {
             NSApp.terminate(nil)
         }
-        .help("Quit Mila — stops any active recording and exits.")
+        // Same path as Cmd+Q: `gracefulShutdown` cancels capture without
+        // saving the row, and orphan recovery restores the audio at launch.
+        .help("Quit Mila. A recording in progress ends unsaved; Mila recovers its audio the next time it opens.")
         .accessibilityIdentifier("menuBar.quit")
     }
 }
