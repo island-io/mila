@@ -1386,8 +1386,7 @@ struct MilaApp: App {
                                      postRecording: postRecording,
                                      shareImporter: shareImporter,
                                      configImporter: configImporter,
-                                     store: store,
-                                     updater: updater)
+                                     store: store)
         appDelegate.flushBufferedOpens()
         // Normally already done at launch; a no-op then.
         appDelegate.startScreenLockObserversIfNeeded()
@@ -2762,8 +2761,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                           postRecording: PostRecordingCoordinator,
                           shareImporter: RecordingShareImporter,
                           configImporter: MilaConfigImporter,
-                          store: RecordingStore,
-                          updater: UpdaterViewModel) {
+                          store: RecordingStore) {
         guard !menuBar.isConfigured else { return }
         menuBarWindow.statusProvider = { [weak menuBar] in
             menuBar?.currentStatus() ?? .ready
@@ -2797,8 +2795,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                                         postRecording: postRecording,
                                         shareImporter: shareImporter,
                                         configImporter: configImporter,
-                                        store: store,
-                                        updater: updater)
+                                        store: store)
             },
             revealIfHidden: { [weak self] in
                 self?.menuBarWindow.revealIfHidden()
@@ -2815,7 +2812,6 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                               shareImporter.objectWillChange.eraseToAnyPublisher(),
                               configImporter.objectWillChange.eraseToAnyPublisher(),
                               store.objectWillChange.eraseToAnyPublisher(),
-                              updater.objectWillChange.eraseToAnyPublisher(),
                               liveAISettings.$transcribeWhileRecording.map { _ in () }.eraseToAnyPublisher(),
                               liveAISettings.$forceLiveAIOnLowEndHardware.map { _ in () }.eraseToAnyPublisher(),
                               Self.menuBarTranscriptionChanges(transcription)
@@ -2871,13 +2867,19 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// for a toast that was gone by the time anyone looked. And because the
     /// reveal fires on the set's false→true edge, a banner already up hid
     /// the edge of a real prompt appearing behind it.
+    ///
+    /// Nor does the What's New sheet (`UpdaterViewModel.availableUpdate`):
+    /// Sparkle's scheduled background check sets it with no user action, so
+    /// revealing for it pulled the window forward and took keyboard focus in
+    /// the middle of whatever the user was doing (a call, typically). The
+    /// value stays set until the user answers the sheet, so nothing is lost
+    /// by waiting for them to open the window.
     static func hasBlockingUIState(actions: QuickActionsController,
                                    transcription: TranscriptionService,
                                    postRecording: PostRecordingCoordinator,
                                    shareImporter: RecordingShareImporter,
                                    configImporter: MilaConfigImporter,
-                                   store: RecordingStore,
-                                   updater: UpdaterViewModel) -> Bool {
+                                   store: RecordingStore) -> Bool {
         transcription.lastError != nil
             || actions.microphonePermissionMissing
             || actions.screenRecordingPermissionMissing
@@ -2890,7 +2892,6 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
             || shareImporter.errorMessage != nil
             || store.trimNotice != nil
             || actions.isAppPickerShown
-            || updater.availableUpdate != nil
     }
 
     /// Subscribe to the events that affect a live recording:
