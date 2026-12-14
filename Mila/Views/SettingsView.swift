@@ -1505,6 +1505,14 @@ private struct SummaryContextFileRow: View {
     @Binding var path: String
     var isEnabled = true
     @State private var state: SummaryPromptContext.ContextFileState = .notSet
+    /// Bumped when Mila becomes active again, so a file fixed in Finder (or a
+    /// share that came back) is re-checked rather than keeping a stale line.
+    @State private var recheck = 0
+
+    private struct Check: Equatable {
+        let path: String
+        let generation: Int
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1527,13 +1535,18 @@ private struct SummaryContextFileRow: View {
         }
         // Keyed on the path, so typing re-checks and a superseded read is
         // cancelled; the short pause keeps a keystroke from costing a read.
-        .task(id: path) {
+        // Also re-run when the user comes back to Mila (`recheck`): the file
+        // can change state without the path changing.
+        .task(id: Check(path: path, generation: recheck)) {
             let current = path
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled else { return }
             guard let loaded = await SummaryPromptContext.readContextFile(at: current),
                   !Task.isCancelled else { return }
             state = loaded
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            recheck += 1
         }
     }
 
@@ -1546,7 +1559,9 @@ private struct SummaryContextFileRow: View {
         case .missing:
             return "No file at this path. Summaries run without it."
         case .unreadable:
-            return "This file can\u{2019}t be read as UTF-8 text. Summaries run without it."
+            return "Mila can\u{2019}t open this file. Check that it\u{2019}s a regular file Mila is allowed to read. Summaries run without it."
+        case .notText:
+            return "This file isn\u{2019}t UTF-8 text. Summaries run without it."
         case .unavailable:
             return "Mila can\u{2019}t check this file right now. Summaries run without it if it\u{2019}s unavailable."
         case .tooLarge:

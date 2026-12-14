@@ -225,10 +225,28 @@ final class SummaryPromptContextTests: XCTestCase {
         XCTAssertEqual(SummaryPromptContext.loadContextFile(at: try write(big)), .tooLarge)
     }
 
-    func test_non_utf8_file_is_unreadable() throws {
+    /// Not UTF-8 is its own state: Settings says "isn't UTF-8 text" for it
+    /// and something else for a file Mila cannot open at all.
+    func test_non_utf8_file_is_not_text() throws {
         let url = tempDir.appendingPathComponent("latin1.txt")
         try Data([0xFF, 0xFE, 0xFA, 0x80]).write(to: url)
-        XCTAssertEqual(SummaryPromptContext.loadContextFile(at: url.path), .unreadable)
+        XCTAssertEqual(SummaryPromptContext.loadContextFile(at: url.path), .notText)
+    }
+
+    /// A file Mila is not allowed to open is unreadable, not "not text".
+    func test_a_file_without_read_permission_is_unreadable() throws {
+        let path = try write("Dana leads Platform.", named: "locked.md")
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path) }
+        XCTAssertEqual(SummaryPromptContext.loadContextFile(at: path), .unreadable)
+    }
+
+    /// Not a regular file (a FIFO here) is unreadable too, and is never opened:
+    /// opening a FIFO with no writer would block.
+    func test_a_fifo_is_unreadable() throws {
+        let path = tempDir.appendingPathComponent("pipe").path
+        XCTAssertEqual(mkfifo(path, 0o600), 0)
+        XCTAssertEqual(SummaryPromptContext.loadContextFile(at: path), .unreadable)
     }
 
     func test_nil_or_blank_context_leaves_the_prompt_byte_identical() {

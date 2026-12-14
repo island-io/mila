@@ -117,7 +117,12 @@ enum SummaryPromptContext {
         case notSet
         case ready(String)
         case missing
+        /// There, but Mila could not open or read it: not a regular file
+        /// (a FIFO, a device), its attributes could not be read, or access
+        /// was refused (file permissions, macOS privacy protection).
         case unreadable
+        /// Read, but the bytes are not UTF-8 text.
+        case notText
         case unavailable
         case tooLarge
         case empty
@@ -135,6 +140,7 @@ enum SummaryPromptContext {
             case .ready: return "ready"
             case .missing: return "missing"
             case .unreadable: return "unreadable"
+            case .notText: return "notText"
             case .unavailable: return "unavailable"
             case .tooLarge: return "tooLarge"
             case .empty: return "empty"
@@ -217,7 +223,7 @@ enum SummaryPromptContext {
         // Re-checked on the bytes actually read: the size attribute is a
         // separate syscall, and a file can grow between the two.
         guard data.count <= maxContextFileBytes else { return .tooLarge }
-        guard let text = String(data: data, encoding: .utf8) else { return .unreadable }
+        guard let text = String(data: data, encoding: .utf8) else { return .notText }
         let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return body.isEmpty ? .empty : .ready(body)
     }
