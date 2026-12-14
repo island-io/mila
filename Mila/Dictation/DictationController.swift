@@ -46,6 +46,17 @@ final class DictationController: ObservableObject {
     /// `state = .recording` — the two awaits in that window (mic permission,
     /// engine bring-up) are where a hotkey double-press could re-enter.
     private var isStarting = false
+    /// The language of the start in flight, set while `isStarting`.
+    private var startingAction: HotkeyAction?
+
+    /// The language whose hotkey is needed to end a dictation: from the press
+    /// that starts it (the state reads `.idle` until the mic is up) to the
+    /// press that stops it. Removing that language would unregister the
+    /// hotkey with the microphone still on.
+    var capturingLanguageCode: String? {
+        if case .recording(let action) = state { return action.languageCode }
+        return startingAction?.languageCode
+    }
     /// The start in flight's "stop bringing the microphone up" token. A
     /// sleep or screen-lock cancel (`cancelInFlight`) and a quit
     /// (`beginShutdown()`) trip it. The bring-up checks it between its slow
@@ -585,12 +596,14 @@ final class DictationController: ObservableObject {
             return
         }
         isStarting = true
+        startingAction = action
         // This start's own token (see `startCancellation`). Kept in a local
         // as well, so every check below reads this start's token.
         let cancellation = CaptureStartCancellation()
         startCancellation = cancellation
         defer {
             isStarting = false
+            startingAction = nil
             startCancellation = nil
         }
 

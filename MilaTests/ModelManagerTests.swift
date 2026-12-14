@@ -184,6 +184,21 @@ final class ModelManagerTests: XCTestCase {
         XCTAssertEqual(resolved, .openaiTurbo)
     }
 
+    /// With the multilingual model missing, the Hebrew finetune must not
+    /// quietly transcribe a language the user added.
+    func test_the_hebrew_model_never_stands_in_for_an_added_language() throws {
+        let mgr = makeManager()
+        try Data("not-a-real-model".utf8).write(to: mgr.url(for: .ivritLarge))
+        mgr.refreshInstalled()
+        mgr.setSelected(.ivritLarge)
+
+        let russian = try XCTUnwrap(mgr.model(for: "ru"))
+        XCTAssertEqual(russian, .openaiTurbo)
+        XCTAssertFalse(mgr.isInstalled(russian), "reported as missing, not replaced")
+        XCTAssertEqual(mgr.model(for: "en"), .ivritLarge, "the seed languages keep the fallback")
+        XCTAssertEqual(mgr.model(for: "he"), .ivritLarge)
+    }
+
     func test_delete_marks_model_declined() throws {
         let mgr = makeManager()
         let path = mgr.url(for: .ivritLarge)

@@ -138,6 +138,29 @@ final class DictationControllerTests: XCTestCase {
                        "the other language's hotkey never stops a dictation")
     }
 
+    /// Settings refuses to remove the language this reports: its hotkey is
+    /// the way to stop the dictation, from the press that starts it (the state
+    /// still reads `.idle`) until capture ends.
+    func test_the_language_being_captured_is_reported_from_the_start_press() async {
+        var controller: DictationController?
+        var duringStart: String?
+        let (made, _) = makeController(requestMicAccess: {
+            duringStart = controller?.capturingLanguageCode
+            return false
+        }, stopRecorder: {})
+        controller = made
+
+        XCTAssertNil(made.capturingLanguageCode)
+        await made.toggle(action: .dictateEnglish)
+        XCTAssertEqual(duringStart, "en")
+        XCTAssertNil(made.capturingLanguageCode, "a start that failed holds nothing")
+
+        made.beginRecordingForTesting(.dictateHebrew)
+        XCTAssertEqual(made.capturingLanguageCode, "he")
+        await made.cancelInFlight()
+        XCTAssertNil(made.capturingLanguageCode)
+    }
+
     /// A sleep, screen lock or quit during capture drops the dictation, as
     /// before. During the final pass it cannot stop whisper, but it must stop
     /// the paste: a synthesized Cmd-V into a locked screen types the

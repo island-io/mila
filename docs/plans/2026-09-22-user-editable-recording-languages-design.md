@@ -217,6 +217,9 @@ It defaults to the compiled-in behavior and is wired to the settings object in
   `RecordingDetailView.swift:284`.
 - The **best → selected → best** fallback chain in `model(for:)` is preserved
   verbatim, so a language whose model is mid-download still dictates.
+  *Changed in review:* for a language the user added, the chain never lands on
+  the ivrit.ai finetune, which would transcribe it badly and without an error.
+  Such a language reports its model as missing instead.
 - Tests inject a stub resolver rather than standing up settings.
 - `WhisperModel.bestModel(for:)` loses its Hebrew branch and returns the
   multilingual turbo. The he → ivrit.ai join then lives in exactly one place:

@@ -462,4 +462,18 @@ final class RecordingLanguageSettingsTests: XCTestCase {
         XCTAssertEqual(RecordingLanguage.normalizedFlag("🇷🇺🇺🇦🇧🇾🇰🇿"), "🇷🇺🇺🇦🇧🇾")
         XCTAssertEqual(RecordingLanguage.normalizedFlag("   "), "")
     }
+
+    // MARK: - In use
+
+    func test_a_language_being_captured_cannot_be_removed() {
+        let settings = RecordingLanguageSettings(defaults: defaults)
+        settings.add(code: "ru")
+        settings.isInUse = { $0 == "ru" }
+
+        XCTAssertFalse(settings.remove(code: "ru"))
+        XCTAssertTrue(settings.visible.contains { $0.code == "ru" })
+
+        settings.isInUse = { _ in false }
+        XCTAssertTrue(settings.remove(code: "ru"))
+    }
 }

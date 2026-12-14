@@ -84,7 +84,7 @@ struct LanguagesSettingsTab: View {
             presenting: pendingRemoval
         ) { language in
             Button("Remove", role: .destructive) {
-                languageSettings.remove(code: language.code)
+                remove(language)
                 pendingRemoval = nil
             }
             Button("Cancel", role: .cancel) { pendingRemoval = nil }
@@ -204,17 +204,41 @@ struct LanguagesSettingsTab: View {
     /// language back.
     private func requestRemoval(of language: RecordingLanguage) {
         endCapture()
+        if refuseIfInUse(language) { return }
         if languageSettings.current.code == language.code {
             pendingRemoval = language
         } else {
-            languageSettings.remove(code: language.code)
+            remove(language)
         }
+    }
+
+    /// Also run after the confirmation dialog: a dictation or recording can
+    /// start while it is up.
+    private func remove(_ language: RecordingLanguage) {
+        if refuseIfInUse(language) { return }
+        lastError = nil
+        languageSettings.remove(code: language.code)
+    }
+
+    private func refuseIfInUse(_ language: RecordingLanguage) -> Bool {
+        guard languageSettings.isInUse(language.code) else { return false }
+        lastError = "\(language.displayName) is being recorded. Stop first, then remove it."
+        return true
     }
 
     private func applyReset(for action: HotkeyAction) {
         endCapture()
-        if let fallback = HotkeyAction.defaults[action], refuseIfTaken(fallback, for: action) {
+        switch hotkeys.resetRefusal(for: action,
+                                    in: languageSettings.visible,
+                                    canRegister: { HotkeyManager.shared.canRegister($0) }) {
+        case .usedBy(let other):
+            lastError = Self.usedMessage(HotkeyAction.defaults[action], by: other)
             return
+        case .unavailable(let binding):
+            lastError = Self.takenMessage(binding)
+            return
+        case nil:
+            break
         }
         lastError = nil
         // Publishes even when the binding was already the default, which is
@@ -227,8 +251,16 @@ struct LanguagesSettingsTab: View {
     private func refuseIfTaken(_ binding: HotkeyBinding, for action: HotkeyAction) -> Bool {
         guard let other = hotkeys.otherAction(using: binding, besides: action,
                                               in: languageSettings.visible) else { return false }
-        lastError = "\(binding.displayName) is already used for \(other.displayLabel)."
+        lastError = Self.usedMessage(binding, by: other)
         return true
+    }
+
+    private static func usedMessage(_ binding: HotkeyBinding?, by other: HotkeyAction) -> String {
+        "\(binding?.displayName ?? "That shortcut") is already used for \(other.displayLabel)."
+    }
+
+    private static func takenMessage(_ binding: HotkeyBinding) -> String {
+        "\(binding.displayName) is already taken by another app or macOS — choose a different combo."
     }
 
     private func applyCapture(_ binding: HotkeyBinding, for action: HotkeyAction) {
@@ -260,7 +292,7 @@ struct LanguagesSettingsTab: View {
         // Validate registrability BEFORE persisting, so Settings never shows
         // a combo as active while nothing is registered.
         guard HotkeyManager.shared.canRegister(binding) else {
-            lastError = "\(binding.displayName) is already taken by another app or macOS — choose a different combo."
+            lastError = Self.takenMessage(binding)
             return
         }
 

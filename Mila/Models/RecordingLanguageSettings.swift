@@ -339,6 +339,12 @@ final class RecordingLanguageSettings: ObservableObject {
     /// The locked language doesn't count toward "keep at least one": it goes
     /// away with the profile, and the user must still have one of their own
     /// then.
+    /// Whether a dictation or recording is capturing in `code` right now.
+    /// `MilaApp` wires this; the settings object knows nothing about either.
+    /// Not part of `canRemove`: it isn't published, so a view that disabled a
+    /// control on it would go stale. Settings asks on the click and says why.
+    var isInUse: @MainActor (String) -> Bool = { _ in false }
+
     func canRemove(code: String) -> Bool {
         let code = code.lowercased()
         let locked = lockedCode
@@ -400,7 +406,7 @@ final class RecordingLanguageSettings: ObservableObject {
     @discardableResult
     func remove(code: String) -> Bool {
         let code = code.lowercased()
-        guard canRemove(code: code),
+        guard canRemove(code: code), !isInUse(code),
               let i = languages.firstIndex(where: { $0.code == code })
         else { return false }
         var list = languages

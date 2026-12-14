@@ -179,11 +179,20 @@ final class ModelManager: NSObject, ObservableObject {
     /// The model the app should use when transcribing audio in `languageCode`.
     /// Falls back to `selectedModel()` if the language-best model isn't
     /// installed yet (so dictation can still work in offline-but-different
-    /// language mode while a download is in flight).
+    /// language mode while a download is in flight) — except that the Hebrew
+    /// finetune never stands in for a language the user added. It would
+    /// transcribe Russian audio without any error, and badly. Those get the
+    /// uninstalled best model back, so the caller reports it as missing.
+    /// The two seed languages (and the legacy auto codes) keep the fallback.
     func model(for languageCode: String) -> WhisperModel? {
         let best = bestModel(for: languageCode)
         if isInstalled(best) { return best }
-        return selectedModel().flatMap { isInstalled($0) ? $0 : nil } ?? best
+        let added = !["he", "en", "auto", ""].contains(languageCode.lowercased())
+        let fallback = selectedModel().flatMap { selected -> WhisperModel? in
+            guard isInstalled(selected), !(added && selected == .ivritLarge) else { return nil }
+            return selected
+        }
+        return fallback ?? best
     }
 
     /// Test-only override that makes every model's `url(for:)` return the

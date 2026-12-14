@@ -137,6 +137,8 @@ struct HotkeyAction: Hashable, Identifiable {
 @MainActor
 protocol HotkeyRegistering: AnyObject {
     var registeredActions: Set<HotkeyAction> { get }
+    /// The combo `action` is registered under right now, if any.
+    func registeredBinding(for action: HotkeyAction) -> HotkeyBinding?
     @discardableResult
     func register(_ action: HotkeyAction, binding: HotkeyBinding,
                   onPressed: @escaping () -> Void) -> Bool
@@ -239,6 +241,10 @@ final class HotkeyManager: HotkeyRegistering {
     }
 
     var registeredActions: Set<HotkeyAction> { Set(registrations.keys) }
+
+    func registeredBinding(for action: HotkeyAction) -> HotkeyBinding? {
+        registrations[action]?.binding
+    }
 
     /// Probe whether `binding` can be registered globally right now,
     /// without keeping the registration: registers a throwaway hotkey and

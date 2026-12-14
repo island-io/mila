@@ -65,6 +65,30 @@ final class HotkeySettings: ObservableObject {
             .first { $0 != action && self.bindings[$0] == binding }
     }
 
+    /// Why Reset must leave `action` alone.
+    enum ResetRefusal: Equatable {
+        case usedBy(HotkeyAction)
+        /// Another app or macOS owns the default.
+        case unavailable(HotkeyBinding)
+    }
+
+    /// Nil when resetting is safe. A custom combo is only given up for a
+    /// default that can actually be registered, or the language would be left
+    /// with no shortcut at all. A language with no default is only cleared,
+    /// and one already on its default is retrying it: neither is probed.
+    func resetRefusal(for action: HotkeyAction,
+                      in languages: [RecordingLanguage],
+                      canRegister: (HotkeyBinding) -> Bool) -> ResetRefusal? {
+        guard let fallback = HotkeyAction.defaults[action] else { return nil }
+        if let other = otherAction(using: fallback, besides: action, in: languages) {
+            return .usedBy(other)
+        }
+        if bindings[action] != fallback, !canRegister(fallback) {
+            return .unavailable(fallback)
+        }
+        return nil
+    }
+
     /// Whether choosing `binding` for `action` has anything to do. The combo it
     /// already has counts only while that combo isn't registered (another app
     /// held it at launch), so that picking it again retries.
@@ -174,7 +198,11 @@ final class DictationHotkeyBinder {
     }
 
     private func apply(_ wanted: [HotkeyAction: HotkeyBinding]) {
-        for stale in registrar.registeredActions where wanted[stale] == nil {
+        // Release every combo that is going away or changing hands before
+        // registering any: macOS refuses a combo that is still held, and
+        // `wanted` has no order, so a new owner could be registered before
+        // the old one let go and stay dead until the next change.
+        for stale in registrar.registeredActions where registrar.registeredBinding(for: stale) != wanted[stale] {
             registrar.unregister(stale)
         }
         for (action, binding) in wanted {

@@ -1032,6 +1032,14 @@ struct MilaApp: App {
                                                       languageSettings: langSettings,
                                                       liveTranscriber: dictationTrans)
         dictationController.storageSettings = storage
+        // A language can't be removed while something is capturing in it: a
+        // dictation would lose its hotkey with the mic on, and a recording is
+        // saved under whatever is current when it stops.
+        langSettings.isInUse = { [weak dictationController, weak actions, weak langSettings] code in
+            if dictationController?.capturingLanguageCode == code { return true }
+            guard let actions, actions.isRecording || actions.isStartingRecording else { return false }
+            return langSettings?.current.code == code
+        }
         _dictation = StateObject(wrappedValue: dictationController)
 
         // Hand the delegate what its quit, sleep and screen-lock paths stop

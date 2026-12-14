@@ -152,6 +152,27 @@ final class HotkeySettingsTests: XCTestCase {
         XCTAssertTrue(settings.canReset(.dictateEnglish, isRegistered: true))
     }
 
+    /// Reset must not trade a working combo for one that can't be registered.
+    func test_reset_is_refused_when_the_default_is_unavailable() throws {
+        let settings = HotkeySettings(defaults: defaults)
+        let englishDefault = try XCTUnwrap(HotkeyAction.defaults[.dictateEnglish])
+        let refusal = { (canRegister: Bool) in
+            settings.resetRefusal(for: .dictateEnglish, in: self.offered) { _ in canRegister }
+        }
+        XCTAssertNil(refusal(false), "already on the default: resetting only retries it")
+
+        let custom = HotkeyBinding(keyCode: UInt32(kVK_F5), modifiers: UInt32(cmdKey))
+        settings.setBinding(custom, for: .dictateEnglish)
+        XCTAssertEqual(refusal(false), .unavailable(englishDefault))
+        XCTAssertNil(refusal(true))
+
+        let ru = HotkeyAction(languageCode: "ru")
+        settings.setBinding(englishDefault, for: ru)
+        XCTAssertEqual(refusal(true), .usedBy(ru))
+        XCTAssertNil(settings.resetRefusal(for: ru, in: offered) { _ in false },
+                     "no default to register: Reset only clears it")
+    }
+
     // MARK: - Legacy keys
 
     /// Builds with the two-case enum stored custom combos under
@@ -197,9 +218,12 @@ final class DictationHotkeyBinderTests: XCTestCase {
         var taken: Set<HotkeyBinding> = []
         var handlers: [HotkeyAction: () -> Void] = [:]
         var registeredActions: Set<HotkeyAction> { Set(live.keys) }
+        func registeredBinding(for action: HotkeyAction) -> HotkeyBinding? { live[action] }
         func register(_ action: HotkeyAction, binding: HotkeyBinding,
                       onPressed: @escaping () -> Void) -> Bool {
             guard !taken.contains(binding) else { return false }
+            // Like Carbon: a combo another action still holds is refused.
+            guard !live.contains(where: { $0.key != action && $0.value == binding }) else { return false }
             live[action] = binding
             handlers[action] = onPressed
             return true
@@ -269,6 +293,32 @@ final class DictationHotkeyBinderTests: XCTestCase {
         hotkeys.resetToDefault(.dictateEnglish)
 
         XCTAssertEqual(registrar.live[.dictateEnglish], englishDefault)
+        _ = binder
+    }
+
+    /// A combo changing hands must be released before its new owner
+    /// registers, whichever order the dictionary yields the two in. A single
+    /// pass failed here about half the time.
+    func test_combos_that_change_hands_all_register() {
+        let registrar = FakeRegistrar()
+        let hotkeys = HotkeySettings(defaults: hotkeyDefaults)
+        let languages = RecordingLanguageSettings(defaults: languageDefaults)
+        languages.add(code: "ru")
+        let ru = HotkeyAction(languageCode: "ru")
+        hotkeys.setBinding(f5, for: ru)
+        let binder = DictationHotkeyBinder(hotkeys: hotkeys, languages: languages,
+                                           registrar: registrar) { _ in }
+        let english = HotkeyAction.defaults[.dictateEnglish]!
+        XCTAssertEqual(registrar.live[.dictateEnglish], english)
+
+        // English gives up its default to Russian and takes a new combo.
+        // The first publish leaves both wanting it; the second settles.
+        hotkeys.setBinding(english, for: ru)
+        let f6 = HotkeyBinding(keyCode: UInt32(kVK_F6), modifiers: UInt32(cmdKey))
+        hotkeys.setBinding(f6, for: .dictateEnglish)
+
+        XCTAssertEqual(registrar.live[.dictateEnglish], f6)
+        XCTAssertEqual(registrar.live[ru], english)
         _ = binder
     }
 
