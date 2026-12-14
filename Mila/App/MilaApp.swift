@@ -2766,6 +2766,14 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         menuBarWindow.statusProvider = { [weak menuBar] in
             menuBar?.currentStatus() ?? .ready
         }
+        menuBarWindow.blockingStateProvider = {
+            Self.hasBlockingUIState(actions: actions,
+                                    transcription: transcription,
+                                    postRecording: postRecording,
+                                    shareImporter: shareImporter,
+                                    configImporter: configImporter,
+                                    store: store)
+        }
 
         let runtime = MenuBarController.Runtime(
             input: {

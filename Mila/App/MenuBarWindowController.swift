@@ -16,31 +16,67 @@ final class MenuBarWindowController: NSObject {
         _ completion: @escaping @MainActor (Bool) -> Void
     ) -> Void
 
+    /// AppKit's full-screen calls, behind a seam so the hide-after-exit
+    /// sequencing can be tested without taking over a real Space.
+    struct FullScreenOps {
+        var isFullScreen: @MainActor (NSWindow) -> Bool
+        var toggle: @MainActor (NSWindow) -> Void
+
+        static let live = FullScreenOps(
+            isFullScreen: { $0.styleMask.contains(.fullScreen) },
+            toggle: { $0.toggleFullScreen(nil) }
+        )
+    }
+
+    /// What a close of a full-screen window is waiting for before it hides.
+    private enum PendingHide { case enteredFullScreen, exitedFullScreen }
+    private enum FullScreenTransition { case entering, exiting }
+
     private let defaults: UserDefaults
     private let presenter: FirstClosePresenter
     private let activate: @MainActor () -> Void
+    private let fullScreen: FullScreenOps
+    private let fullScreenTimeout: TimeInterval
 
     private(set) weak var mainWindow: NSWindow?
     private var proxy: MenuBarWindowDelegateProxy?
     private var notificationTokens: [NSObjectProtocol] = []
     private var noticeInFlight = false
     private var isTerminating = false
-    /// Set while a close waits for the window to leave full screen before it
-    /// is ordered out (see `hide(_:)`).
-    private var fullScreenExitObserver: NSObjectProtocol?
+    /// A full-screen transition AppKit has announced and not yet finished.
+    /// `.fullScreen` is already in the style mask while it ENTERS, and a
+    /// toggle sent then is dropped, so the style mask alone can't say
+    /// whether a toggle will do anything.
+    private var fullScreenTransition: FullScreenTransition?
+    /// Set while a close waits on full screen before ordering the window out
+    /// (see `hide(_:)`). Cleared on every outcome: the exit, a failed
+    /// transition, the deadline, a reopen, or detaching.
+    private var pendingHide: PendingHide?
+    private var blockingAtHide = false
+    private var pendingHideDeadline: Task<Void, Never>?
+    /// Testable read-only view of `pendingHide`.
+    var isHidingAfterFullScreen: Bool { pendingHide != nil }
 
     /// Supplies the state-aware copy for the first-close explanation. Wired
     /// by the app delegate to the menu model; weak to avoid a cycle.
     var statusProvider: (@MainActor () -> MenuBarStatus)?
+    /// The menu's blocking-UI check (`MilaAppDelegate.hasBlockingUIState`).
+    /// A prompt that appears while a close is still leaving full screen must
+    /// not be hidden with the window.
+    var blockingStateProvider: (@MainActor () -> Bool)?
 
     init(defaults: UserDefaults = .standard,
          presenter: FirstClosePresenter? = nil,
          activate: @escaping @MainActor () -> Void = {
              NSApp.activate(ignoringOtherApps: true)
-         }) {
+         },
+         fullScreen: FullScreenOps = .live,
+         fullScreenTimeout: TimeInterval = 3) {
         self.defaults = defaults
         self.presenter = presenter ?? Self.presentNativeNotice
         self.activate = activate
+        self.fullScreen = fullScreen
+        self.fullScreenTimeout = fullScreenTimeout
         super.init()
     }
 
@@ -57,6 +93,7 @@ final class MenuBarWindowController: NSObject {
         mainWindow = window
         installDelegate(on: window)
         observeDelegateReplacement(on: window)
+        observeFullScreenTransitions(on: window)
         // SwiftUI can still be configuring the window on the first
         // `viewDidMoveToWindow`; re-check after this runloop turn too, so a
         // delegate installed later is wrapped rather than silently replacing
@@ -75,7 +112,8 @@ final class MenuBarWindowController: NSObject {
             window.delegate = proxy?.original
         }
         removeObservers()
-        cancelPendingHide()
+        clearPendingHide()
+        fullScreenTransition = nil
         proxy = nil
         mainWindow = nil
         noticeInFlight = false
@@ -92,8 +130,8 @@ final class MenuBarWindowController: NSObject {
     @discardableResult
     func restoreMainWindow() -> Bool {
         guard let window = mainWindow else { return false }
-        // Reopened while a close was still leaving full screen: keep it up.
-        cancelPendingHide()
+        // Reopened while a close was still waiting on full screen: keep it up.
+        clearPendingHide()
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }
@@ -141,34 +179,124 @@ final class MenuBarWindowController: NSObject {
 
     /// `orderOut` on a full-screen window leaves its Space behind, empty and
     /// black. Leave full screen first and order the window out once AppKit
-    /// reports the transition finished. Both close paths come through here,
-    /// so the first-close notice's Continue is covered too.
+    /// reports the exit. Both close paths come through here, so the
+    /// first-close notice's Continue is covered too.
     private func hide(_ window: NSWindow) {
-        guard window.styleMask.contains(.fullScreen) else {
+        // A close already waiting on full screen will hide the window.
+        guard pendingHide == nil else { return }
+        guard fullScreenTransition != nil || fullScreen.isFullScreen(window) else {
             window.orderOut(nil)
             return
         }
-        // A second close during the transition: the first one will hide it.
-        guard fullScreenExitObserver == nil else { return }
-        fullScreenExitObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didExitFullScreenNotification,
-            object: window,
-            queue: .main
-        ) { [weak self, weak window] _ in
-            Task { @MainActor in
-                guard let self, self.fullScreenExitObserver != nil else { return }
-                self.cancelPendingHide()
-                guard !self.isTerminating, let window else { return }
-                window.orderOut(nil)
-            }
+        blockingAtHide = blockingStateProvider?() ?? false
+        switch fullScreenTransition {
+        case .entering:
+            // A toggle now would be dropped: leave once the entry finishes.
+            pendingHide = .enteredFullScreen
+        case .exiting:
+            // Already leaving (green button, Esc): wait for that exit.
+            pendingHide = .exitedFullScreen
+        case nil:
+            pendingHide = .exitedFullScreen
+            fullScreen.toggle(window)
         }
-        window.toggleFullScreen(nil)
+        armPendingHideDeadline(for: window)
     }
 
-    private func cancelPendingHide() {
-        guard let fullScreenExitObserver else { return }
-        NotificationCenter.default.removeObserver(fullScreenExitObserver)
-        self.fullScreenExitObserver = nil
+    private func observeFullScreenTransitions(on window: NSWindow) {
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSWindow.willEnterFullScreenNotification,
+            NSWindow.didEnterFullScreenNotification,
+            NSWindow.willExitFullScreenNotification,
+            NSWindow.didExitFullScreenNotification
+        ]
+        for name in names {
+            // Handled synchronously (queue: .main), so a close in the same
+            // runloop turn already sees the transition.
+            let token = center.addObserver(forName: name, object: window, queue: .main) { [weak self, weak window] note in
+                MainActor.assumeIsolated {
+                    guard let self, let window else { return }
+                    self.fullScreenTransitionChanged(note.name, window: window)
+                }
+            }
+            notificationTokens.append(token)
+        }
+    }
+
+    private func fullScreenTransitionChanged(_ name: Notification.Name, window: NSWindow) {
+        guard window === mainWindow else { return }
+        switch name {
+        case NSWindow.willEnterFullScreenNotification:
+            fullScreenTransition = .entering
+        case NSWindow.willExitFullScreenNotification:
+            fullScreenTransition = .exiting
+        case NSWindow.didEnterFullScreenNotification:
+            fullScreenTransition = nil
+            if pendingHide == .enteredFullScreen {
+                pendingHide = .exitedFullScreen
+                fullScreen.toggle(window)
+                armPendingHideDeadline(for: window)
+            }
+        case NSWindow.didExitFullScreenNotification:
+            fullScreenTransition = nil
+            if pendingHide == .exitedFullScreen {
+                finishPendingHide(window)
+            }
+        default:
+            break
+        }
+    }
+
+    /// `windowDidFailToEnterFullScreen` / `windowDidFailToExitFullScreen`,
+    /// which AppKit sends only to the delegate (the proxy forwards them).
+    func fullScreenTransitionFailed(_ window: NSWindow) {
+        guard window === mainWindow else { return }
+        fullScreenTransition = nil
+        settlePendingHide(window)
+    }
+
+    /// The transition a close was waiting on failed or never reported back.
+    /// Hide if the window did get out of full screen; otherwise leave it up
+    /// rather than strand it in a black Space, and let the next close retry.
+    private func settlePendingHide(_ window: NSWindow) {
+        guard pendingHide != nil else { return }
+        if fullScreen.isFullScreen(window) {
+            clearPendingHide()
+        } else {
+            finishPendingHide(window)
+        }
+    }
+
+    private func finishPendingHide(_ window: NSWindow) {
+        // A prompt that appeared during the transition was "revealed" while
+        // the window still counted as visible (a no-op), and the reveal fires
+        // only on that edge: hiding now would bury it.
+        let promptAppeared = !blockingAtHide && (blockingStateProvider?() ?? false)
+        clearPendingHide()
+        guard !isTerminating, !promptAppeared else { return }
+        window.orderOut(nil)
+    }
+
+    private func armPendingHideDeadline(for window: NSWindow) {
+        pendingHideDeadline?.cancel()
+        let timeout = UInt64(fullScreenTimeout * 1_000_000_000)
+        pendingHideDeadline = Task { @MainActor [weak self, weak window] in
+            try? await Task.sleep(nanoseconds: timeout)
+            guard !Task.isCancelled, let self else { return }
+            guard let window else { self.clearPendingHide(); return }
+            // A transition that never reported its end must not make every
+            // later close wait on it too.
+            self.fullScreenTransition = nil
+            self.settlePendingHide(window)
+        }
+    }
+
+    private func clearPendingHide() {
+        pendingHide = nil
+        blockingAtHide = false
+        pendingHideDeadline?.cancel()
+        pendingHideDeadline = nil
     }
 
     // MARK: - Delegate forwarding
@@ -253,6 +381,18 @@ final class MenuBarWindowDelegateProxy: NSObject, NSWindowDelegate {
             return false
         }
         return controller?.handleShouldClose(sender) ?? true
+    }
+
+    // Delegate-only (no notification exists), so the proxy forwards them to
+    // the original delegate itself and then tells the controller.
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        original?.windowDidFailToEnterFullScreen?(window)
+        controller?.fullScreenTransitionFailed(window)
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        original?.windowDidFailToExitFullScreen?(window)
+        controller?.fullScreenTransitionFailed(window)
     }
 
     override func responds(to aSelector: Selector!) -> Bool {

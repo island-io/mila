@@ -285,6 +285,187 @@ final class MenuBarWindowLifecycleTests: XCTestCase {
         XCTAssertTrue(delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false))
     }
 
+    // MARK: - Closing a full-screen window
+
+    func test_full_screen_close_leaves_full_screen_before_hiding() {
+        let fake = FakeFullScreen()
+        let (controller, window) = makeFullScreenController(fake)
+        defer { controller.detach(window: window) }
+
+        window.performClose(nil)
+        XCTAssertEqual(fake.toggles, 1)
+        XCTAssertTrue(window.isVisible, "Ordering out a full-screen window strands an empty Space")
+
+        window.performClose(nil)
+        XCTAssertEqual(fake.toggles, 1, "A second close during the exit must not toggle back in")
+
+        post(NSWindow.willExitFullScreenNotification, window)
+        fake.isFullScreen = false
+        post(NSWindow.didExitFullScreenNotification, window)
+        XCTAssertFalse(window.isVisible)
+        XCTAssertFalse(controller.isHidingAfterFullScreen)
+    }
+
+    func test_close_while_entering_full_screen_leaves_once_the_entry_finishes() {
+        let fake = FakeFullScreen()
+        let (controller, window) = makeFullScreenController(fake)
+        defer { controller.detach(window: window) }
+
+        post(NSWindow.willEnterFullScreenNotification, window)
+        window.performClose(nil)
+        XCTAssertEqual(fake.toggles, 0, "AppKit drops a toggle sent while the window is still entering")
+
+        post(NSWindow.didEnterFullScreenNotification, window)
+        XCTAssertEqual(fake.toggles, 1)
+        XCTAssertTrue(window.isVisible)
+
+        fake.isFullScreen = false
+        post(NSWindow.didExitFullScreenNotification, window)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    func test_failed_entry_hides_the_window_it_left_windowed() throws {
+        let fake = FakeFullScreen()
+        let (controller, window) = makeFullScreenController(fake)
+        defer { controller.detach(window: window) }
+
+        post(NSWindow.willEnterFullScreenNotification, window)
+        window.performClose(nil)
+        fake.isFullScreen = false
+        try XCTUnwrap(window.delegate as? MenuBarWindowDelegateProxy)
+            .windowDidFailToEnterFullScreen(window)
+
+        XCTAssertFalse(window.isVisible)
+        XCTAssertFalse(controller.isHidingAfterFullScreen)
+    }
+
+    func test_failed_exit_keeps_the_window_and_a_later_exit_does_not_hide_it() throws {
+        let fake = FakeFullScreen()
+        let (controller, window) = makeFullScreenController(fake)
+        defer { controller.detach(window: window) }
+
+        window.performClose(nil)
+        XCTAssertEqual(fake.toggles, 1)
+        try XCTUnwrap(window.delegate as? MenuBarWindowDelegateProxy)
+            .windowDidFailToExitFullScreen(window)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertFalse(controller.isHidingAfterFullScreen)
+
+        // The user leaves full screen later with the green button: the window
+        // must not vanish on them.
+        fake.isFullScreen = false
+        post(NSWindow.didExitFullScreenNotification, window)
+        XCTAssertTrue(window.isVisible)
+
+        // And the next close is not swallowed by a stale wait.
+        fake.isFullScreen = true
+        window.performClose(nil)
+        XCTAssertEqual(fake.toggles, 2)
+    }
+
+    func test_an_exit_that_never_reports_back_is_settled_by_the_deadline() async {
+        let fake = FakeFullScreen()
+        let (controller, window) = makeFullScreenController(fake, timeout: 0.05)
+        defer { controller.detach(window: window) }
+
+        // The toggle is dropped and no notification ever comes.
+        window.performClose(nil)
+        XCTAssertEqual(fake.toggles, 1)
+        await waitUntil { !controller.isHidingAfterFullScreen }
+        XCTAssertTrue(window.isVisible, "Still full screen: leave it up rather than strand it")
+
+        window.performClose(nil)
+        XCTAssertEqual(fake.toggles, 2, "The next close must retry")
+
+        // This time the window did leave full screen, unreported: hide it.
+        fake.isFullScreen = false
+        await waitUntil { !controller.isHidingAfterFullScreen }
+        XCTAssertFalse(window.isVisible)
+    }
+
+    func test_prompt_that_appears_during_the_exit_keeps_the_window_up() {
+        let fake = FakeFullScreen()
+        var blocking = false
+        let (controller, window) = makeFullScreenController(fake, blocking: { blocking })
+        defer { controller.detach(window: window) }
+
+        window.performClose(nil)
+        // e.g. the rename sheet: its reveal was a no-op, the window was visible.
+        blocking = true
+        fake.isFullScreen = false
+        post(NSWindow.didExitFullScreenNotification, window)
+        XCTAssertTrue(window.isVisible, "Hiding now would bury the prompt that just appeared")
+
+        // A prompt that was already up when the user closed does not stop it.
+        fake.isFullScreen = true
+        window.performClose(nil)
+        fake.isFullScreen = false
+        post(NSWindow.didExitFullScreenNotification, window)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    func test_reopen_during_the_exit_keeps_the_window() {
+        let fake = FakeFullScreen()
+        let (controller, window) = makeFullScreenController(fake)
+        defer { controller.detach(window: window) }
+
+        window.performClose(nil)
+        XCTAssertTrue(controller.restoreMainWindow())
+        fake.isFullScreen = false
+        post(NSWindow.didExitFullScreenNotification, window)
+        XCTAssertTrue(window.isVisible)
+    }
+
+    @MainActor
+    private final class FakeFullScreen {
+        var isFullScreen = true
+        var toggles = 0
+
+        var ops: MenuBarWindowController.FullScreenOps {
+            MenuBarWindowController.FullScreenOps(
+                isFullScreen: { _ in self.isFullScreen },
+                toggle: { _ in self.toggles += 1 }
+            )
+        }
+    }
+
+    /// A controller past the first-close notice, with its window on screen.
+    private func makeFullScreenController(
+        _ fake: FakeFullScreen,
+        timeout: TimeInterval = 60,
+        blocking: @escaping @MainActor () -> Bool = { false }
+    ) -> (MenuBarWindowController, NSWindow) {
+        MenuBarFirstCloseStore(defaults: defaults).markExplained()
+        let controller = MenuBarWindowController(
+            defaults: defaults,
+            presenter: { _, notice, completion in
+                self.presentations.append(notice)
+                completion(true)
+            },
+            activate: {},
+            fullScreen: fake.ops,
+            fullScreenTimeout: timeout
+        )
+        controller.blockingStateProvider = blocking
+        let window = makeWindow()
+        controller.attach(window: window)
+        window.orderFront(nil)
+        return (controller, window)
+    }
+
+    private func post(_ name: Notification.Name, _ window: NSWindow) {
+        NotificationCenter.default.post(name: name, object: window)
+    }
+
+    /// Polls on the main actor, where the controller's deadline also runs.
+    private func waitUntil(timeout: TimeInterval = 3, _ condition: () -> Bool) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            guard Date() < deadline else { return XCTFail("Condition not met within \(timeout)s") }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
     func test_swiftui_original_delegate_still_receives_optional_callbacks() {
         final class OriginalDelegate: NSObject, NSWindowDelegate {
             var becameKey = 0
