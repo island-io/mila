@@ -37,6 +37,16 @@ final class MenuBarController: ObservableObject {
     private var observations: Set<AnyCancellable> = []
     private var defaultsObserver: NSObjectProtocol?
     private var actionInFlight = false
+    /// Which action holds `actionInFlight`. A Stop gives the guard up early
+    /// (see `stopAwaitingHandBack`), so its own late finish must not clear
+    /// the guard of an action that started after it.
+    private var actionGeneration = 0
+    /// A menu Stop holds the guard only until the controller hands the job
+    /// back. `stopRecording` keeps running through the live-pipeline drain
+    /// after that (seconds, or a minute with a slow server) while a new
+    /// recording is already allowed (issue #356); holding the guard for the
+    /// drain left an enabled Start that did nothing.
+    private var stopAwaitingHandBack = false
     /// Testable read-only view of the single-action guard. Kept out of the
     /// published surface so it never drives UI updates.
     var isPerformingAction: Bool { actionInFlight }
@@ -91,6 +101,12 @@ final class MenuBarController: ObservableObject {
             return
         }
         let input = currentInput(runtime)
+        if stopAwaitingHandBack && MenuBarPolicy.stopHasHandedBack(input) {
+            // The drain still running inside `stop()` is not the menu's to
+            // wait for: from here a Start is accepted everywhere else too.
+            stopAwaitingHandBack = false
+            actionInFlight = false
+        }
         status = MenuBarPolicy.status(for: input)
         canStart = MenuBarPolicy.canStart(input)
         canStop = MenuBarPolicy.canStop(input)
@@ -125,10 +141,11 @@ final class MenuBarController: ObservableObject {
 
         if stopRequested {
             guard MenuBarPolicy.canStop(input) else { refresh(); return }
-            actionInFlight = true
+            let action = beginAction()
+            stopAwaitingHandBack = true
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                defer { self.finishAction() }
+                defer { self.finishAction(action) }
                 guard MenuBarPolicy.canStop(self.currentInput(runtime)) else { return }
                 await runtime.stop()
             }
@@ -137,17 +154,17 @@ final class MenuBarController: ObservableObject {
 
         guard MenuBarPolicy.canStart(input) else { refresh(); return }
         let sources = MenuBarSourceSettings.read(from: settingsDefaults)
-        actionInFlight = true
+        let action = beginAction()
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.finishAction() }
+            defer { self.finishAction(action) }
             // The Task can start a runloop turn after the menu click. Check
             // again before entering the shared toggle, which can also Stop.
             guard MenuBarPolicy.canStart(self.currentInput(runtime)) else { return }
             await runtime.start(sources.microphone, sources.appAudio)
             // A refused start with no error state must not leave the user
             // staring at a menu that silently did nothing. A permission/error
-            // transition is revealed exactly once by `finishAction()`'s
+            // transition is revealed exactly once by `finishAction(_:)`'s
             // blocking-state refresh instead (never twice).
             if !runtime.startBegan() && !runtime.blockingState() {
                 runtime.revealIfHidden()
@@ -162,8 +179,19 @@ final class MenuBarController: ObservableObject {
         runtime?.restoreMainWindow() ?? false
     }
 
-    private func finishAction() {
-        actionInFlight = false
+    private func beginAction() -> Int {
+        actionGeneration &+= 1
+        actionInFlight = true
+        return actionGeneration
+    }
+
+    private func finishAction(_ action: Int) {
+        // A Stop that already handed the guard back finishes after its drain;
+        // by then a newer action may own the guard.
+        if action == actionGeneration {
+            actionInFlight = false
+            stopAwaitingHandBack = false
+        }
         refresh()
     }
 

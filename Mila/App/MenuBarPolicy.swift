@@ -130,6 +130,16 @@ enum MenuBarPolicy {
         return isCaptureJob(input.activeJob)
     }
 
+    /// True once a stop has handed the job back: no capture job and no stop
+    /// in progress. `QuickActionsController.stopRecording` gets here before
+    /// its live-pipeline drain, which can take many more seconds, and a new
+    /// recording may start from this point on (issue #356).
+    static func stopHasHandedBack(_ input: MenuBarStatusInput) -> Bool {
+        !isCaptureJob(input.activeJob)
+            && !input.isStoppingRecording
+            && input.sessionState != .stopping
+    }
+
     static func isCaptureJob(_ job: QuickActionsController.ActiveJob) -> Bool {
         switch job {
         case .recordingMic, .recording, .recordingApp:

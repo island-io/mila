@@ -141,6 +141,50 @@ final class MenuBarControllerTests: XCTestCase {
         XCTAssertEqual(state.stopCalls, 0)
     }
 
+    func test_stop_frees_the_menu_at_the_hand_back_not_after_the_drain() async {
+        state.input.activeJob = .recording(withSystemAudio: true)
+        state.input.sessionState = .recording
+        controller.refresh()
+
+        // What `stopRecording` does: hand the job back, then drain the live
+        // pipeline for as long as the server takes (issue #356).
+        let (drain, endDrain) = AsyncStream<Void>.makeStream()
+        let draining = expectation(description: "stop reached its drain")
+        state.stopDrain = {
+            self.state.input.activeJob = .none
+            self.state.input.sessionState = .idle
+            draining.fulfill()
+            for await _ in drain {}
+        }
+        controller.performRecord(stopRequested: true)
+        await fulfillment(of: [draining], timeout: 2)
+        XCTAssertTrue(controller.isPerformingAction, "Nothing has published the hand-back yet")
+
+        controller.refresh() // what the `activeJob` publish does
+        XCTAssertFalse(controller.isPerformingAction,
+                       "The live drain must not hold the menu's Start off")
+        XCTAssertTrue(controller.canStart)
+
+        // A Start during the drain goes through, and the Stop finishing
+        // afterwards must not clear the Start's guard.
+        let (startGate, releaseStart) = AsyncStream<Void>.makeStream()
+        let started = expectation(description: "start during the drain")
+        state.onStart = { started.fulfill() }
+        state.startHold = { for await _ in startGate {} }
+        controller.performRecord(stopRequested: false)
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertEqual(state.startCalls.count, 1)
+
+        endDrain.finish()
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertTrue(controller.isPerformingAction,
+                      "The earlier Stop's finish must not release the Start's guard")
+
+        releaseStart.finish()
+        await waitForActionToFinish()
+        XCTAssertEqual(state.stopCalls, 1)
+    }
+
     func test_repeated_stop_while_stopping_is_disabled() {
         state.input.activeJob = .recording(withSystemAudio: true)
         state.input.isStoppingRecording = true
@@ -223,6 +267,10 @@ private final class FakeState {
     var restoreCalls = 0
     var onStart: (() -> Void)?
     var onStop: (() -> Void)?
+    /// Suspends inside `start` / `stop` until it returns, to hold an action
+    /// in flight the way a slow bring-up or a live drain does.
+    var startHold: (() async -> Void)?
+    var stopDrain: (() async -> Void)?
 
     var runtime: MenuBarController.Runtime {
         MenuBarController.Runtime(
@@ -230,10 +278,12 @@ private final class FakeState {
             start: { microphone, appAudio in
                 self.startCalls.append((microphone, appAudio))
                 self.onStart?()
+                await self.startHold?()
             },
             stop: {
                 self.stopCalls += 1
                 self.onStop?()
+                await self.stopDrain?()
             },
             startBegan: { self.startBegan },
             blockingState: { self.blocking },
