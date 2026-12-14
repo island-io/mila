@@ -18,6 +18,7 @@ struct MenuBarStatusLabel: View {
 struct MenuBarMenuView: View {
     @ObservedObject var controller: MenuBarController
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         let stopRequested = controller.canStop
@@ -37,18 +38,26 @@ struct MenuBarMenuView: View {
         .disabled(!controller.canStop && !controller.canStart)
         .accessibilityIdentifier("menuBar.record")
 
+        // A menu-bar item does not activate the app, so a window opened from
+        // here would come up behind whatever app is frontmost. The resident
+        // path activates in `restoreMainWindow`; the fallback and Settings
+        // activate here.
         Button("Open Mila") {
             if !controller.openMainWindow() {
                 openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
             }
         }
         .accessibilityIdentifier("menuBar.open")
 
-        // Native Settings presentation. SettingsLink is the supported entry
-        // point and brings the Settings scene forward itself; closing that
-        // window keeps its normal close behaviour because only the main
-        // window is registered with the resident controller.
-        SettingsLink {
+        // The native Settings scene. Not `SettingsLink`: it opens the window
+        // without activating the app, leaving Settings behind the frontmost
+        // app. Closing that window keeps its normal close behaviour because
+        // only the main window is registered with the resident controller.
+        Button {
+            NSApp.activate(ignoringOtherApps: true)
+            openSettings()
+        } label: {
             Label("Settings…", systemImage: "gearshape")
         }
         .accessibilityIdentifier("menuBar.settings")
