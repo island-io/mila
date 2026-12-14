@@ -106,6 +106,52 @@ final class HotkeySettingsTests: XCTestCase {
         XCTAssertEqual(HotkeyAction(languageCode: "ru").displayLabel, "Russian dictation")
     }
 
+    // MARK: - Settings rules
+
+    private let offered = RecordingLanguage.seeds + [RecordingLanguage(code: "ru")]
+
+    /// Bugbot on #392: ⌘2 moved from English to Russian, then "Reset Shortcut"
+    /// on English. Settings must see the default is taken and refuse.
+    func test_a_default_another_language_took_is_reported_as_taken() throws {
+        let settings = HotkeySettings(defaults: defaults)
+        let ru = HotkeyAction(languageCode: "ru")
+        let englishDefault = try XCTUnwrap(HotkeyAction.defaults[.dictateEnglish])
+        settings.setBinding(HotkeyBinding(keyCode: UInt32(kVK_F5), modifiers: UInt32(cmdKey)),
+                            for: .dictateEnglish)
+        settings.setBinding(englishDefault, for: ru)
+
+        XCTAssertEqual(settings.otherAction(using: englishDefault, besides: .dictateEnglish, in: offered), ru)
+        XCTAssertNil(settings.otherAction(using: englishDefault, besides: ru, in: offered),
+                     "a language's own combo is not a clash")
+        XCTAssertNil(settings.otherAction(using: englishDefault, besides: .dictateEnglish,
+                                          in: RecordingLanguage.seeds),
+                     "a language that isn't offered holds nothing")
+    }
+
+    /// Bugbot on #392: another app held the default at launch. Reset and
+    /// recording the same combo must both stay available to retry it.
+    func test_an_unregistered_default_can_be_retried() throws {
+        let settings = HotkeySettings(defaults: defaults)
+        let englishDefault = try XCTUnwrap(HotkeyAction.defaults[.dictateEnglish])
+
+        XCTAssertFalse(settings.canReset(.dictateEnglish, isRegistered: true))
+        XCTAssertFalse(settings.needsRegistration(englishDefault, for: .dictateEnglish, isRegistered: true))
+        XCTAssertTrue(settings.canReset(.dictateEnglish, isRegistered: false))
+        XCTAssertTrue(settings.needsRegistration(englishDefault, for: .dictateEnglish, isRegistered: false))
+    }
+
+    func test_reset_is_offered_only_when_it_would_change_something() {
+        let settings = HotkeySettings(defaults: defaults)
+        let ru = HotkeyAction(languageCode: "ru")
+        let combo = HotkeyBinding(keyCode: UInt32(kVK_F5), modifiers: UInt32(cmdKey))
+
+        XCTAssertFalse(settings.canReset(ru, isRegistered: false), "unbound, with no default")
+        settings.setBinding(combo, for: ru)
+        XCTAssertTrue(settings.canReset(ru, isRegistered: true))
+        settings.setBinding(combo, for: .dictateEnglish)
+        XCTAssertTrue(settings.canReset(.dictateEnglish, isRegistered: true))
+    }
+
     // MARK: - Legacy keys
 
     /// Builds with the two-case enum stored custom combos under
@@ -147,10 +193,13 @@ final class DictationHotkeyBinderTests: XCTestCase {
 
     private final class FakeRegistrar: HotkeyRegistering {
         var live: [HotkeyAction: HotkeyBinding] = [:]
+        /// Combos another app owns: registering one fails.
+        var taken: Set<HotkeyBinding> = []
         var handlers: [HotkeyAction: () -> Void] = [:]
         var registeredActions: Set<HotkeyAction> { Set(live.keys) }
         func register(_ action: HotkeyAction, binding: HotkeyBinding,
                       onPressed: @escaping () -> Void) -> Bool {
+            guard !taken.contains(binding) else { return false }
             live[action] = binding
             handlers[action] = onPressed
             return true
@@ -201,6 +250,25 @@ final class DictationHotkeyBinderTests: XCTestCase {
                                            registrar: registrar) { _ in }
         hotkeys.setBinding(f5, for: .dictateEnglish)
         XCTAssertEqual(registrar.live[.dictateEnglish], f5)
+        _ = binder
+    }
+
+    /// Reset on a binding that already IS the default publishes it again,
+    /// which is what retries a registration that failed at launch.
+    func test_resetting_a_failed_default_registers_it_once_it_is_free() throws {
+        let registrar = FakeRegistrar()
+        let englishDefault = try XCTUnwrap(HotkeyAction.defaults[.dictateEnglish])
+        registrar.taken = [englishDefault]
+        let hotkeys = HotkeySettings(defaults: hotkeyDefaults)
+        let binder = DictationHotkeyBinder(hotkeys: hotkeys,
+                                           languages: RecordingLanguageSettings(defaults: languageDefaults),
+                                           registrar: registrar) { _ in }
+        XCTAssertNil(registrar.live[.dictateEnglish])
+
+        registrar.taken = []
+        hotkeys.resetToDefault(.dictateEnglish)
+
+        XCTAssertEqual(registrar.live[.dictateEnglish], englishDefault)
         _ = binder
     }
 

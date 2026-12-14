@@ -51,6 +51,39 @@ final class HotkeySettings: ObservableObject {
         bindings[action] = HotkeyAction.defaults[action]
     }
 
+    // MARK: - Rules for Settings
+
+    /// The first of `languages` other than `action`'s own that is bound to
+    /// `binding`, or nil when the combo is free. Both ways of giving a language
+    /// a combo ask this: recording one, and resetting to the seed default,
+    /// which may by then belong to someone else.
+    func otherAction(using binding: HotkeyBinding,
+                     besides action: HotkeyAction,
+                     in languages: [RecordingLanguage]) -> HotkeyAction? {
+        languages.lazy
+            .map { HotkeyAction(languageCode: $0.code) }
+            .first { $0 != action && self.bindings[$0] == binding }
+    }
+
+    /// Whether choosing `binding` for `action` has anything to do. The combo it
+    /// already has counts only while that combo isn't registered (another app
+    /// held it at launch), so that picking it again retries.
+    func needsRegistration(_ binding: HotkeyBinding,
+                           for action: HotkeyAction,
+                           isRegistered: Bool) -> Bool {
+        bindings[action] != binding || !isRegistered
+    }
+
+    /// Whether Reset has anything to do: the binding differs from the default,
+    /// or it is the default but isn't registered and resetting retries it.
+    func canReset(_ action: HotkeyAction, isRegistered: Bool) -> Bool {
+        guard let current = bindings[action] else {
+            return HotkeyAction.defaults[action] != nil
+        }
+        return needsRegistration(current, for: action, isRegistered: isRegistered)
+            || current != HotkeyAction.defaults[action]
+    }
+
     // MARK: - Storage
 
     private static let keyPrefix = "hotkey.dictate."

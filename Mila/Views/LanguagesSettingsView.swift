@@ -178,11 +178,10 @@ struct LanguagesSettingsTab: View {
                 // memory only, so there is no stored entry for Edit to change.
                 .disabled(!languageSettings.languages.contains { $0.code == language.code })
                 Button(HotkeyAction.defaults[action] == nil ? "Clear Shortcut" : "Reset Shortcut") {
-                    endCapture()
-                    hotkeys.resetToDefault(action)
-                    lastError = nil
+                    applyReset(for: action)
                 }
-                .disabled(hotkeys.binding(for: action) == HotkeyAction.defaults[action])
+                .disabled(!hotkeys.canReset(action,
+                                            isRegistered: HotkeyManager.shared.isRegistered(action)))
                 Divider()
                 Button("Remove", role: .destructive) { requestRemoval(of: language) }
                     .disabled(!languageSettings.canRemove(code: language.code))
@@ -212,6 +211,26 @@ struct LanguagesSettingsTab: View {
         }
     }
 
+    private func applyReset(for action: HotkeyAction) {
+        endCapture()
+        if let fallback = HotkeyAction.defaults[action], refuseIfTaken(fallback, for: action) {
+            return
+        }
+        lastError = nil
+        // Publishes even when the binding was already the default, which is
+        // what makes `DictationHotkeyBinder` retry a failed registration.
+        hotkeys.resetToDefault(action)
+    }
+
+    /// Reject a combo another offered language holds, so the user doesn't
+    /// shoot themselves in the foot: only one of the two would be registered.
+    private func refuseIfTaken(_ binding: HotkeyBinding, for action: HotkeyAction) -> Bool {
+        guard let other = hotkeys.otherAction(using: binding, besides: action,
+                                              in: languageSettings.visible) else { return false }
+        lastError = "\(binding.displayName) is already used for \(other.displayLabel)."
+        return true
+    }
+
     private func applyCapture(_ binding: HotkeyBinding, for action: HotkeyAction) {
         // A key that lands after capture was ended some other way (a menu
         // action, another row's field) is not a capture.
@@ -226,20 +245,14 @@ struct LanguagesSettingsTab: View {
             return
         }
 
-        // Reject collisions with another offered language so the user
-        // doesn't shoot themselves in the foot.
-        for other in languageSettings.visible.map({ HotkeyAction(languageCode: $0.code) })
-            where other != action {
-            if hotkeys.binding(for: other) == binding {
-                lastError = "\(binding.displayName) is already used for \(other.displayLabel)."
-                return
-            }
-        }
+        if refuseIfTaken(binding, for: action) { return }
 
-        // Re-capturing the combo the action already has: nothing to do (and
-        // the registrability probe below would false-positive against our own
-        // live registration).
-        guard binding != hotkeys.binding(for: action) else {
+        // Re-capturing the combo the action already has and holds: nothing to
+        // do (and the registrability probe below would false-positive against
+        // our own live registration). If it isn't registered, carry on and
+        // try again.
+        guard hotkeys.needsRegistration(binding, for: action,
+                                        isRegistered: HotkeyManager.shared.isRegistered(action)) else {
             lastError = nil
             return
         }
