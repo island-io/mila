@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 @testable import Mila
 
 @MainActor
@@ -244,6 +245,24 @@ final class MenuBarControllerTests: XCTestCase {
             await Task.yield()
         }
         XCTFail("Menu-bar action did not finish")
+    }
+
+    func test_refresh_publishes_only_when_the_menu_state_changes() {
+        controller.refresh()
+        var publishes = 0
+        let subscription = controller.objectWillChange.sink { publishes += 1 }
+        defer { subscription.cancel() }
+
+        // An unrelated defaults write (window-frame autosave) reaches
+        // `refresh()` with nothing changed: the status item must not redraw.
+        for _ in 0..<5 { controller.refresh() }
+        XCTAssertEqual(publishes, 0)
+
+        state.input.activeJob = .recording(withSystemAudio: true)
+        state.input.sessionState = .recording
+        controller.refresh()
+        XCTAssertGreaterThan(publishes, 0)
+        XCTAssertEqual(controller.status, .recording)
     }
 
     func test_record_title_tracks_the_single_action() {

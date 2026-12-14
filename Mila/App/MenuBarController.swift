@@ -92,12 +92,15 @@ final class MenuBarController: ObservableObject {
 
     /// Recompute the leaf's published state. Safe to call from any of the
     /// subscribed low-frequency publishers and from tests.
+    ///
+    /// Publishes only what changed. This runs on every `UserDefaults` write
+    /// in the process (window-frame autosave included) and on every publish
+    /// of the observed controllers, and an `@Published` assignment fires
+    /// `objectWillChange` even when the value is the same — which would
+    /// redraw the status item each time.
     func refresh() {
         guard let runtime else {
-            status = .ready
-            canStart = false
-            canStop = false
-            sourceCaption = nil
+            publish(status: .ready, canStart: false, canStop: false, sourceCaption: nil)
             return
         }
         let input = currentInput(runtime)
@@ -107,10 +110,10 @@ final class MenuBarController: ObservableObject {
             stopAwaitingHandBack = false
             actionInFlight = false
         }
-        status = MenuBarPolicy.status(for: input)
-        canStart = MenuBarPolicy.canStart(input)
-        canStop = MenuBarPolicy.canStop(input)
-        sourceCaption = MenuBarPolicy.sourceCaption(for: input)
+        publish(status: MenuBarPolicy.status(for: input),
+                canStart: MenuBarPolicy.canStart(input),
+                canStop: MenuBarPolicy.canStop(input),
+                sourceCaption: MenuBarPolicy.sourceCaption(for: input))
 
         let blocking = runtime.blockingState()
         if hasRefreshed && blocking && !lastBlockingState {
@@ -118,6 +121,13 @@ final class MenuBarController: ObservableObject {
         }
         lastBlockingState = blocking
         hasRefreshed = true
+    }
+
+    private func publish(status: MenuBarStatus, canStart: Bool, canStop: Bool, sourceCaption: String?) {
+        if self.status != status { self.status = status }
+        if self.canStart != canStart { self.canStart = canStart }
+        if self.canStop != canStop { self.canStop = canStop }
+        if self.sourceCaption != sourceCaption { self.sourceCaption = sourceCaption }
     }
 
     var recordTitle: String {
