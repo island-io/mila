@@ -64,12 +64,14 @@ final class RecordingStore: ObservableObject {
     var onTranscriptLinesRemoved: ((Recording) -> Void)?
 
     /// Emits the ids of recordings that were just permanently deleted, from
-    /// both removal primitives — `permanentlyDelete(_:)` and `emptyTrash()`
-    /// — after the rows have left `recordings`. Every caller that throws a
-    /// recording away for good (context menu, Queue "Remove", discard sheet,
-    /// the short-empty auto-drop, "Empty Recently Deleted") goes through one
-    /// of those two, so a subscriber here hears about all of them without
-    /// each call site having to remember it.
+    /// every removal primitive — `permanentlyDelete(_:)`,
+    /// `permanentlyDelete(ids:)` and `emptyTrash()` (which goes through the
+    /// second) — after the rows have left `recordings`. Every caller that
+    /// throws a recording away for good (context menu, Queue "Remove",
+    /// discard sheet, the short-empty auto-drop, "Empty Recently Deleted",
+    /// a bulk or Delete-key delete in Recently Deleted) goes through one of
+    /// them, so a subscriber here hears about all of them without each call
+    /// site having to remember it.
     ///
     /// `RecordingSummarizer` subscribes to cancel a summary call still out
     /// for a deleted row: otherwise the `claude -p` / `cursor-agent` child
