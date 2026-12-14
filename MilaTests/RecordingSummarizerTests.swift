@@ -494,7 +494,8 @@ final class RecordingSummarizerTests: XCTestCase {
     /// forever. Past the bound the call goes out without the file.
     func test_a_context_read_that_never_finishes_does_not_hold_the_summary() async throws {
         llm.tool = .claude
-        llm.summaryContextFile = "/Volumes/Gone/context.md"
+        // Unique: reads are shared per path, and this one never comes back.
+        llm.summaryContextFile = "/Volumes/Gone/\(UUID().uuidString).md"
         var prompts: [String] = []
         useStubRunner { _, prompt, _, _, _, _, _, _, _, _, _ in
             prompts.append(prompt)

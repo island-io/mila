@@ -18,6 +18,12 @@ final class SummaryPromptContextTests: XCTestCase {
         try? FileManager.default.removeItem(at: tempDir)
     }
 
+    /// A path no other test reads: reads are shared per path, so a test that
+    /// reused another's path could wait on that test's read.
+    private func uniquePath() -> String {
+        "/Volumes/SummaryPromptContextTests/\(UUID().uuidString).md"
+    }
+
     private func recording(title: String = "Weekly sync",
                            source: RecordingSource = .meeting,
                            createdAt: Date = Date(timeIntervalSince1970: 1_800_000_000),
@@ -164,9 +170,10 @@ final class SummaryPromptContextTests: XCTestCase {
         let returned = expectation(description: "The cancelled caller returned")
         let release = DispatchSemaphore(value: 0)
         defer { release.signal() }
+        let path = uniquePath()
 
         let task = Task {
-            let state = await SummaryPromptContext.readContextFile(at: "held.md") { _ in
+            let state = await SummaryPromptContext.readContextFile(at: path) { _ in
                 entered.fulfill()
                 _ = release.wait(timeout: .now() + 15)
                 return .ready("Late context")
@@ -188,7 +195,7 @@ final class SummaryPromptContextTests: XCTestCase {
         defer { release.signal() }
 
         let started = Date()
-        let state = await SummaryPromptContext.readContextFile(at: "stalled.md", timeout: 0.2) { _ in
+        let state = await SummaryPromptContext.readContextFile(at: uniquePath(), timeout: 0.2) { _ in
             entered.fulfill()
             _ = release.wait(timeout: .now() + 15)
             return .ready("Late context")
@@ -200,10 +207,64 @@ final class SummaryPromptContextTests: XCTestCase {
     }
 
     func test_a_context_read_that_finishes_in_time_is_returned() async {
-        let state = await SummaryPromptContext.readContextFile(at: "quick.md", timeout: 5) { _ in
+        let state = await SummaryPromptContext.readContextFile(at: uniquePath(), timeout: 5) { _ in
             .ready("Dana leads Platform.")
         }
         XCTAssertEqual(state, .ready("Dana leads Platform."))
+    }
+
+    /// A path that stopped answering is read once, however often it is asked
+    /// for, and never holds up a different path. An app-wide cap of four
+    /// reads used to let a handful of asks for one dead share use every slot,
+    /// after which a healthy file read as "can't check" too.
+    func test_a_stuck_path_is_read_once_and_does_not_hold_up_another_path() async {
+        let stuck = uniquePath()
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let loads = LoadCount()
+
+        for _ in 0..<6 {
+            let state = await SummaryPromptContext.readContextFile(at: stuck, timeout: 0.1) { _ in
+                loads.increment()
+                _ = release.wait(timeout: .now() + 15)
+                return .ready("Late context")
+            }
+            XCTAssertEqual(state, .unavailable)
+        }
+        XCTAssertEqual(loads.value, 1, "later asks wait on the read already out instead of starting another")
+        XCTAssertTrue(SummaryPromptContext.isReadingContextFile(at: stuck))
+
+        let healthy = uniquePath()
+        XCTAssertFalse(SummaryPromptContext.isReadingContextFile(at: healthy))
+        let state = await SummaryPromptContext.readContextFile(at: healthy, timeout: 5) { _ in
+            .ready("Dana leads Platform.")
+        }
+        XCTAssertEqual(state, .ready("Dana leads Platform."))
+    }
+
+    /// Once the stuck read comes back the path is no longer "being read", and
+    /// the next ask reads the file again rather than reusing that result.
+    func test_after_a_stuck_read_comes_back_the_path_is_read_afresh() async {
+        let path = uniquePath()
+        let release = DispatchSemaphore(value: 0)
+        let first = await SummaryPromptContext.readContextFile(at: path, timeout: 0.1) { _ in
+            _ = release.wait(timeout: .now() + 15)
+            return .missing
+        }
+        XCTAssertEqual(first, .unavailable)
+        XCTAssertTrue(SummaryPromptContext.isReadingContextFile(at: path))
+
+        release.signal()
+        let deadline = Date().addingTimeInterval(5)
+        while SummaryPromptContext.isReadingContextFile(at: path), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(SummaryPromptContext.isReadingContextFile(at: path))
+
+        let second = await SummaryPromptContext.readContextFile(at: path, timeout: 5) { _ in
+            .ready("Back online")
+        }
+        XCTAssertEqual(second, .ready("Back online"))
     }
 
     func test_missing_file_and_directory_are_missing() {
@@ -259,5 +320,23 @@ final class SummaryPromptContextTests: XCTestCase {
         XCTAssertTrue(out.hasSuffix("</context>\n\nSummarize."))
         XCTAssertTrue(out.contains("<context>\nDana leads Platform.\n</context>"))
         XCTAssertTrue(out.hasPrefix("Background from the user"))
+    }
+}
+
+/// Counts `load` calls from the read's own thread.
+private final class LoadCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func increment() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
     }
 }

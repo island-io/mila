@@ -16,7 +16,7 @@ Not filed. Two changes, on two stacked branches.
 
 **Change.**
 - `{{TITLE}}`, `{{DATE}}`, `{{DURATION}}`, `{{SPEAKERS}}`, `{{MY_NAME}}` in the summary prompt. `{{DATE}}` is the stored recording date (the import date for imported audio), not an inferred capture start. Unknown facts resolve to empty. A prompt with no tokens is sent byte-identical to today.
-- `llm.summary.contextFile`: an optional path to a text or Markdown file, inlined ahead of the prompt inside a `<context>` block. Read off the main actor at send time, on a thread of its own, and waited for at most 10 s: a file on a share that stopped answering is skipped rather than holding a summary slot. Only regular files are accepted. Capped at 256 KB. A missing, unopenable, empty, oversized or non-UTF-8 file is skipped and the summary still runs; Settings names the state.
+- `llm.summary.contextFile`: an optional path to a text or Markdown file, inlined ahead of the prompt inside a `<context>` block. Read off the main actor at send time, on a thread of its own, and waited for at most 10 s: a file on a share that stopped answering is skipped rather than holding a summary slot. At most one read per path is out at a time; later asks for that path wait on it, and a stuck path never holds up a different one. Only regular files are accepted. Capped at 256 KB. A missing, unopenable, empty, oversized or non-UTF-8 file is skipped and the summary still runs; Settings names the state.
 
 **Deliberately left out.** Path delivery for the context file (the unattended summary stays inline, same reasoning as #179). `.milaconfig` / MDM support. Per-folder prompts. Calendar attendees (`{{ATTENDEES}}` belongs with #384).
 

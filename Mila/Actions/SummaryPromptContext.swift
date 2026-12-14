@@ -157,36 +157,37 @@ enum SummaryPromptContext {
     /// backfill, with the spinner never clearing.
     static let contextReadTimeout: TimeInterval = 10
 
-    // Canceling an await cannot interrupt a filesystem syscall already in
-    // progress. Bound those reads independently of the summary slots.
-    private static let contextReadSlots = DispatchSemaphore(value: 4)
+    /// The reads still out, at most one per path.
+    private static let outstandingReads = ContextReadRegistry()
 
     /// Deliver one result: the file's state, `.unavailable` when the read has
-    /// not finished within `timeout` (or earlier reads still hold every
-    /// slot), or nil when the caller cancels. Never waits past `timeout`.
+    /// not finished within `timeout`, or nil when the caller cancels. Never
+    /// waits past `timeout`.
     ///
     /// The read itself runs on a thread of its own (`BlockingWork`, not the
-    /// shared pool: see `.claude/rules/python-subprocess.md`) and keeps its
-    /// slot until the filesystem responds, however long that takes. A caller
-    /// that gives up abandons it rather than waiting for it.
+    /// shared pool: see `.claude/rules/python-subprocess.md`) and holds that
+    /// thread until the filesystem responds, however long that takes. A
+    /// caller that gives up abandons it rather than waiting for it.
+    ///
+    /// **At most one read per path is out at a time.** A caller that asks for
+    /// a path whose read has not come back yet waits on that read (bounded by
+    /// its own `timeout`) instead of starting another, so a path that stopped
+    /// answering parks one thread however many summaries and Settings checks
+    /// ask for it. Nothing is shared across paths: a stuck read of one path
+    /// never delays or refuses the read of another. `load` runs only when this
+    /// call starts the read.
     static func readContextFile(
         at path: String,
         timeout: TimeInterval = contextReadTimeout,
         load: @escaping @Sendable (String) -> ContextFileState = { loadContextFile(at: $0) }
     ) async -> ContextFileState? {
         guard !Task.isCancelled else { return nil }
-        guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .notSet }
-        guard contextReadSlots.wait(timeout: .now()) == .success else {
-            contextLog.log("context file not read: earlier reads are still waiting on the filesystem")
-            return .unavailable
-        }
-        let outcome = await BoundedWait.result(within: timeout) {
+        guard let key = readKey(for: path) else { return .notSet }
+        let read = outstandingReads.read(key) {
             await BlockingWork.run(named: "io.island.mila.summary-context-read",
-                                   qualityOfService: .utility) { () -> ContextFileState in
-                defer { contextReadSlots.signal() }
-                return load(path)
-            }
+                                   qualityOfService: .utility) { () -> ContextFileState in load(path) }
         }
+        let outcome = await BoundedWait.result(within: timeout) { await read.value }
         switch outcome {
         case nil:
             return nil
@@ -196,6 +197,21 @@ enum SummaryPromptContext {
             contextLog.log("context file read did not finish within \(timeout, privacy: .public)s — going on without it")
             return .unavailable
         }
+    }
+
+    /// Whether a read of `path` started earlier has not come back yet. Asking
+    /// for it again now would only wait on that same read.
+    static func isReadingContextFile(at path: String) -> Bool {
+        guard let key = readKey(for: path) else { return false }
+        return outstandingReads.isReading(key)
+    }
+
+    /// The path as `loadContextFile` will open it, without touching the
+    /// filesystem (resolving a symlink would be a syscall that can hang too),
+    /// or nil for no path.
+    private static func readKey(for path: String) -> String? {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : (trimmed as NSString).expandingTildeInPath
     }
 
     /// Read the context file at `path` (`~` expanded). Every failure is a
@@ -251,6 +267,55 @@ enum SummaryPromptContext {
         text.components(separatedBy: .newlines)
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// The context-file reads still out, at most one per path
+/// (`SummaryPromptContext.readContextFile`).
+///
+/// A read parked in the kernel cannot be cancelled: it keeps its thread until
+/// the filesystem answers. An app-wide cap on such reads let one dead path use
+/// up every slot, and then a different, healthy path read as "can't check" in
+/// Settings and was skipped by every summary. Keyed by path instead, a dead
+/// path costs one thread and nothing else, and the threads are bounded by the
+/// number of distinct paths read while their volume is not answering: the one
+/// configured for summaries, plus what Settings checks after each pause in
+/// typing.
+final class ContextReadRegistry: @unchecked Sendable {
+    typealias State = SummaryPromptContext.ContextFileState
+
+    private let lock = NSLock()
+    private var reads: [String: (id: UUID, task: Task<State, Never>)] = [:]
+
+    /// The read already out for `key`, or a new one running `start`. The
+    /// entry is removed when `start` returns, before any caller sees the
+    /// result, so the next request after that always reads afresh.
+    func read(_ key: String, _ start: @escaping @Sendable () async -> State) -> Task<State, Never> {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = reads[key] { return existing.task }
+        let id = UUID()
+        // Created and stored under the lock, so `finish` (which takes it too)
+        // cannot run before the entry exists.
+        let task = Task<State, Never> {
+            let state = await start()
+            self.finish(key, id: id)
+            return state
+        }
+        reads[key] = (id, task)
+        return task
+    }
+
+    func isReading(_ key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return reads[key] != nil
+    }
+
+    private func finish(_ key: String, id: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        if reads[key]?.id == id { reads[key] = nil }
     }
 }
 

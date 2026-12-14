@@ -1523,19 +1523,34 @@ private struct SummaryContextFileRow: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        // Keyed on the path, so typing re-checks and a superseded read is
+        // Keyed on the path, so typing re-checks and a superseded wait is
         // cancelled; the short pause keeps a keystroke from costing a read.
         // Also re-run when the user comes back to Mila (`recheck`): the file
         // can change state without the path changing.
         .task(id: Check(path: path, generation: recheck)) {
             let current = path
             try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled else { return }
-            guard let loaded = await SummaryPromptContext.readContextFile(at: current),
-                  !Task.isCancelled else { return }
-            state = loaded
+            while !Task.isCancelled {
+                guard let loaded = await SummaryPromptContext.readContextFile(at: current),
+                      !Task.isCancelled else { return }
+                state = loaded
+                guard loaded == .unavailable else { return }
+                // The read is still out (a share that stopped answering).
+                // Asking again now would only wait on that same read, so wait
+                // for it to come back, then check once more: the line then
+                // says what the file is rather than "can't check" for good.
+                repeat {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                } while !Task.isCancelled && SummaryPromptContext.isReadingContextFile(at: current)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            // Already saying "can't check" with this path's read still out:
+            // the loop above is waiting on that read and reports when it comes
+            // back, so starting over would only wait on it again. Any other
+            // line is re-checked, since it can be stale (a summary's read may
+            // be the one stuck), and the re-check shares that read.
+            guard !(state == .unavailable && SummaryPromptContext.isReadingContextFile(at: path)) else { return }
             recheck += 1
         }
     }
