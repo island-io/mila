@@ -25,6 +25,9 @@ final class MenuBarWindowController: NSObject {
     private var notificationTokens: [NSObjectProtocol] = []
     private var noticeInFlight = false
     private var isTerminating = false
+    /// Set while a close waits for the window to leave full screen before it
+    /// is ordered out (see `hide(_:)`).
+    private var fullScreenExitObserver: NSObjectProtocol?
 
     /// Supplies the state-aware copy for the first-close explanation. Wired
     /// by the app delegate to the menu model; weak to avoid a cycle.
@@ -72,6 +75,7 @@ final class MenuBarWindowController: NSObject {
             window.delegate = proxy?.original
         }
         removeObservers()
+        cancelPendingHide()
         proxy = nil
         mainWindow = nil
         noticeInFlight = false
@@ -88,6 +92,8 @@ final class MenuBarWindowController: NSObject {
     @discardableResult
     func restoreMainWindow() -> Bool {
         guard let window = mainWindow else { return false }
+        // Reopened while a close was still leaving full screen: keep it up.
+        cancelPendingHide()
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }
@@ -133,8 +139,36 @@ final class MenuBarWindowController: NSObject {
         return false
     }
 
+    /// `orderOut` on a full-screen window leaves its Space behind, empty and
+    /// black. Leave full screen first and order the window out once AppKit
+    /// reports the transition finished. Both close paths come through here,
+    /// so the first-close notice's Continue is covered too.
     private func hide(_ window: NSWindow) {
-        window.orderOut(nil)
+        guard window.styleMask.contains(.fullScreen) else {
+            window.orderOut(nil)
+            return
+        }
+        // A second close during the transition: the first one will hide it.
+        guard fullScreenExitObserver == nil else { return }
+        fullScreenExitObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didExitFullScreenNotification,
+            object: window,
+            queue: .main
+        ) { [weak self, weak window] _ in
+            Task { @MainActor in
+                guard let self, self.fullScreenExitObserver != nil else { return }
+                self.cancelPendingHide()
+                guard !self.isTerminating, let window else { return }
+                window.orderOut(nil)
+            }
+        }
+        window.toggleFullScreen(nil)
+    }
+
+    private func cancelPendingHide() {
+        guard let fullScreenExitObserver else { return }
+        NotificationCenter.default.removeObserver(fullScreenExitObserver)
+        self.fullScreenExitObserver = nil
     }
 
     // MARK: - Delegate forwarding
