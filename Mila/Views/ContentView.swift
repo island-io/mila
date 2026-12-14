@@ -19,7 +19,12 @@ struct ContentView: View {
     @State private var selection: SidebarSelection? = .home
     @State private var search: String = ""
     /// Rows checked in the visible recordings list for a bulk action.
-    @StateObject private var multiSelection = RecordingMultiSelection()
+    /// `@State`, not `@StateObject`, so ContentView does not observe it: a
+    /// ⌘-click would otherwise re-run this body and, through it, the list's
+    /// filtering (#408). The rows, the bulk bar and
+    /// `PermanentDeleteConfirmation` observe it; this view only reads it
+    /// when a key arrives.
+    @State private var multiSelection = RecordingMultiSelection()
     /// The open recording has transcript lines selected
     /// (`TranscriptLinesSelectedKey`): Delete is theirs, not the recording's.
     @State private var openRecordingHasLineSelection = false
@@ -128,21 +133,9 @@ struct ContentView: View {
         .onChange(of: isShowingRecordingList) { _, showing in
             if !showing { multiSelection.setVisible([]) }
         }
-        .confirmationDialog(
-            permanentDeleteTitle,
-            isPresented: Binding(
-                get: { multiSelection.pendingPermanentDelete != nil },
-                set: { if !$0 { multiSelection.pendingPermanentDelete = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button("Delete Permanently", role: .destructive) {
-                confirmPermanentDelete()
-            }
-            Button("Cancel", role: .cancel) { }
-        } message: {
-            Text("The audio files and any transcripts will be permanently deleted. This can't be undone.")
-        }
+        .modifier(PermanentDeleteConfirmation(multi: multiSelection,
+                                              title: permanentDeleteTitle(for:),
+                                              onConfirm: confirmPermanentDelete(_:)))
         .confirmationDialog(
             trashOpenRecordingTitle,
             isPresented: Binding(
@@ -348,8 +341,7 @@ struct ContentView: View {
         }
     }
 
-    private var permanentDeleteTitle: String {
-        let ids = multiSelection.pendingPermanentDelete ?? []
+    private func permanentDeleteTitle(for ids: Set<UUID>) -> String {
         if ids.count == 1, let rec = store.recordings.first(where: { ids.contains($0.id) }) {
             return "Delete \u{201C}\(rec.title)\u{201D} permanently?"
         }
@@ -424,9 +416,7 @@ struct ContentView: View {
         }
     }
 
-    private func confirmPermanentDelete() {
-        guard let ids = multiSelection.pendingPermanentDelete else { return }
-        multiSelection.pendingPermanentDelete = nil
+    private func confirmPermanentDelete(_ ids: Set<UUID>) {
         // An open trashed recording that is about to vanish: land on the
         // trash list rather than the "Recording not found" placeholder.
         if let id = selectedRecordingID, ids.contains(id) {
@@ -564,6 +554,36 @@ struct ContentView: View {
                     description: Text("The recording may have been deleted.")
                 )
             }
+        }
+    }
+}
+
+/// The one permanent-delete confirmation, which the bulk bar, the context
+/// menu and the Delete key all ask for through `RecordingMultiSelection`.
+/// A modifier of its own because it has to observe the selection to present,
+/// and `ContentView` must not (see `multiSelection` there).
+private struct PermanentDeleteConfirmation: ViewModifier {
+    @ObservedObject var multi: RecordingMultiSelection
+    let title: (Set<UUID>) -> String
+    let onConfirm: (Set<UUID>) -> Void
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog(
+            title(multi.pendingPermanentDelete ?? []),
+            isPresented: Binding(
+                get: { multi.pendingPermanentDelete != nil },
+                set: { if !$0 { multi.pendingPermanentDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Delete Permanently", role: .destructive) {
+                guard let ids = multi.pendingPermanentDelete else { return }
+                multi.pendingPermanentDelete = nil
+                onConfirm(ids)
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("The audio files and any transcripts will be permanently deleted. This can't be undone.")
         }
     }
 }

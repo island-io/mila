@@ -124,12 +124,26 @@ private struct RecordingListWithBulkActions<Content: View>: View {
     }
 }
 
+/// Hands a list's row order to the bulk selection. A modifier of its own so
+/// that, of the whole list, only this and the rows observe the selection: a
+/// ⌘-click or ⇧-click re-runs them, not `filterRecordings` and
+/// `bucketByDate` over the library (#408).
+private struct VisibleOrderReporter: ViewModifier {
+    let order: [UUID]
+
+    @EnvironmentObject private var multi: RecordingMultiSelection
+
+    func body(content: Content) -> some View {
+        content.onChange(of: order, initial: true) { _, order in
+            multi.setVisible(order)
+        }
+    }
+}
+
 struct BucketedRecordingsView: View {
     let recordings: [Recording]
     let search: String
     @Binding var selection: SidebarSelection?
-
-    @EnvironmentObject private var multi: RecordingMultiSelection
 
     var body: some View {
         let filtered = filterRecordings(recordings, search: search)
@@ -139,9 +153,7 @@ struct BucketedRecordingsView: View {
         let visibleOrder = buckets.flatMap { $0.items.map(\.id) }
 
         list(filtered: filtered, buckets: buckets)
-            .onChange(of: visibleOrder, initial: true) { _, order in
-                multi.setVisible(order)
-            }
+            .modifier(VisibleOrderReporter(order: visibleOrder))
     }
 
     @ViewBuilder
