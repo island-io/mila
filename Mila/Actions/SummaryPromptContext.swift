@@ -1,4 +1,8 @@
 import Foundation
+import OSLog
+
+private let contextLog = Logger(subsystem: "io.island.whisper.IslandWhisper",
+                                category: "SummaryPromptContext")
 
 /// What the automatic summary knows about a recording beyond its transcript:
 /// the facts Mila already holds (title, date, length, who spoke), offered to
@@ -123,31 +127,69 @@ enum SummaryPromptContext {
             if case .ready(let text) = self { return text }
             return nil
         }
+
+        /// A fixed keyword for a log line. Never the file's text or path.
+        var logName: String {
+            switch self {
+            case .notSet: return "notSet"
+            case .ready: return "ready"
+            case .missing: return "missing"
+            case .unreadable: return "unreadable"
+            case .unavailable: return "unavailable"
+            case .tooLarge: return "tooLarge"
+            case .empty: return "empty"
+            }
+        }
     }
+
+    /// How long a caller waits for the context file before going on without
+    /// it. A local file answers in well under a millisecond; this is for one
+    /// on a network share that stopped answering mid-read (Wi-Fi dropped, the
+    /// server went to sleep), where `open`/`read` can block for minutes.
+    /// Without a bound that wait held one of the summarizer's
+    /// `maxConcurrent` slots, so two stalled reads stopped every summary and
+    /// backfill, with the spinner never clearing.
+    static let contextReadTimeout: TimeInterval = 10
 
     // Canceling an await cannot interrupt a filesystem syscall already in
     // progress. Bound those reads independently of the summary slots.
     private static let contextReadSlots = DispatchSemaphore(value: 4)
 
-    /// Deliver one result, or nil when the caller cancels. The utility worker
-    /// retains its read slot until the filesystem responds.
+    /// Deliver one result: the file's state, `.unavailable` when the read has
+    /// not finished within `timeout` (or earlier reads still hold every
+    /// slot), or nil when the caller cancels. Never waits past `timeout`.
+    ///
+    /// The read itself runs on a thread of its own (`BlockingWork`, not the
+    /// shared pool: see `.claude/rules/python-subprocess.md`) and keeps its
+    /// slot until the filesystem responds, however long that takes. A caller
+    /// that gives up abandons it rather than waiting for it.
     static func readContextFile(
         at path: String,
+        timeout: TimeInterval = contextReadTimeout,
         load: @escaping @Sendable (String) -> ContextFileState = { loadContextFile(at: $0) }
     ) async -> ContextFileState? {
         guard !Task.isCancelled else { return nil }
         guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .notSet }
-        guard contextReadSlots.wait(timeout: .now()) == .success else { return .unavailable }
-
-        let (results, sink) = AsyncStream.makeStream(of: ContextFileState.self)
-        DispatchQueue.global(qos: .utility).async {
-            let result = load(path)
-            contextReadSlots.signal()
-            sink.yield(result)
-            sink.finish()
+        guard contextReadSlots.wait(timeout: .now()) == .success else {
+            contextLog.log("context file not read: earlier reads are still waiting on the filesystem")
+            return .unavailable
         }
-        var iterator = results.makeAsyncIterator()
-        return await iterator.next()
+        let outcome = await BoundedWait.result(within: timeout) {
+            await BlockingWork.run(named: "io.island.mila.summary-context-read",
+                                   qualityOfService: .utility) { () -> ContextFileState in
+                defer { contextReadSlots.signal() }
+                return load(path)
+            }
+        }
+        switch outcome {
+        case nil:
+            return nil
+        case .finished(let state):
+            return state
+        case .timedOut:
+            contextLog.log("context file read did not finish within \(timeout, privacy: .public)s — going on without it")
+            return .unavailable
+        }
     }
 
     /// Read the context file at `path` (`~` expanded). Every failure is a
@@ -203,5 +245,51 @@ enum SummaryPromptContext {
         text.components(separatedBy: .newlines)
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Await an operation for at most a fixed time, without waiting for it past
+/// that point.
+///
+/// For the summary's waits on things it does not control: a context-file read
+/// parked in the kernel, and the app's own post-transcription writes
+/// (`RecordingSummarizer.awaitAutomaticUpdates`). A `withTaskGroup` race
+/// cannot do this: a group returns only once every child has finished, and a
+/// child awaiting a thread parked in a syscall, or another task's `value`, does
+/// not finish when it is cancelled. Here the loser is abandoned instead: it
+/// runs to its own end with nobody listening, and the caller is never held by
+/// it.
+enum BoundedWait {
+    enum Outcome<Value: Sendable>: Sendable {
+        case finished(Value)
+        case timedOut
+    }
+
+    /// `operation`'s result, `.timedOut` once `seconds` pass first, or nil
+    /// when the calling task is cancelled first.
+    static func result<Value: Sendable>(
+        within seconds: TimeInterval,
+        _ operation: @escaping @Sendable () async -> Value
+    ) async -> Outcome<Value>? {
+        // First value wins: both producers `finish()` after yielding, and a
+        // stream that has finished drops whatever arrives later. A cancelled
+        // consumer gets nil from `next()`.
+        let (outcomes, sink) = AsyncStream.makeStream(of: Outcome<Value>.self)
+        Task {
+            sink.yield(.finished(await operation()))
+            sink.finish()
+        }
+        let timer = Task {
+            do {
+                try await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+            } catch {
+                return  // cancelled below: the operation already answered
+            }
+            sink.yield(.timedOut)
+            sink.finish()
+        }
+        defer { timer.cancel() }
+        var iterator = outcomes.makeAsyncIterator()
+        return await iterator.next()
     }
 }

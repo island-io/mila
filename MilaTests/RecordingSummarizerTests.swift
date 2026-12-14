@@ -366,6 +366,38 @@ final class RecordingSummarizerTests: XCTestCase {
         XCTAssertFalse(prompts[1].contains("<context>"))
     }
 
+    /// A context file whose read never comes back (a network share that
+    /// stopped answering) must not hold the run: `cliTimeout` bounds only the
+    /// call, so an unbounded read kept a `maxConcurrent` slot and the spinner
+    /// forever. Past the bound the call goes out without the file.
+    func test_a_context_read_that_never_finishes_does_not_hold_the_summary() async throws {
+        llm.tool = .claude
+        llm.summaryContextFile = "/Volumes/Gone/context.md"
+        var prompts: [String] = []
+        useStubRunner { _, prompt, _, _, _, _, _, _, _, _, _ in
+            prompts.append(prompt)
+            return "summary"
+        }
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        summarizer.contextReadTimeout = 0.2
+        summarizer.loadContextFile = { _ in
+            _ = release.wait(timeout: .now() + 15)
+            return .ready("Late context")
+        }
+
+        let rec = try addRecording(named: "Stalled", text: "we discussed the roadmap")
+        let started = Date()
+        summarizer.summarizeIfNeeded(rec)
+        await summarizer.awaitInFlight(rec.id)
+
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5, "the run must not wait for the stalled read")
+        XCTAssertEqual(prompts.count, 1)
+        XCTAssertFalse(prompts[0].contains("<context>"))
+        XCTAssertFalse(summarizer.isSummarizing(rec.id))
+        XCTAssertEqual(store.recordings.first { $0.id == rec.id }?.summary, "summary")
+    }
+
     /// Every unusable state of the file, not just a missing one, leaves the
     /// call exactly as it is with no file set.
     func test_summarize_skips_an_empty_or_oversized_context_file() async throws {

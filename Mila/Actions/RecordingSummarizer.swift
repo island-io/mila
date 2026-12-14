@@ -210,6 +210,20 @@ final class RecordingSummarizer: ObservableObject {
     /// so it follows the user's preference set in Settings → AI Provider.
     var timeoutSeconds: TimeInterval { llmSettings.cliTimeout }
 
+    /// How long a run waits for its context file before calling without it
+    /// (`SummaryPromptContext.readContextFile`). `cliTimeout` bounds only the
+    /// call itself, so without this a read stuck on a dead network share held
+    /// a `maxConcurrent` slot until the run was cancelled. A `var` so tests
+    /// can shorten it.
+    var contextReadTimeout: TimeInterval = SummaryPromptContext.contextReadTimeout
+
+    /// Reads the context file. Test seam: production uses
+    /// `SummaryPromptContext.loadContextFile`, which a test cannot make
+    /// stall the way a dead network share does.
+    var loadContextFile: @Sendable (String) -> SummaryPromptContext.ContextFileState = {
+        SummaryPromptContext.loadContextFile(at: $0)
+    }
+
     /// `runLLM` defaults to the real CLI invocation (`LLMRunner.run`).
     /// Tests pass a deterministic stub to remove the subprocess-timing
     /// dependency. The default forwards exactly the arguments
@@ -579,6 +593,8 @@ final class RecordingSummarizer: ObservableObject {
             in: metadataTemplate, recording: recording, myName: myName())
         let hasLanguageOverride = recording.summaryLanguage != nil
         let timeout = timeoutSeconds
+        let contextTimeout = contextReadTimeout
+        let loadContext = loadContextFile
         // OpenAI-compatible config captured up front so the detached call
         // doesn't depend on `self` (mirrors tool/prompt/etc. above). Summary
         // is free-text, so `jsonMode` is false; `transport` stays nil so the
@@ -650,9 +666,17 @@ final class RecordingSummarizer: ObservableObject {
                 // spawning a real CLI subprocess.
                 // A file on a disconnected/slow volume must not freeze the
                 // recording controls. Never read it in summaryInputs, which
-                // is also used synchronously by the dedup guard.
-                let context = await SummaryPromptContext.readContextFile(at: inputs.contextFilePath)
+                // is also used synchronously by the dedup guard. Bounded: a
+                // read that has not answered within `contextTimeout` comes
+                // back `.unavailable` and the call goes out without it.
+                let context = await SummaryPromptContext.readContextFile(at: inputs.contextFilePath,
+                                                                        timeout: contextTimeout,
+                                                                        load: loadContext)
                 try Task.checkCancellation()
+                if let context, context != .notSet, context.text == nil {
+                    // A keyword, never the path or the file's text.
+                    summarizerLog.log("\(self?.shortID(id) ?? "?", privacy: .public): context file not used (\(context.logName, privacy: .public)) — summarizing without it")
+                }
                 let prompt = SummaryPromptContext.prompt(inputs.prompt, withContext: context?.text)
                 let raw = try await runLLM(
                     inputs.tool,

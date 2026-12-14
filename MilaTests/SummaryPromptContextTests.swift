@@ -179,6 +179,33 @@ final class SummaryPromptContextTests: XCTestCase {
         await fulfillment(of: [returned], timeout: 3)
     }
 
+    /// A read the filesystem never answers (a network share that dropped)
+    /// must not hold the caller: past the bound it gets `.unavailable` while
+    /// the worker stays parked on its own thread.
+    func test_a_context_read_that_never_finishes_is_unavailable_after_the_timeout() async {
+        let entered = expectation(description: "The worker started reading")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+
+        let started = Date()
+        let state = await SummaryPromptContext.readContextFile(at: "stalled.md", timeout: 0.2) { _ in
+            entered.fulfill()
+            _ = release.wait(timeout: .now() + 15)
+            return .ready("Late context")
+        }
+        await fulfillment(of: [entered], timeout: 3)
+        XCTAssertEqual(state, .unavailable)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5,
+                          "the caller must not wait for the stalled read")
+    }
+
+    func test_a_context_read_that_finishes_in_time_is_returned() async {
+        let state = await SummaryPromptContext.readContextFile(at: "quick.md", timeout: 5) { _ in
+            .ready("Dana leads Platform.")
+        }
+        XCTAssertEqual(state, .ready("Dana leads Platform."))
+    }
+
     func test_missing_file_and_directory_are_missing() {
         XCTAssertEqual(SummaryPromptContext.loadContextFile(
             at: tempDir.appendingPathComponent("nope.md").path), .missing)
