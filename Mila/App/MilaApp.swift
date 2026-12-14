@@ -2642,8 +2642,14 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     let menuBar = MenuBarController()
     let menuBarWindow: MenuBarWindowController
 
-    override init() {
-        menuBarWindow = MenuBarWindowController(defaults: MenuBarDefaults.resolve())
+    override convenience init() {
+        self.init(menuBarWindow: MenuBarWindowController(defaults: MenuBarDefaults.resolve()))
+    }
+
+    /// Tests pass a controller with a no-op `activate` and their own
+    /// defaults suite, so a restore never pulls the test host to the front.
+    init(menuBarWindow: MenuBarWindowController) {
+        self.menuBarWindow = menuBarWindow
         super.init()
     }
 

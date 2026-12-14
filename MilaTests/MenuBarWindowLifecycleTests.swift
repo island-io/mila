@@ -289,7 +289,9 @@ final class MenuBarWindowLifecycleTests: XCTestCase {
     }
 
     func test_dock_reopen_restores_the_resident_window_and_last_close_does_not_quit() {
-        let delegate = MilaAppDelegate()
+        // A no-op activate, as everywhere else here: the real one would pull
+        // the test host in front of whatever the developer is doing.
+        let delegate = MilaAppDelegate(menuBarWindow: makeController())
         let window = makeWindow()
         delegate.menuBarWindow.attach(window: window)
         window.orderFront(nil)
