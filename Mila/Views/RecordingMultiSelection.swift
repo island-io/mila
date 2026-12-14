@@ -76,10 +76,16 @@ enum RecordingListKey: Equatable {
 
     static let deleteKeyCode: UInt16 = 51
     static let forwardDeleteKeyCode: UInt16 = 117
-    static let aKeyCode: UInt16 = 0
     static let escapeKeyCode: UInt16 = 53
 
-    static func classify(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> RecordingListKey? {
+    /// `characters` is the event's `charactersIgnoringModifiers`. Delete and
+    /// Esc are matched by key code (they sit in the same place on every
+    /// layout); ⌘A by the character the key types. Key code 0 is A only on
+    /// QWERTY: on AZERTY it types Q, and ⌘Q there must still quit rather than
+    /// select every row.
+    static func classify(keyCode: UInt16,
+                         characters: String?,
+                         modifiers: NSEvent.ModifierFlags) -> RecordingListKey? {
         // Caps Lock, and the fn/keypad bits the forward-delete key carries on
         // some keyboards, don't change what the user meant.
         let mods = modifiers.intersection(.deviceIndependentFlagsMask)
@@ -88,12 +94,10 @@ enum RecordingListKey: Equatable {
         case deleteKeyCode, forwardDeleteKeyCode:
             if mods.isEmpty { return .delete }
             return mods == .command ? .commandDelete : nil
-        case aKeyCode:
-            return mods == .command ? .selectAll : nil
         case escapeKeyCode:
             return mods.isEmpty ? .clearSelection : nil
         default:
-            return nil
+            return mods == .command && characters?.lowercased() == "a" ? .selectAll : nil
         }
     }
 }
@@ -157,6 +161,7 @@ struct RecordingListKeyMonitor: NSViewRepresentable {
                   window.attachedSheet == nil,
                   !Self.isEditingText(window.firstResponder),
                   let key = RecordingListKey.classify(keyCode: event.keyCode,
+                                                      characters: event.charactersIgnoringModifiers,
                                                       modifiers: event.modifierFlags)
             else { return false }
             return handler(key)

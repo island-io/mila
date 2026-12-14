@@ -105,13 +105,21 @@ final class RecordingMultiSelectionTests: XCTestCase {
 
     // MARK: - Keys
 
+    /// What `charactersIgnoringModifiers` reports for the Delete keys.
+    private static let deleteCharacters: [UInt16: String] = [
+        RecordingListKey.deleteKeyCode: "\u{7F}",
+        RecordingListKey.forwardDeleteKeyCode: "\u{F728}",
+    ]
+
     func test_delete_and_command_delete_remain_distinct() {
-        for code in [RecordingListKey.deleteKeyCode, RecordingListKey.forwardDeleteKeyCode] {
-            XCTAssertEqual(RecordingListKey.classify(keyCode: code, modifiers: []), .delete)
-            XCTAssertEqual(RecordingListKey.classify(keyCode: code, modifiers: .command), .commandDelete)
+        for (code, chars) in Self.deleteCharacters {
+            XCTAssertEqual(RecordingListKey.classify(keyCode: code, characters: chars, modifiers: []), .delete)
+            XCTAssertEqual(RecordingListKey.classify(keyCode: code, characters: chars, modifiers: .command),
+                           .commandDelete)
         }
         // Forward delete reports fn on laptop keyboards; Caps Lock is noise.
         XCTAssertEqual(RecordingListKey.classify(keyCode: RecordingListKey.forwardDeleteKeyCode,
+                                                 characters: "\u{F728}",
                                                  modifiers: [.function, .capsLock]), .delete)
     }
 
@@ -119,16 +127,34 @@ final class RecordingMultiSelectionTests: XCTestCase {
     /// recording.
     func test_other_delete_chords_are_ignored() {
         for mods: NSEvent.ModifierFlags in [.option, .shift, .control, [.command, .shift]] {
-            XCTAssertNil(RecordingListKey.classify(keyCode: RecordingListKey.deleteKeyCode, modifiers: mods),
+            XCTAssertNil(RecordingListKey.classify(keyCode: RecordingListKey.deleteKeyCode,
+                                                   characters: "\u{7F}", modifiers: mods),
                          "\(mods)")
         }
     }
 
     func test_select_all_and_escape() {
-        XCTAssertEqual(RecordingListKey.classify(keyCode: RecordingListKey.aKeyCode, modifiers: .command), .selectAll)
-        XCTAssertNil(RecordingListKey.classify(keyCode: RecordingListKey.aKeyCode, modifiers: []))
-        XCTAssertEqual(RecordingListKey.classify(keyCode: RecordingListKey.escapeKeyCode, modifiers: []), .clearSelection)
-        XCTAssertNil(RecordingListKey.classify(keyCode: 13 /* w */, modifiers: .command))
+        XCTAssertEqual(RecordingListKey.classify(keyCode: 0, characters: "a", modifiers: .command), .selectAll)
+        XCTAssertEqual(RecordingListKey.classify(keyCode: 0, characters: "A", modifiers: [.command, .capsLock]),
+                       .selectAll, "Caps Lock reports a capital A")
+        XCTAssertNil(RecordingListKey.classify(keyCode: 0, characters: "a", modifiers: []))
+        XCTAssertNil(RecordingListKey.classify(keyCode: 0, characters: "A", modifiers: [.command, .shift]))
+        XCTAssertNil(RecordingListKey.classify(keyCode: 0, characters: "a", modifiers: [.command, .option]))
+        XCTAssertEqual(RecordingListKey.classify(keyCode: RecordingListKey.escapeKeyCode,
+                                                 characters: "\u{1B}", modifiers: []), .clearSelection)
+        XCTAssertNil(RecordingListKey.classify(keyCode: 13, characters: "w", modifiers: .command))
+    }
+
+    /// ⌘A is the key that TYPES "a", wherever it sits. On AZERTY the A and Q
+    /// keys swap places: the QWERTY-A key types Q, and ⌘Q must still reach
+    /// the app to quit it.
+    func test_select_all_follows_the_keyboard_layout() {
+        let qwertyA: UInt16 = 0, qwertyQ: UInt16 = 12
+        XCTAssertNil(RecordingListKey.classify(keyCode: qwertyA, characters: "q", modifiers: .command),
+                     "AZERTY ⌘Q")
+        XCTAssertEqual(RecordingListKey.classify(keyCode: qwertyQ, characters: "a", modifiers: .command),
+                       .selectAll, "AZERTY ⌘A")
+        XCTAssertNil(RecordingListKey.classify(keyCode: qwertyA, characters: nil, modifiers: .command))
     }
 
     func test_typing_in_an_editable_text_view_keeps_the_keys() {
