@@ -304,6 +304,9 @@ final class TranscriptionService: ObservableObject {
     /// we don't need a pre-init placeholder Task.
     private var observerSetupTask: Task<Void, Never>!
 
+    /// The `RecordingStore.permanentlyDeleted` subscription (see `init`).
+    private var cancellables: Set<AnyCancellable> = []
+
     init(store: RecordingStore,
          modelManager: ModelManager,
          diarizationSettings: DiarizationSettings,
@@ -342,6 +345,13 @@ final class TranscriptionService: ObservableObject {
                 }
             }
         }
+        // A recording can sit in Recently Deleted with its transcription
+        // still queued or running. Every permanent delete (the context menu,
+        // Empty Trash, a bulk or Delete-key delete) stops that run, as the
+        // Queue's Remove does, in the same main-actor turn as the delete.
+        store.permanentlyDeleted
+            .sink { [weak self] ids in self?.cancelRuns(forDeleting: ids) }
+            .store(in: &cancellables)
     }
 
     // MARK: - Local model lifetime
@@ -1462,6 +1472,23 @@ final class TranscriptionService: ObservableObject {
             return
         }
         cancellation.insert(recordingID)
+    }
+
+    /// Stop every run for recordings deleted for good, dropped from the
+    /// queue or aborted mid-pass, as the Queue's Remove does, so whisper and
+    /// the diarizer don't go on working on audio that is gone. Called for
+    /// every `RecordingStore.permanentlyDeleted` (see `init`); a caller that
+    /// cancels first (Remove, the rename sheet's Discard) makes this a no-op.
+    ///
+    /// Unlike `cancel(recordingID:)`, an id with nothing queued or running is
+    /// left alone rather than flagged ahead of time: nothing would consume
+    /// the flag, and a `.milashare` re-import brings the same id back
+    /// (`RecordingStore.upsertImported`), whose first Transcribe it would
+    /// swallow.
+    func cancelRuns(forDeleting ids: some Sequence<UUID>) {
+        for id in ids where isQueuedOrActive(id) {
+            cancel(recordingID: id)
+        }
     }
 
     /// "Stop Transcribing": the user wants this recording's transcription

@@ -77,6 +77,8 @@ final class RecordingStore: ObservableObject {
     /// for a deleted row: otherwise the `claude -p` / `cursor-agent` child
     /// runs to completion, holding one of its `maxConcurrent` slots and
     /// spending an LLM call on output that has nowhere to go.
+    /// `TranscriptionService` subscribes to stop a transcription still queued
+    /// or running for one (a trashed recording can still have one).
     ///
     /// A subject rather than an `on…` closure because the subscriber lives
     /// on an object (with its own cancellable bag), not in `MilaApp.init`,
