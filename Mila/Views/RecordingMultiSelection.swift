@@ -209,10 +209,13 @@ struct RecordingBulkActionBar: View {
     @State private var newFolderDraft = ""
 
     var body: some View {
-        // The sheet hangs off this always-present Group: filing into a new
-        // folder clears the selection, which removes the bar while the sheet
-        // is still closing.
-        Group {
+        // The sheet hangs off this VStack, which exists with or without the
+        // bar: filing into a new folder clears the selection, which removes
+        // the bar while the sheet is still closing, and a background change
+        // (rows leaving the list) can uncheck every row while the user is
+        // still typing. Not a `Group`, whose modifiers go to its children:
+        // with nothing checked there would be no view to host the sheet.
+        VStack(spacing: 0) {
             if !multi.isEmpty { bar }
         }
         .sheet(isPresented: $promptForNewFolder) {
