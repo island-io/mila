@@ -53,26 +53,19 @@ struct ContentView: View {
                     LibraryLoadIssueBanner()
                 }
                 .padding(.top, 8)
-
-                // The floating RecordingChip used to be the only "you
-                // are recording" indicator. With the new always-on live
-                // recording view (which has its own header strip + a
-                // running timer in the corner), the chip would just
-                // double up the timer in the top-right corner AND hide
-                // part of the toolbar pickers underneath. Show the
-                // chip only when the user navigated away from the
-                // recording view (sidebar selection ≠ home).
-                if actions.isRecording, (selection ?? .home) != .home {
-                    HStack {
-                        Spacer()
-                        RecordingChip()
-                            .padding(.top, 12)
-                            .padding(.trailing, 16)
-                    }
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                }
             }
             .toolbar {
+                // The recording chip lives in the toolbar, where it has a
+                // place of its own. It used to float over the top-right of
+                // the detail pane, on top of whatever was there: on a
+                // recording's page, its header buttons (#462). Home has its
+                // own live recording view with a timer and controls, so the
+                // chip shows only once the user has navigated away from it.
+                if actions.isRecording, (selection ?? .home) != .home {
+                    ToolbarItem(placement: .primaryAction) {
+                        RecordingChip()
+                    }
+                }
                 // Empty Trash sits on the leading side and only while the
                 // Recently Deleted view is open — a destructive bulk action
                 // has no place in the toolbar of a normal recordings list.
@@ -574,17 +567,33 @@ private struct RecordingChip: View {
             .buttonStyle(.borderless)
             .help("Stop recording")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(
-            Capsule().strokeBorder((paused ? Color.orange : Color.red).opacity(0.4), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.1), radius: 6, y: 2)
+        .modifier(RecordingChipChrome(paused: paused))
     }
 }
 
-/// The floating recording chip's half of the "can't reach the transcription
+/// The recording chip's capsule, which only older systems need. From macOS 26
+/// the toolbar draws its own glass capsule around each item, so a second one
+/// inside it would look doubled; the chip just needs a little side padding
+/// there to match its neighbours.
+private struct RecordingChipChrome: ViewModifier {
+    let paused: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            content.padding(.horizontal, 6)
+        } else {
+            content
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .background(.regularMaterial, in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder((paused ? Color.orange : Color.red).opacity(0.4), lineWidth: 1)
+                )
+        }
+    }
+}
+
+/// The toolbar recording chip's half of the "can't reach the transcription
 /// server" warning (#355): the full banner lives in `LiveAIRecordingView`,
 /// which is only on screen on Home, and the chip is what shows everywhere
 /// else. Its own leaf so only this icon observes `LiveTranscriber`, not the
