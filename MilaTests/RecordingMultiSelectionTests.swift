@@ -130,6 +130,17 @@ final class RecordingMultiSelectionTests: XCTestCase {
         XCTAssertTrue(sel.visibleOrder.isEmpty)
     }
 
+    /// The Delete key and the context menu's Delete both use this, so
+    /// trashing the open recording either way ends in the same list.
+    func test_trashing_the_open_recording_returns_to_its_folder() {
+        var rec = Recording(title: "A", source: .meeting, audioFileName: "A.m4a")
+        XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: ["Work"]), .defaultFolder)
+        rec.folder = "Work"
+        XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: ["Work"]), .folder("Work"))
+        XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: []), .defaultFolder,
+                       "a folder deleted meanwhile falls back to All Transcriptions")
+    }
+
     func test_an_empty_permanent_delete_request_is_ignored() {
         let sel = RecordingMultiSelection()
         sel.requestPermanentDelete([])
