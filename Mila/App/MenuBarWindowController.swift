@@ -62,6 +62,9 @@ final class MenuBarWindowController: NSObject {
     /// waiting on full screen (see `hide(_:blockingAtClose:)`).
     private var blockingAtClose = false
     private var pendingHideDeadline: Task<Void, Never>?
+    /// The exit a close during the full-screen entry sends once the entry
+    /// has finished (see `fullScreenTransitionChanged`).
+    private var deferredExit: Task<Void, Never>?
     /// Testable read-only view of `pendingHide`.
     var isHidingAfterFullScreen: Bool { pendingHide != nil }
     /// True while a background alert has the window on screen without
@@ -286,8 +289,17 @@ final class MenuBarWindowController: NSObject {
             fullScreenTransition = nil
             if pendingHide == .enteredFullScreen {
                 pendingHide = .exitedFullScreen
-                fullScreen.toggle(window)
                 armPendingHideDeadline(for: window)
+                // Not from in here: AppKit posts this while it is still
+                // finishing the entry, and a toggle sent from inside it can
+                // be dropped, leaving the close to the deadline (which keeps
+                // the window in full screen). Send it on the next turn.
+                deferredExit?.cancel()
+                deferredExit = Task { @MainActor [weak self, weak window] in
+                    guard !Task.isCancelled, let self, let window else { return }
+                    self.deferredExit = nil
+                    self.leaveFullScreenForPendingHide(window)
+                }
             }
         case NSWindow.didExitFullScreenNotification:
             fullScreenTransition = nil
@@ -296,6 +308,20 @@ final class MenuBarWindowController: NSObject {
             }
         default:
             break
+        }
+    }
+
+    /// The deferred half of a close during the full-screen entry. A reopen
+    /// or detach in between has cancelled it (`clearPendingHide`). An exit
+    /// the user started meanwhile (Esc, the green button) reports back on
+    /// its own, and a toggle now would be dropped or turn it around.
+    private func leaveFullScreenForPendingHide(_ window: NSWindow) {
+        guard window === mainWindow, pendingHide == .exitedFullScreen,
+              fullScreenTransition == nil else { return }
+        if fullScreen.isFullScreen(window) {
+            fullScreen.toggle(window)
+        } else {
+            finishPendingHide(window)
         }
     }
 
@@ -358,6 +384,8 @@ final class MenuBarWindowController: NSObject {
         blockingAtClose = false
         pendingHideDeadline?.cancel()
         pendingHideDeadline = nil
+        deferredExit?.cancel()
+        deferredExit = nil
     }
 
     // MARK: - Delegate forwarding

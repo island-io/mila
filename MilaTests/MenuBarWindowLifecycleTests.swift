@@ -437,7 +437,7 @@ final class MenuBarWindowLifecycleTests: XCTestCase {
         XCTAssertFalse(controller.isHidingAfterFullScreen)
     }
 
-    func test_close_while_entering_full_screen_leaves_once_the_entry_finishes() {
+    func test_close_while_entering_full_screen_leaves_once_the_entry_finishes() async {
         let fake = FakeFullScreen()
         let (controller, window) = makeFullScreenController(fake)
         defer { controller.detach(window: window) }
@@ -447,12 +447,65 @@ final class MenuBarWindowLifecycleTests: XCTestCase {
         XCTAssertEqual(fake.toggles, 0, "AppKit drops a toggle sent while the window is still entering")
 
         post(NSWindow.didEnterFullScreenNotification, window)
-        XCTAssertEqual(fake.toggles, 1)
+        XCTAssertEqual(fake.toggles, 0, "Nor one sent from inside its entry notification")
+        await waitUntil { fake.toggles == 1 }
         XCTAssertTrue(window.isVisible)
 
         fake.isFullScreen = false
         post(NSWindow.didExitFullScreenNotification, window)
         XCTAssertFalse(window.isVisible)
+    }
+
+    func test_reopen_right_after_the_entry_cancels_the_deferred_exit() async {
+        let fake = FakeFullScreen()
+        let (controller, window) = makeFullScreenController(fake)
+        defer { controller.detach(window: window) }
+
+        post(NSWindow.willEnterFullScreenNotification, window)
+        window.performClose(nil)
+        post(NSWindow.didEnterFullScreenNotification, window)
+        XCTAssertTrue(controller.restoreMainWindow())
+
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(fake.toggles, 0, "Reopened: it must stay in full screen")
+        XCTAssertFalse(controller.isHidingAfterFullScreen)
+        XCTAssertTrue(window.isVisible)
+    }
+
+    func test_exit_started_before_the_deferred_toggle_is_not_turned_around() async {
+        let fake = FakeFullScreen()
+        let (controller, window) = makeFullScreenController(fake)
+        defer { controller.detach(window: window) }
+
+        post(NSWindow.willEnterFullScreenNotification, window)
+        window.performClose(nil)
+        post(NSWindow.didEnterFullScreenNotification, window)
+        // Esc in the same turn.
+        post(NSWindow.willExitFullScreenNotification, window)
+
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(fake.toggles, 0)
+        fake.isFullScreen = false
+        post(NSWindow.didExitFullScreenNotification, window)
+        XCTAssertFalse(window.isVisible, "That exit still finishes the close")
+    }
+
+    func test_dropped_exit_after_the_entry_is_settled_and_the_next_close_retries() async {
+        let fake = FakeFullScreen()
+        let (controller, window) = makeFullScreenController(fake, timeout: 0.05)
+        defer { controller.detach(window: window) }
+
+        post(NSWindow.willEnterFullScreenNotification, window)
+        window.performClose(nil)
+        post(NSWindow.didEnterFullScreenNotification, window)
+        await waitUntil { fake.toggles == 1 }
+
+        // AppKit dropped that toggle too, and nothing reports back.
+        await waitUntil { !controller.isHidingAfterFullScreen }
+        XCTAssertTrue(window.isVisible, "Still full screen: leave it up rather than strand it")
+
+        window.performClose(nil)
+        XCTAssertEqual(fake.toggles, 2, "The next close must retry")
     }
 
     func test_failed_entry_hides_the_window_it_left_windowed() throws {
