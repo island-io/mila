@@ -292,6 +292,16 @@ final class TranscriptionService: ObservableObject {
     /// data race under strict concurrency.
     private let cancellation = CancellationFlag()
 
+    /// Whether batch transcription is cut at its silences (#465). Nil (tests
+    /// that do not exercise it) means never.
+    private let speechChunking: SpeechChunkingSettings?
+    /// Makes the batch path's own speech detector, once. Not the live path's
+    /// (`MilaApp`'s `sileroVAD`): one actor serialises its calls, so a long
+    /// detection pass on a shared instance would stall the live speech gate.
+    private let makeSpeechDetector: () -> (any SpeechDetecting)?
+    private var speechDetector: (any SpeechDetecting)?
+    private var speechDetectorLoadAttempted = false
+
     /// Tracks the in-flight observer registration. Held so the prewarm
     /// path can `await` it before kicking off the first `loadIfNeeded`
     /// — without that gate, an early prewarm could begin compiling the
@@ -308,11 +318,15 @@ final class TranscriptionService: ObservableObject {
          modelManager: ModelManager,
          diarizationSettings: DiarizationSettings,
          remoteSettings: RemoteTranscriptionSettings? = nil,
+         speechChunking: SpeechChunkingSettings? = nil,
+         speechDetector: @escaping () -> (any SpeechDetecting)? = { nil },
          engine: any TranscribingEngine = WhisperEngine(),
          remoteEngine: (any RemoteTranscribing)? = nil) {
         self.store = store
         self.modelManager = modelManager
         self.diarizationSettings = diarizationSettings
+        self.speechChunking = speechChunking
+        self.makeSpeechDetector = speechDetector
         // Default constructed inside this @MainActor init (a default argument
         // can't, since those evaluate in a nonisolated context). Tests that
         // don't exercise the remote path simply omit it.
@@ -861,6 +875,54 @@ final class TranscriptionService: ObservableObject {
     /// rendering one line per utterance and for matching speakers to
     /// segments by time).
     ///
+    /// The speech chunks to transcribe for a batch pass, or nil to transcribe
+    /// the whole recording as before: the setting is off for this language, the
+    /// detector is missing, or it found no speech (#465).
+    ///
+    /// Detection takes seconds on a long recording, and the engine is shared
+    /// with live transcription and dictation, which may have loaded their own
+    /// model meanwhile. So the pass's model is loaded again before returning
+    /// (a no-op when it is still the one resident).
+    private func speechChunksIfEnabled(for samples: [Float],
+                                       language: String,
+                                       recordingID: UUID,
+                                       model: WhisperModel?) async throws -> [SpeechSpan]? {
+        guard speechChunking?.isEnabled(for: language) == true else { return nil }
+        let chunks = await detectSpeechChunks(in: samples)
+        if cancellation.contains(recordingID) { throw CancellationError() }
+        if let model {
+            try await engine.loadIfNeeded(modelURL: modelManager.url(for: model),
+                                          displayName: model.displayName)
+        }
+        return chunks
+    }
+
+    private func detectSpeechChunks(in samples: [Float]) async -> [SpeechSpan]? {
+        if !speechDetectorLoadAttempted {
+            speechDetectorLoadAttempted = true
+            speechDetector = makeSpeechDetector()
+            if speechDetector == nil {
+                serviceLog.error("speech chunking is on but the speech detector failed to load — transcribing the whole recording")
+            }
+        }
+        guard let detector = speechDetector else { return nil }
+        let started = ContinuousClock.now
+        let chunks = await SpeechChunking.chunks(for: samples, detector: detector)
+        let seconds = Double((ContinuousClock.now - started).components.seconds)
+        let total = Double(samples.count) / Double(WhisperAudioFormat.sampleRate)
+        if let chunks {
+            let sent = chunks.reduce(0) { $0 + $1.end - $1.start }
+            serviceLog.log("""
+                speech chunking: \(chunks.count, privacy: .public) chunks, \
+                \(Int(sent), privacy: .public)s of \(Int(total), privacy: .public)s to transcribe, \
+                detection \(Int(seconds), privacy: .public)s
+                """)
+        } else {
+            serviceLog.log("speech chunking: no speech found or detection failed — transcribing the whole recording")
+        }
+        return chunks
+    }
+
     /// `audioCtx` is forwarded to the engine — see
     /// `TranscribingEngine.transcribe` for semantics. Callers MUST be
     /// explicit:
@@ -1950,6 +2012,20 @@ final class TranscriptionService: ObservableObject {
                     samples: consume samples,
                     language: working.language,
                     config: remoteConfig,
+                    progress: onProgress,
+                    isCancelled: isCancelled)
+            } else if let chunks = try await speechChunksIfEnabled(
+                for: samples, language: working.language, recordingID: recordingID, model: localModel) {
+                // One engine call for the whole recording, so another caller's
+                // model load cannot land between two chunks (#465). The engine
+                // is held until the pass ends, as it is for a single
+                // `whisper_full` call today. A load can still land between the
+                // reload in `speechChunksIfEnabled` and this call; the batch
+                // path has the same gap after its first `loadIfNeeded`.
+                segments = try await localEngine.transcribe(
+                    samples: consume samples,
+                    chunks: chunks,
+                    language: working.language,
                     progress: onProgress,
                     isCancelled: isCancelled)
             } else {
