@@ -224,4 +224,30 @@ final class MenuBarPolicyTests: XCTestCase {
                 .contains("Work in progress will continue."), "\(state) copy")
         }
     }
+
+    // MARK: - Reveal mode
+
+    func test_reveal_follows_what_raised_the_blocking_ui() {
+        let none = MenuBarBlockingState()
+        let prompt = MenuBarBlockingState(userPrompt: true)
+        let alert = MenuBarBlockingState(backgroundAlert: true)
+        let both = MenuBarBlockingState(userPrompt: true, backgroundAlert: true)
+
+        XCTAssertEqual(MenuBarPolicy.reveal(from: none, to: prompt, userIsActing: false), .activating)
+        XCTAssertEqual(MenuBarPolicy.reveal(from: none, to: alert, userIsActing: false), .withoutFocus,
+                       "An error Mila raised on its own must not take focus")
+        XCTAssertEqual(MenuBarPolicy.reveal(from: none, to: alert, userIsActing: true), .activating,
+                       "An error raised by the menu action the user just clicked answers that click")
+        XCTAssertEqual(MenuBarPolicy.reveal(from: none, to: both, userIsActing: false), .activating)
+
+        // Each kind has its own edge.
+        XCTAssertEqual(MenuBarPolicy.reveal(from: alert, to: both, userIsActing: false), .activating)
+        XCTAssertEqual(MenuBarPolicy.reveal(from: prompt, to: both, userIsActing: false), .withoutFocus)
+
+        // No new edge, no reveal.
+        XCTAssertNil(MenuBarPolicy.reveal(from: prompt, to: prompt, userIsActing: false))
+        XCTAssertNil(MenuBarPolicy.reveal(from: alert, to: alert, userIsActing: true))
+        XCTAssertNil(MenuBarPolicy.reveal(from: both, to: prompt, userIsActing: false))
+        XCTAssertNil(MenuBarPolicy.reveal(from: prompt, to: none, userIsActing: false))
+    }
 }

@@ -81,7 +81,50 @@ struct MenuBarStatusInput {
     var appAudioEnabled = true
 }
 
+/// UI in the main window that waits for the user, split by what raised it,
+/// because that decides whether revealing a hidden window may take focus
+/// (`MenuBarPolicy.reveal(from:to:userIsActing:)`).
+struct MenuBarBlockingState: Equatable {
+    /// A prompt that follows something the user did: a permission alert
+    /// after a Start, the rename sheet after a Stop, an import they opened.
+    var userPrompt = false
+    /// An alert Mila raised on its own: `TranscriptionService.lastError`,
+    /// which a failed remote-server check or the live transcriber sets in
+    /// the middle of a recording, while the user is in another app (a call).
+    var backgroundAlert = false
+
+    var isBlocking: Bool { userPrompt || backgroundAlert }
+}
+
+/// How `MenuBarWindowController.revealIfHidden(_:)` brings a hidden main
+/// window back.
+enum MenuBarRevealMode: Equatable {
+    /// Key, front and Mila active, as Open Mila does. For a prompt the
+    /// user's own action raised: they are already dealing with Mila.
+    case activating
+    /// In front of other apps' windows, without activating Mila or making
+    /// the window key. For an alert Mila raised on its own: visible, while
+    /// keystrokes keep going to the app the user is in.
+    case withoutFocus
+}
+
 enum MenuBarPolicy {
+    /// The reveal a change in blocking UI calls for, if any. Each kind
+    /// fires on its own false→true edge, so a prompt that follows the
+    /// user's action still reveals with focus while an earlier background
+    /// alert is up. A background alert that comes up while one of the
+    /// menu's own actions is in flight (`userIsActing`) is the result of
+    /// that click, a refused Start typically, and takes focus like a prompt.
+    static func reveal(from old: MenuBarBlockingState,
+                       to new: MenuBarBlockingState,
+                       userIsActing: Bool) -> MenuBarRevealMode? {
+        if new.userPrompt && !old.userPrompt { return .activating }
+        if new.backgroundAlert && !old.backgroundAlert {
+            return userIsActing ? .activating : .withoutFocus
+        }
+        return nil
+    }
+
     /// Priority: a stop or start in flight, then active capture (paused or
     /// running), then model preparation, imports and background
     /// transcription work, then the idle states. Active capture deliberately

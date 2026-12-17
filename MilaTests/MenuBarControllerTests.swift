@@ -54,21 +54,21 @@ final class MenuBarControllerTests: XCTestCase {
         controller.performRecord(stopRequested: controller.canStop)
         await fulfillment(of: [started], timeout: 2)
         await waitForActionToFinish()
-        XCTAssertEqual(state.revealCalls, 1,
+        XCTAssertEqual(state.reveals, [.activating],
                        "A start that never claimed the job must not disappear silently")
     }
 
     func test_permission_failure_reveals_the_existing_recovery_ui() async {
         let started = expectation(description: "start finished")
         state.onStart = {
-            self.state.blocking = true
+            self.state.prompt = true
             started.fulfill()
         }
         controller.performRecord(stopRequested: controller.canStop)
         await fulfillment(of: [started], timeout: 2)
         await waitForActionToFinish()
-        XCTAssertEqual(state.revealCalls, 1)
-        XCTAssertTrue(state.blocking, "The controller must not reset the existing error")
+        XCTAssertEqual(state.reveals, [.activating])
+        XCTAssertTrue(state.prompt, "The controller must not reset the existing error")
     }
 
     func test_stop_routes_for_every_capture_source_and_paused() async {
@@ -195,18 +195,116 @@ final class MenuBarControllerTests: XCTestCase {
     }
 
     func test_hidden_blocking_state_is_revealed_once_per_transition() {
-        state.blocking = true
+        state.prompt = true
         controller.refresh()
         XCTAssertEqual(state.revealCalls, 1)
 
         controller.refresh()
         XCTAssertEqual(state.revealCalls, 1, "A persistent error must not keep re-revealing")
 
-        state.blocking = false
+        state.prompt = false
         controller.refresh()
-        state.blocking = true
+        state.prompt = true
         controller.refresh()
         XCTAssertEqual(state.revealCalls, 2)
+    }
+
+    // MARK: - Reveal mode
+
+    func test_background_alert_reveals_without_focus() {
+        // e.g. the remote server check failing seconds into a recording.
+        state.alert = true
+        controller.refresh()
+        XCTAssertEqual(state.reveals, [.withoutFocus])
+
+        controller.refresh()
+        XCTAssertEqual(state.reveals, [.withoutFocus], "Once per transition, like a prompt")
+    }
+
+    func test_prompt_after_a_background_alert_still_reveals_with_focus() {
+        state.alert = true
+        controller.refresh()
+        state.prompt = true
+        controller.refresh()
+        XCTAssertEqual(state.reveals, [.withoutFocus, .activating],
+                       "The alert already up must not swallow the prompt's own edge")
+    }
+
+    func test_alert_over_a_prompt_does_not_take_focus() {
+        state.prompt = true
+        controller.refresh()
+        state.alert = true
+        controller.refresh()
+        // The window controller ignores it for a visible window; a window
+        // the user closed over the prompt is shown without focus.
+        XCTAssertEqual(state.reveals, [.activating, .withoutFocus])
+    }
+
+    func test_prompt_and_alert_together_reveal_once_with_focus() {
+        state.prompt = true
+        state.alert = true
+        controller.refresh()
+        XCTAssertEqual(state.reveals, [.activating])
+    }
+
+    func test_alert_raised_by_a_refused_menu_start_takes_focus() async {
+        state.startBegan = false
+        let started = expectation(description: "start finished")
+        state.onStart = {
+            self.state.alert = true
+            started.fulfill()
+        }
+        controller.performRecord(stopRequested: controller.canStop)
+        await fulfillment(of: [started], timeout: 2)
+        await waitForActionToFinish()
+        XCTAssertEqual(state.reveals, [.activating],
+                       "The user just clicked Start: the error is the answer to it")
+    }
+
+    func test_alert_after_the_menu_start_returned_does_not_take_focus() async {
+        let started = expectation(description: "start finished")
+        state.onStart = { started.fulfill() }
+        controller.performRecord(stopRequested: controller.canStop)
+        await fulfillment(of: [started], timeout: 2)
+        await waitForActionToFinish()
+        XCTAssertEqual(state.reveals, [])
+
+        // The recording is running; the server check fails later.
+        state.input.activeJob = .recording(withSystemAudio: true)
+        state.input.sessionState = .recording
+        state.alert = true
+        controller.refresh()
+        XCTAssertEqual(state.reveals, [.withoutFocus])
+    }
+
+    func test_alert_during_a_stop_drain_does_not_take_focus() async {
+        state.input.activeJob = .recording(withSystemAudio: true)
+        state.input.sessionState = .recording
+        controller.refresh()
+        let (drain, endDrain) = AsyncStream<Void>.makeStream()
+        let draining = expectation(description: "stop reached its drain")
+        state.stopDrain = {
+            self.state.input.activeJob = .none
+            self.state.input.sessionState = .idle
+            draining.fulfill()
+            for await _ in drain {}
+        }
+        controller.performRecord(stopRequested: true)
+        await fulfillment(of: [draining], timeout: 2)
+
+        // The job is handed back: the drain is no longer the user's wait,
+        // and an error from it is not the answer to their click.
+        controller.refresh()
+        XCTAssertFalse(controller.isPerformingAction)
+        state.alert = true
+        controller.refresh()
+        XCTAssertEqual(state.reveals, [.withoutFocus])
+
+        endDrain.finish()
+        await waitForActionToFinish()
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(state.stopCalls, 1)
+        XCTAssertEqual(state.reveals, [.withoutFocus])
     }
 
     func test_both_sources_off_is_explained_and_blocks_start() {
@@ -278,12 +376,15 @@ final class MenuBarControllerTests: XCTestCase {
 @MainActor
 private final class FakeState {
     var input = MenuBarStatusInput()
-    var blocking = false
+    /// `MenuBarBlockingState.userPrompt` / `.backgroundAlert`.
+    var prompt = false
+    var alert = false
     var startBegan = true
     var restoreSucceeds = true
     var startCalls: [(microphone: Bool, appAudio: Bool)] = []
     var stopCalls = 0
-    var revealCalls = 0
+    var reveals: [MenuBarRevealMode] = []
+    var revealCalls: Int { reveals.count }
     var restoreCalls = 0
     var onStart: (() -> Void)?
     var onStop: (() -> Void)?
@@ -306,8 +407,10 @@ private final class FakeState {
                 await self.stopDrain?()
             },
             startBegan: { self.startBegan },
-            blockingState: { self.blocking },
-            revealIfHidden: { self.revealCalls += 1 },
+            blockingState: {
+                MenuBarBlockingState(userPrompt: self.prompt, backgroundAlert: self.alert)
+            },
+            revealIfHidden: { self.reveals.append($0) },
             restoreMainWindow: {
                 self.restoreCalls += 1
                 return self.restoreSucceeds

@@ -64,6 +64,10 @@ final class MenuBarWindowController: NSObject {
     private var pendingHideDeadline: Task<Void, Never>?
     /// Testable read-only view of `pendingHide`.
     var isHidingAfterFullScreen: Bool { pendingHide != nil }
+    /// True while a background alert has the window on screen without
+    /// focus (`revealIfHidden(.withoutFocus)`). Cleared once the window is
+    /// the user's again: it becomes key, is restored, or is hidden.
+    private(set) var isShownWithoutFocus = false
 
     /// Supplies the state-aware copy for the first-close explanation. Wired
     /// by the app delegate to the menu model; weak to avoid a cycle.
@@ -122,6 +126,7 @@ final class MenuBarWindowController: NSObject {
         removeObservers()
         clearPendingHide()
         fullScreenTransition = nil
+        isShownWithoutFocus = false
         proxy = nil
         mainWindow = nil
         noticeInFlight = false
@@ -140,6 +145,7 @@ final class MenuBarWindowController: NSObject {
         guard let window = mainWindow else { return false }
         // Reopened while a close was still waiting on full screen: keep it up.
         clearPendingHide()
+        isShownWithoutFocus = false
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }
@@ -148,13 +154,37 @@ final class MenuBarWindowController: NSObject {
         return true
     }
 
-    /// Reveal only when the window is not already usable. Background errors
-    /// and permission alerts must be reachable without stealing focus from a
-    /// visible window the user is already using.
-    func revealIfHidden() {
+    /// Bring the window back for blocking UI that came up while it was not
+    /// usable (hidden or minimized). A window the user can already see is
+    /// left alone, so nothing takes focus from a window they are using.
+    ///
+    /// - `.activating` restores it as Open Mila does: key, in front, Mila
+    ///   active. It is for a prompt that follows the user's own action (a
+    ///   refused menu Start, the rename sheet after a Stop, an import): they
+    ///   are already dealing with Mila. A window a background alert put up
+    ///   without focus still counts as not usable here, so a prompt that
+    ///   comes after the alert gets the focus it needs.
+    /// - `.withoutFocus` orders it in front of other apps' windows
+    ///   (`orderFrontRegardless`) without activating Mila or making it key.
+    ///   It is for an alert Mila raised on its own, typically mid-recording
+    ///   with the user in a call: the alert is visible and keystrokes keep
+    ///   going to the app they are in. Clicking the window, the Dock icon or
+    ///   Open Mila then activates Mila as usual.
+    func revealIfHidden(_ mode: MenuBarRevealMode) {
         guard let window = mainWindow else { return }
-        guard !window.isVisible || window.isMiniaturized else { return }
-        restoreMainWindow()
+        let hidden = !window.isVisible || window.isMiniaturized
+        switch mode {
+        case .activating:
+            guard hidden || isShownWithoutFocus else { return }
+            restoreMainWindow()
+        case .withoutFocus:
+            guard hidden else { return }
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.orderFrontRegardless()
+            isShownWithoutFocus = true
+        }
     }
 
     // MARK: - Close interception
@@ -298,6 +328,7 @@ final class MenuBarWindowController: NSObject {
 
     private func orderOut(_ window: NSWindow) {
         window.orderOut(nil)
+        isShownWithoutFocus = false
         NotificationCenter.default.post(name: Self.didHideMainWindow, object: window)
     }
 
@@ -351,9 +382,13 @@ final class MenuBarWindowController: NSObject {
         removeObservers()
         let center = NotificationCenter.default
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didBecomeMainNotification] {
+            let becameKey = name == NSWindow.didBecomeKeyNotification
             let token = center.addObserver(forName: name, object: window, queue: .main) { [weak self, weak window] _ in
                 Task { @MainActor in
                     guard let self, let window else { return }
+                    // Key means Mila is active with this window in front:
+                    // it is the user's again.
+                    if becameKey { self.isShownWithoutFocus = false }
                     self.reassertDelegate(on: window)
                 }
             }

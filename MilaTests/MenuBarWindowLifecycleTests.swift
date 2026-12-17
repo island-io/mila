@@ -9,6 +9,9 @@ final class MenuBarWindowLifecycleTests: XCTestCase {
     private var defaults: UserDefaults!
     private var presentations: [MenuBarFirstCloseNotice] = []
     private var pendingAcknowledgement: (() -> Void)?
+    /// Calls to the injected activate, which stands in for
+    /// `NSApp.activate(ignoringOtherApps:)`.
+    private var activateCalls = 0
 
     override func setUp() async throws {
         try await super.setUp()
@@ -16,6 +19,7 @@ final class MenuBarWindowLifecycleTests: XCTestCase {
         defaults = UserDefaults(suiteName: suiteName)!
         presentations = []
         pendingAcknowledgement = nil
+        activateCalls = 0
     }
 
     override func tearDown() async throws {
@@ -50,7 +54,7 @@ final class MenuBarWindowLifecycleTests: XCTestCase {
                     self.pendingAcknowledgement = { completion(true) }
                 }
             },
-            activate: {}
+            activate: { self.activateCalls += 1 }
         )
         controller.statusProvider = { status }
         return controller
@@ -279,13 +283,114 @@ final class MenuBarWindowLifecycleTests: XCTestCase {
         window.orderFront(nil)
 
         // Visible: no focus theft.
-        controller.revealIfHidden()
+        controller.revealIfHidden(.activating)
         XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(activateCalls, 0)
 
         window.performClose(nil)
         XCTAssertFalse(window.isVisible)
-        controller.revealIfHidden()
+        controller.revealIfHidden(.activating)
         XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(activateCalls, 1, "A prompt the user's action raised takes focus")
+    }
+
+    // MARK: - Revealing for an alert Mila raised on its own
+
+    func test_background_alert_shows_a_hidden_window_without_activating() {
+        let controller = makeController()
+        let window = makeWindow()
+        controller.attach(window: window)
+        window.orderFront(nil)
+        window.performClose(nil)
+        XCTAssertFalse(window.isVisible)
+
+        controller.revealIfHidden(.withoutFocus)
+        XCTAssertTrue(window.isVisible, "The alert must be on screen")
+        XCTAssertFalse(window.isKeyWindow, "Keystrokes stay with the app the user is in")
+        XCTAssertEqual(activateCalls, 0, "No focus taken for an error Mila raised on its own")
+        XCTAssertTrue(controller.isShownWithoutFocus)
+
+        controller.revealIfHidden(.withoutFocus)
+        XCTAssertEqual(activateCalls, 0)
+
+        // Closing it again is an ordinary close.
+        window.performClose(nil)
+        XCTAssertFalse(window.isVisible)
+        XCTAssertFalse(controller.isShownWithoutFocus)
+    }
+
+    func test_background_alert_leaves_a_visible_window_alone() {
+        let controller = makeController()
+        let window = makeWindow()
+        controller.attach(window: window)
+        window.orderFront(nil)
+
+        controller.revealIfHidden(.withoutFocus)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertFalse(controller.isShownWithoutFocus)
+        XCTAssertEqual(activateCalls, 0)
+    }
+
+    func test_background_alert_brings_back_a_minimized_window_without_activating() async {
+        let controller = makeController()
+        let window = makeWindow()
+        controller.attach(window: window)
+        window.orderFront(nil)
+        window.miniaturize(nil)
+        await waitUntil { window.isMiniaturized }
+
+        controller.revealIfHidden(.withoutFocus)
+        await waitUntil { !window.isMiniaturized && window.isVisible }
+        XCTAssertEqual(activateCalls, 0)
+        XCTAssertTrue(controller.isShownWithoutFocus)
+    }
+
+    func test_prompt_after_a_background_alert_still_takes_focus() {
+        let controller = makeController()
+        let window = makeWindow()
+        controller.attach(window: window)
+        window.orderFront(nil)
+        window.performClose(nil)
+        controller.revealIfHidden(.withoutFocus)
+        XCTAssertEqual(activateCalls, 0)
+
+        // Visible, but not yet the user's: a prompt that follows their
+        // action (a refused menu Start) must still reach them.
+        controller.revealIfHidden(.activating)
+        XCTAssertEqual(activateCalls, 1)
+        XCTAssertFalse(controller.isShownWithoutFocus)
+
+        // From here it is an ordinary visible window again.
+        controller.revealIfHidden(.activating)
+        XCTAssertEqual(activateCalls, 1)
+    }
+
+    func test_open_mila_after_a_background_alert_activates_as_usual() {
+        let controller = makeController()
+        let window = makeWindow()
+        controller.attach(window: window)
+        window.orderFront(nil)
+        window.performClose(nil)
+        controller.revealIfHidden(.withoutFocus)
+
+        XCTAssertTrue(controller.restoreMainWindow())
+        XCTAssertEqual(activateCalls, 1)
+        XCTAssertFalse(controller.isShownWithoutFocus)
+    }
+
+    func test_window_becoming_key_makes_it_the_users_again() async {
+        let controller = makeController()
+        let window = makeWindow()
+        controller.attach(window: window)
+        window.orderFront(nil)
+        window.performClose(nil)
+        controller.revealIfHidden(.withoutFocus)
+
+        // The user clicked into it.
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        await waitUntil { !controller.isShownWithoutFocus }
+        controller.revealIfHidden(.activating)
+        XCTAssertEqual(activateCalls, 0, "A visible window the user is in is left alone")
     }
 
     func test_dock_reopen_restores_the_resident_window_and_last_close_does_not_quit() {

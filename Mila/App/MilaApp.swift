@@ -2773,12 +2773,12 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
             menuBar?.currentStatus() ?? .ready
         }
         menuBarWindow.blockingStateProvider = {
-            Self.hasBlockingUIState(actions: actions,
-                                    transcription: transcription,
-                                    postRecording: postRecording,
-                                    shareImporter: shareImporter,
-                                    configImporter: configImporter,
-                                    store: store)
+            Self.blockingUIState(actions: actions,
+                                 transcription: transcription,
+                                 postRecording: postRecording,
+                                 shareImporter: shareImporter,
+                                 configImporter: configImporter,
+                                 store: store).isBlocking
         }
 
         let runtime = MenuBarController.Runtime(
@@ -2804,15 +2804,15 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                 actions.isRecording || actions.isStartingRecording
             },
             blockingState: {
-                Self.hasBlockingUIState(actions: actions,
-                                        transcription: transcription,
-                                        postRecording: postRecording,
-                                        shareImporter: shareImporter,
-                                        configImporter: configImporter,
-                                        store: store)
+                Self.blockingUIState(actions: actions,
+                                     transcription: transcription,
+                                     postRecording: postRecording,
+                                     shareImporter: shareImporter,
+                                     configImporter: configImporter,
+                                     store: store)
             },
-            revealIfHidden: { [weak self] in
-                self?.menuBarWindow.revealIfHidden()
+            revealIfHidden: { [weak self] mode in
+                self?.menuBarWindow.revealIfHidden(mode)
             },
             restoreMainWindow: { [weak self] in
                 self?.menuBarWindow.restoreMainWindow() ?? false
@@ -2875,6 +2875,16 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// reveals the resident window when one appears while it is hidden,
     /// leaving the original alerts/sheets/errors untouched.
     ///
+    /// Split by what raised it, because that decides whether the reveal may
+    /// take focus (`MenuBarPolicy.reveal(from:to:userIsActing:)`).
+    /// `transcription.lastError` is a background alert: a failed remote
+    /// server check seconds after Start, or "Live transcription failed",
+    /// sets it mid-recording with no user action, typically while the user
+    /// is in a call, so it shows the window without activating Mila. One
+    /// raised while a menu Start or Stop is still in flight (a refused
+    /// Start) counts as the user's and takes focus. Everything else here
+    /// follows something the user just did and keeps the activating reveal.
+    ///
     /// Only UI that waits for the user belongs here. `postRecording`'s
     /// activity banner is left out even when it is an error: `postStatus`
     /// clears it after 5 s, so revealing a hidden window for it stole focus
@@ -2888,14 +2898,13 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// the middle of whatever the user was doing (a call, typically). The
     /// value stays set until the user answers the sheet, so nothing is lost
     /// by waiting for them to open the window.
-    static func hasBlockingUIState(actions: QuickActionsController,
-                                   transcription: TranscriptionService,
-                                   postRecording: PostRecordingCoordinator,
-                                   shareImporter: RecordingShareImporter,
-                                   configImporter: MilaConfigImporter,
-                                   store: RecordingStore) -> Bool {
-        transcription.lastError != nil
-            || actions.microphonePermissionMissing
+    static func blockingUIState(actions: QuickActionsController,
+                                transcription: TranscriptionService,
+                                postRecording: PostRecordingCoordinator,
+                                shareImporter: RecordingShareImporter,
+                                configImporter: MilaConfigImporter,
+                                store: RecordingStore) -> MenuBarBlockingState {
+        let userPrompt = actions.microphonePermissionMissing
             || actions.screenRecordingPermissionMissing
             || actions.sleepInterruption != nil
             || actions.noSoundWarningShown
@@ -2906,6 +2915,8 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
             || shareImporter.errorMessage != nil
             || store.trimNotice != nil
             || actions.isAppPickerShown
+        return MenuBarBlockingState(userPrompt: userPrompt,
+                                    backgroundAlert: transcription.lastError != nil)
     }
 
     /// Subscribe to the events that affect a live recording:

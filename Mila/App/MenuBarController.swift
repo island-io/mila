@@ -18,10 +18,12 @@ final class MenuBarController: ObservableObject {
         /// True once an accepted start has actually claimed the job.
         var startBegan: @MainActor () -> Bool
         /// Any existing UI state that needs the main window on screen
-        /// (errors, permission alerts, rename/import sheets).
-        var blockingState: @MainActor () -> Bool
-        /// Reveals the resident main window only if it is hidden/minimized.
-        var revealIfHidden: @MainActor () -> Void
+        /// (errors, permission alerts, rename/import sheets), split by
+        /// whether the user's own action raised it.
+        var blockingState: @MainActor () -> MenuBarBlockingState
+        /// Reveals the resident main window only if it is hidden/minimized,
+        /// with or without taking focus.
+        var revealIfHidden: @MainActor (MenuBarRevealMode) -> Void
         /// Restores the registered main window; false when there is none.
         var restoreMainWindow: @MainActor () -> Bool
     }
@@ -50,7 +52,7 @@ final class MenuBarController: ObservableObject {
     /// Testable read-only view of the single-action guard. Kept out of the
     /// published surface so it never drives UI updates.
     var isPerformingAction: Bool { actionInFlight }
-    private var lastBlockingState = false
+    private var lastBlockingState = MenuBarBlockingState()
     private var hasRefreshed = false
 
     init(settingsDefaults: UserDefaults = .standard) {
@@ -99,6 +101,13 @@ final class MenuBarController: ObservableObject {
     /// `objectWillChange` even when the value is the same — which would
     /// redraw the status item each time.
     func refresh() {
+        refresh(userIsActing: actionInFlight)
+    }
+
+    /// `userIsActing`: one of the menu's own actions is in flight, so
+    /// blocking UI that comes up now is the result of the user's click
+    /// (see `MenuBarPolicy.reveal(from:to:userIsActing:)`).
+    private func refresh(userIsActing: Bool) {
         guard let runtime else {
             publish(status: .ready, canStart: false, canStop: false, sourceCaption: nil)
             return
@@ -116,8 +125,10 @@ final class MenuBarController: ObservableObject {
                 sourceCaption: MenuBarPolicy.sourceCaption(for: input))
 
         let blocking = runtime.blockingState()
-        if hasRefreshed && blocking && !lastBlockingState {
-            runtime.revealIfHidden()
+        if hasRefreshed,
+           let mode = MenuBarPolicy.reveal(from: lastBlockingState, to: blocking,
+                                           userIsActing: userIsActing) {
+            runtime.revealIfHidden(mode)
         }
         lastBlockingState = blocking
         hasRefreshed = true
@@ -176,8 +187,8 @@ final class MenuBarController: ObservableObject {
             // staring at a menu that silently did nothing. A permission/error
             // transition is revealed exactly once by `finishAction(_:)`'s
             // blocking-state refresh instead (never twice).
-            if !runtime.startBegan() && !runtime.blockingState() {
-                runtime.revealIfHidden()
+            if !runtime.startBegan() && !runtime.blockingState().isBlocking {
+                runtime.revealIfHidden(.activating)
             }
         }
     }
@@ -196,13 +207,16 @@ final class MenuBarController: ObservableObject {
     }
 
     private func finishAction(_ action: Int) {
+        // Blocking UI the action raised is still the user's doing in this
+        // last refresh, though the guard is released first.
+        let wasActing = action == actionGeneration && actionInFlight
         // A Stop that already handed the guard back finishes after its drain;
         // by then a newer action may own the guard.
         if action == actionGeneration {
             actionInFlight = false
             stopAwaitingHandBack = false
         }
-        refresh()
+        refresh(userIsActing: wasActing)
     }
 
     private func currentInput(_ runtime: Runtime) -> MenuBarStatusInput {
