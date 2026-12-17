@@ -125,4 +125,5 @@ jobs:
           swift run -c release whisper-e2e \
             --model ~/.cache/whisper-models/ggml-tiny.bin \
             --fixtures Fixtures \
-            --max-wer 0.3
+            --max-wer 0.3 \
+            --vad-model ../../Mila/Resources/ggml-silero-v5.1.2.bin

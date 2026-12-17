@@ -887,6 +887,7 @@ private struct ModelsSettingsTab: View {
     @EnvironmentObject private var manager: ModelManager
     @EnvironmentObject private var transcription: TranscriptionService
     @EnvironmentObject private var remote: RemoteTranscriptionSettings
+    @EnvironmentObject private var speechChunking: SpeechChunkingSettings
 
     var body: some View {
         ScrollView {
@@ -942,6 +943,14 @@ private struct ModelsSettingsTab: View {
                     ModelRow(model: model)
                 }
             }
+
+            // #465: whisper loops and invents text over long pauses.
+            Toggle("Skip silence in long recordings", isOn: $speechChunking.isOn)
+                .accessibilityIdentifier("models.speechChunking.toggle")
+            Text("Cuts a recording at its pauses and transcribes only the speech, which avoids repeated or invented text in long silences. Experimental: it can skip very quiet speech, such as a faint voice far from the microphone in a meeting, and it has not been checked with the Hebrew model. If words go missing, turn it off and transcribe again.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             // Failed downloads used to only leave an os_log line — the
             // progress bar vanished with zero explanation of whether the
