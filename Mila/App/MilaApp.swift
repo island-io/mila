@@ -1166,7 +1166,7 @@ struct MilaApp: App {
                     #if DEBUG
                     seedUITestTranscriptIfRequested()
                     #endif
-                    await wireLiveAIPipeline()
+                    startLivePipelineWiringOnce()
                 }
                 .task { await injectFixtureWavIfRequested() }
                 .task { await runFinalizeRegressionIfRequested() }
@@ -1815,9 +1815,37 @@ struct MilaApp: App {
         return (samples, Double(sampleRate))
     }
 
+    /// Start `wireLiveAIPipeline` exactly once, for the life of the app.
+    ///
+    /// It used to run as the main window's own `.task`, which SwiftUI cancels
+    /// when that window closes — and Mila keeps running and recording with its
+    /// window closed (menu bar, hotkey, meeting prompt). With the observer gone
+    /// nothing armed the live transcriber for the next recording, while
+    /// `session.onLiveSamples` could still point at it: the next windowless
+    /// meeting was saved from whatever the transcriber held — in builds before
+    /// #317 an earlier meeting's whole transcript, copied into every later
+    /// recording until relaunch; since then at most the last ~30 s of the
+    /// buffer, saved as final. Reopening the window started a SECOND copy whose
+    /// first `.recording` event called `transcriber.start()` mid-recording and
+    /// wiped the live transcript so far, and every extra window added another.
+    ///
+    /// So the window's `.task` only kicks it off; the loop runs in an
+    /// unstructured task the delegate holds, which a closing window does not
+    /// cancel and a reopening one does not duplicate.
+    @MainActor
+    private func startLivePipelineWiringOnce() {
+        guard appDelegate.livePipelineWiring == nil else { return }
+        appDelegate.livePipelineWiring = Task { @MainActor in
+            await wireLiveAIPipeline()
+        }
+    }
+
     /// MilaApp is a struct so we can't `[weak self]` here — but every
     /// dependency is a `@StateObject` (reference type), which is what
     /// the closures actually need. Captured directly by reference.
+    ///
+    /// Runs for the life of the app — start it only through
+    /// `startLivePipelineWiringOnce()`.
     @MainActor
     private func wireLiveAIPipeline() async {
         let transcriber = liveTranscriber
@@ -2642,6 +2670,9 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     private var didShutDown = false
     private var screenLockObserversInstalled = false
     private var windowChromeObserversInstalled = false
+    /// The live-pipeline observer (`MilaApp.wireLiveAIPipeline`), held here so
+    /// it lives as long as the app. See `MilaApp.startLivePipelineWiringOnce`.
+    var livePipelineWiring: Task<Void, Never>?
     /// `.milaconfig` / `.milashare` URLs delivered by a cold launch
     /// (double-click while Mila was not running) before `wireDelegate()`
     /// connected the importers. Drained by `flushBufferedOpens()`.

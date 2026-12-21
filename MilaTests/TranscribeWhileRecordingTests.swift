@@ -316,6 +316,69 @@ final class TranscribeWhileRecordingTests: XCTestCase {
                        "the live-off recording must be transcribed from its own audio")
     }
 
+    /// `wasStartedSinceReset` is what tells Stop whether the live transcript
+    /// belongs to the recording that is ending: set only by `start()`, cleared
+    /// by `reset()` (and so by every record start), and kept through `stop()`,
+    /// because Stop reads it after the capture has stopped.
+    func test_wasStartedSinceReset_follows_start_and_reset_but_not_stop() {
+        XCTAssertFalse(transcriber.wasStartedSinceReset, "a fresh transcriber was never armed")
+        transcriber.start(language: "en")
+        XCTAssertTrue(transcriber.wasStartedSinceReset)
+        _ = transcriber.stop()
+        XCTAssertTrue(transcriber.wasStartedSinceReset,
+                      "stop() must keep it: stopRecording reads it after the capture stopped")
+        transcriber.reset()
+        XCTAssertFalse(transcriber.wasStartedSinceReset)
+    }
+
+    /// Live transcription ON, but nothing armed the transcriber for this
+    /// recording — the live wiring was not running. That is what happened
+    /// while the wiring lived on the main window's `.task`: closing the
+    /// window cancelled it, Mila kept recording from the menu bar, and
+    /// `session.onLiveSamples` still fed the (now detector-less) transcriber's
+    /// buffer. Stop's drain then ran `runOnce()` over that buffer and saved the
+    /// result as the recording's FINAL transcript — at most the last
+    /// `windowSeconds` of a whole meeting, with the batch pass skipped. In
+    /// builds before the record-start reset it was the previous meeting's
+    /// entire transcript, copied into every later recording until relaunch.
+    ///
+    /// An unarmed transcriber's contents must never be saved: the recording
+    /// goes to the batch pass and is transcribed from its own audio.
+    func test_a_recording_the_live_wiring_never_armed_is_batch_transcribed() async throws {
+        // Recording 1: live, armed by the wiring as usual.
+        try await startFakeRecording(named: "FirstMeeting")
+        await stub.setDefaultCanned([TranscriptSegment(start: 0, end: 1, text: Self.firstMeetingLine)])
+        transcriber.start(language: "en")
+        transcriber.ingest(ArraySlice(Array(repeating: Float(0.3), count: 32_000)))
+        await transcriber.transcribeNow()
+        await controller.stopRecording()
+        await controller.awaitFinalizeTails()
+        await service.waitForIdle()
+        let first = try XCTUnwrap(store.recordings.first)
+        XCTAssertEqual(first.fullText, Self.firstMeetingLine, "precondition: recording 1 saved its live transcript")
+        XCTAssertNil(first.modelName, "precondition: a live-authoritative row never runs the batch pass")
+
+        // Recording 2: live transcription still ON, but no `start()` — the
+        // wiring is gone. A stale `onLiveSamples` keeps feeding the buffer.
+        await stub.setDefaultCanned([TranscriptSegment(start: 0, end: 1, text: Self.secondMeetingLine)])
+        let secondURL = try await startFakeRecording(named: "SecondMeeting")
+        XCTAssertTrue(controller.recordingRunsLivePipeline, "precondition: live transcription is on")
+        XCTAssertFalse(transcriber.wasStartedSinceReset, "precondition: nothing armed the transcriber")
+        transcriber.ingest(ArraySlice(Array(repeating: Float(0.3), count: 32_000)))
+        await controller.stopRecording()
+        await controller.awaitFinalizeTails()
+        await service.waitForIdle()
+
+        let second = try XCTUnwrap(store.recordings.first {
+            $0.audioFileName == secondURL.lastPathComponent
+        })
+        XCTAssertNotNil(second.modelName,
+                        "the unarmed transcriber's contents were saved as final; the batch pass never ran")
+        XCTAssertEqual(second.status, .completed)
+        XCTAssertEqual(second.fullText, Self.secondMeetingLine,
+                       "the recording must be transcribed by the batch pass, from its own audio")
+    }
+
     // MARK: - Helpers
 
     @discardableResult
