@@ -287,6 +287,21 @@ final class PostRecordingCoordinator: ObservableObject {
         trackLLM(task, for: id)
     }
 
+    /// Await the background auto-title job for `recordingID`, if one is
+    /// running, and say whether there was one. When it returns, the title it
+    /// produced (if any) is on the row.
+    ///
+    /// Asked, bounded, by the summary of a recording whose prompt uses
+    /// `{{TITLE}}` (`RecordingSummarizer.awaitAutomaticUpdates`): the title
+    /// this job writes would otherwise arrive while that summary's call is
+    /// out, make the run stale and cost a second call.
+    func awaitAutoTitle(for recordingID: UUID) async -> Bool {
+        guard autoSuggestingIDs.contains(recordingID),
+              let task = llmTasks[recordingID] else { return false }
+        await task.value
+        return true
+    }
+
     /// Apply a background suggestion to the stored recording, but never
     /// clobber a title the user chose themselves — if the recording's title
     /// has diverged from the baseline default, the user (or a manual Suggest)
