@@ -1720,12 +1720,17 @@ final class RecordingStore: ObservableObject {
         let target: String? = trimmed.map { input in
             folders.first { $0.caseInsensitiveCompare(input) == .orderedSame } ?? input
         }
+        // Edited as a local copy and published once: changing a `@Published`
+        // array in place copies all of it and publishes once per row, which
+        // is quadratic for a select-all on a large library.
+        var updated = recordings
         var count = 0
-        for idx in recordings.indices where ids.contains(recordings[idx].id) && !recordings[idx].isTrashed {
-            recordings[idx].folder = target
+        for idx in updated.indices where ids.contains(updated[idx].id) && !updated[idx].isTrashed {
+            updated[idx].folder = target
             count += 1
         }
         guard count > 0 else { return 0 }
+        recordings = updated
         if let target, !folders.contains(target) {
             folders.append(target)
             folders.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
@@ -1904,24 +1909,32 @@ final class RecordingStore: ObservableObject {
     @discardableResult
     func softDelete(ids: Set<UUID>) -> Int {
         let now = Date()
+        // A local copy, published once — see `assign(ids:toFolder:)`.
+        var updated = recordings
         var count = 0
-        for idx in recordings.indices where ids.contains(recordings[idx].id) && !recordings[idx].isTrashed {
-            recordings[idx].deletedAt = now
+        for idx in updated.indices where ids.contains(updated[idx].id) && !updated[idx].isTrashed {
+            updated[idx].deletedAt = now
             count += 1
         }
-        if count > 0 { persistNow() }
+        guard count > 0 else { return 0 }
+        recordings = updated
+        persistNow()
         return count
     }
 
     /// Bulk restore from "Recently Deleted". Returns how many were restored.
     @discardableResult
     func restore(ids: Set<UUID>) -> Int {
+        // A local copy, published once — see `assign(ids:toFolder:)`.
+        var updated = recordings
         var count = 0
-        for idx in recordings.indices where ids.contains(recordings[idx].id) && recordings[idx].isTrashed {
-            recordings[idx].deletedAt = nil
+        for idx in updated.indices where ids.contains(updated[idx].id) && updated[idx].isTrashed {
+            updated[idx].deletedAt = nil
             count += 1
         }
-        if count > 0 { persist() }
+        guard count > 0 else { return 0 }
+        recordings = updated
+        persist()
         return count
     }
 
