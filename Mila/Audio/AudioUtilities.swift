@@ -132,6 +132,19 @@ enum AudioConvert {
                            chunkSeconds: chunkSeconds, isCancelled: isCancelled)
     }
 
+    /// The batch pass's load: the samples and their peak level. Nonisolated
+    /// and async, so it runs off the caller's actor. Not `Task.detached`: a
+    /// task keeps its result, a second reference to the samples, and
+    /// Whisper's in-place gain would then copy the whole recording (#403).
+    static func loadForTranscription(url: URL,
+                                     isCancelled: @escaping @Sendable () -> Bool) async throws
+        -> (samples: [Float], peak: Float) {
+        let samples = try loadAsWhisperSamples(url: url, isCancelled: isCancelled)
+        // Allocation-free: `map { abs }.max()` copied the whole array.
+        let peak = WhisperEngine.peakMagnitude(samples)
+        return (samples, peak)
+    }
+
     /// Decode `count` frames from `file`'s current position into one array,
     /// reserved in advance, so loading costs that array and one chunk.
     private static func samples(from file: AVAudioFile, count: AVAudioFramePosition,
