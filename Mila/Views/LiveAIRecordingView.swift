@@ -44,7 +44,7 @@ struct LiveAIRecordingView: View {
             // but the recording carries on, and the live transcript catches
             // up once the connection is back (#355). This used to be the
             // modal "Transcription error" alert. Off the Home screen the
-            // floating recording chip carries the same state
+            // toolbar recording chip carries the same state
             // (`ConnectionDropIndicator`). Not during the hand-over below:
             // until then the transcriber is still the previous meeting's.
             if transcriber.isConnectionInterrupted, !actions.isAwaitingLivePipeline {
@@ -832,11 +832,11 @@ private struct RecordingElapsedLabel: View {
 /// larger views (which the session's high-frequency level updates would
 /// otherwise churn). Pausing drops all audio until resume, so nothing said
 /// during the pause is recorded. Used by the Live AI header, Home, and the
-/// floating recording chip.
+/// toolbar recording chip.
 struct RecordingPauseButton: View {
     @EnvironmentObject private var actions: QuickActionsController
     @EnvironmentObject private var session: RecordingSession
-    /// Icon-only rendering for the compact floating chip; labeled pill
+    /// Icon-only rendering for the compact toolbar chip; labeled pill
     /// everywhere else.
     var compact: Bool = false
     /// Hero sizing, for the Home screen where this sits directly under the
