@@ -1,7 +1,10 @@
 import Foundation
 import AVFoundation
 import Accelerate
+import OSLog
 import TranscriptionCore
+
+private let audioConvertLog = Logger(subsystem: "io.island.whisper.IslandWhisper", category: "AudioConvert")
 
 extension WhisperAudioFormat {
     static var pcmFloat32: AVAudioFormat {
@@ -117,12 +120,152 @@ enum AudioConvert {
         } ?? []
     }
 
+    /// How much audio is read, and converted, at a time.
+    static let chunkSeconds: TimeInterval = 30
+
     /// Read a wav/aiff/m4a file and convert all of its samples to Whisper format.
-    static func loadAsWhisperSamples(url: URL) throws -> [Float] {
+    static func loadAsWhisperSamples(url: URL,
+                                     chunkSeconds: TimeInterval = chunkSeconds,
+                                     isCancelled: @escaping () -> Bool = { false }) throws -> [Float] {
         let file = try AVAudioFile(forReading: url)
-        guard let inputBuffer = try readFrames(from: file, count: file.length) else { return [] }
-        let converted = try toWhisperFormat(inputBuffer)
-        return samples(from: converted)
+        return try samples(from: file, count: file.length,
+                           chunkSeconds: chunkSeconds, isCancelled: isCancelled)
+    }
+
+    /// Decode `count` frames from `file`'s current position into one array,
+    /// reserved in advance, so loading costs that array and one chunk.
+    private static func samples(from file: AVAudioFile, count: AVAudioFramePosition,
+                                chunkSeconds: TimeInterval,
+                                isCancelled: @escaping () -> Bool) throws -> [Float] {
+        var result: [Float] = []
+        let expected = Double(count) * WhisperAudioFormat.sampleRate / file.processingFormat.sampleRate
+        // Room for the resampler's rounding. Capped: a damaged header can
+        // claim any length.
+        result.reserveCapacity(Int(min(max(0, expected.rounded(.up)) + 1024, Double(UInt32.max))))
+        try forEachWhisperChunk(in: file, count: count,
+                                chunkSeconds: chunkSeconds, isCancelled: isCancelled) { chunk in
+            _ = withFloatChannel(from: chunk) { data, frames, _ in
+                result.append(contentsOf: UnsafeBufferPointer(start: data, count: frames))
+            }
+        }
+        return result
+    }
+
+    /// Hand `body` the next `count` frames of `file` in Whisper format, a
+    /// chunk at a time. The buffer is only valid during the call.
+    static func forEachWhisperChunk(in file: AVAudioFile, count: AVAudioFramePosition,
+                                    chunkSeconds: TimeInterval = chunkSeconds,
+                                    isCancelled: @escaping () -> Bool = { false },
+                                    body: (AVAudioPCMBuffer) throws -> Void) throws {
+        let chunkFrames = AVAudioFrameCount(max(1, chunkSeconds * file.processingFormat.sampleRate))
+        try forEachWhisperChunk(count: count, format: file.processingFormat, chunkFrames: chunkFrames,
+                                atEnd: { file.framePosition >= file.length },
+                                read: { try file.read(into: $0, frameCount: $1) },
+                                isCancelled: isCancelled, body: body)
+    }
+
+    /// The loop behind `forEachWhisperChunk(in:)`, over any `read`.
+    ///
+    /// One converter serves every chunk and is flushed at the end: a new one
+    /// per chunk would restart the resampling filter at each edge, and an
+    /// unflushed one loses the last samples.
+    ///
+    /// A read that fails is thrown, because carrying on would cut the
+    /// recording short without a word. The exception is a failure with less
+    /// than a second left, after something was read: that keeps the audio.
+    static func forEachWhisperChunk(count: AVAudioFramePosition,
+                                    format: AVAudioFormat,
+                                    chunkFrames: AVAudioFrameCount,
+                                    atEnd: @escaping () -> Bool,
+                                    read: @escaping (AVAudioPCMBuffer, AVAudioFrameCount) throws -> Void,
+                                    isCancelled: @escaping () -> Bool = { false },
+                                    body: (AVAudioPCMBuffer) throws -> Void) throws {
+        guard count > 0, chunkFrames > 0 else { return }
+        var consumed: AVAudioFramePosition = 0
+        var finished = false
+
+        /// The next chunk as read from the file, or nil when there is no more.
+        func nextInput() throws -> AVAudioPCMBuffer? {
+            guard !finished, consumed < count else { return nil }
+            if isCancelled() { throw CancellationError() }
+            var failure: Error?
+            var buffer: AVAudioPCMBuffer?
+            do {
+                buffer = try readFrames(count: min(AVAudioFramePosition(chunkFrames), count - consumed),
+                                        format: format, atEnd: atEnd, read: read,
+                                        laterReadFailed: { failure = $0 })
+            } catch {
+                failure = error
+            }
+            let got = AVAudioFramePosition(buffer?.frameLength ?? 0)
+            consumed += got
+            if let failure {
+                finished = true
+                let missing = count - consumed
+                guard consumed > 0, Double(missing) < format.sampleRate else { throw failure }
+                let ns = failure as NSError
+                audioConvertLog.error("""
+                    read failed with \(missing, privacy: .public) frames left, keeping the audio \
+                    [\(ns.domain, privacy: .public) \(ns.code, privacy: .public)]
+                    """)
+            }
+            if got == 0 {
+                finished = true
+                return nil
+            }
+            return buffer
+        }
+
+        let target = WhisperAudioFormat.pcmFloat32
+        if format.sampleRate == target.sampleRate &&
+            format.channelCount == target.channelCount &&
+            format.commonFormat == .pcmFormatFloat32 {
+            var more = true
+            while more {
+                try autoreleasepool {
+                    guard let chunk = try nextInput() else { more = false; return }
+                    try body(chunk)
+                }
+            }
+            return
+        }
+
+        guard let converter = AVAudioConverter(from: format, to: target) else {
+            throw NSError(domain: "AudioConvert", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Unable to create AVAudioConverter."])
+        }
+        let capacity = Double(chunkFrames) * target.sampleRate / format.sampleRate + 1024
+        guard let output = AVAudioPCMBuffer(pcmFormat: target,
+                                            frameCapacity: AVAudioFrameCount(capacity)) else {
+            throw NSError(domain: "AudioConvert", code: 2)
+        }
+        var inputFailure: Error?
+        var done = false
+        while !done {
+            try autoreleasepool {
+                var error: NSError?
+                let status = converter.convert(to: output, error: &error) { _, statusPointer in
+                    do {
+                        if let chunk = try nextInput() {
+                            statusPointer.pointee = .haveData
+                            return chunk
+                        }
+                    } catch {
+                        inputFailure = error
+                    }
+                    statusPointer.pointee = .endOfStream
+                    return nil
+                }
+                if let inputFailure { throw inputFailure }
+                if let error { throw error }
+                if status == .error {
+                    throw NSError(domain: "AudioConvert", code: 3,
+                                  userInfo: [NSLocalizedDescriptionKey: "Converter returned error."])
+                }
+                if output.frameLength > 0 { try body(output) }
+                done = status == .endOfStream || output.frameLength == 0
+            }
+        }
     }
 
     /// Read `count` frames from `file`'s current position into one buffer,
@@ -150,11 +293,13 @@ enum AudioConvert {
     /// since `read` throws on an attempt past the end of the file. The first
     /// read's error is thrown; a LATER read's is not — those reads only add
     /// to what the first one returned, so a failed one leaves exactly what a
-    /// single read returned before #376.
+    /// single read returned before #376. `laterReadFailed` hears of it, for a
+    /// caller that has more of the file to read.
     static func readFrames(count: AVAudioFramePosition,
                            format: AVAudioFormat,
                            atEnd: () -> Bool,
-                           read: (AVAudioPCMBuffer, AVAudioFrameCount) throws -> Void) throws -> AVAudioPCMBuffer? {
+                           read: (AVAudioPCMBuffer, AVAudioFrameCount) throws -> Void,
+                           laterReadFailed: (Error) -> Void = { _ in }) throws -> AVAudioPCMBuffer? {
         guard count > 0, let total = AVAudioFrameCount(exactly: count),
               let whole = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: total) else {
             return nil
@@ -170,6 +315,7 @@ enum AudioConvert {
             do {
                 try read(chunk, missing)
             } catch {
+                laterReadFailed(error)
                 break
             }
             let got = min(chunk.frameLength, missing)
@@ -194,7 +340,8 @@ enum AudioConvert {
     /// them to Whisper format, without decoding the rest of the recording.
     /// Used to re-transcribe the spans the live path missed (#355). Clamped
     /// to the file; an empty range returns `[]`.
-    static func loadAsWhisperSamples(url: URL, from start: TimeInterval, to end: TimeInterval) throws -> [Float] {
+    static func loadAsWhisperSamples(url: URL, from start: TimeInterval, to end: TimeInterval,
+                                     chunkSeconds: TimeInterval = chunkSeconds) throws -> [Float] {
         // A NaN or infinite bound would trap in the frame-count conversion.
         guard start.isFinite, end.isFinite, end > start else { return [] }
         let file = try AVAudioFile(forReading: url)
@@ -206,9 +353,8 @@ enum AudioConvert {
         let endFrame = AVAudioFramePosition(min(length, max(0, end * rate).rounded(.up)))
         guard endFrame > startFrame else { return [] }
         file.framePosition = startFrame
-        guard let inputBuffer = try readFrames(from: file, count: endFrame - startFrame) else { return [] }
-        let converted = try toWhisperFormat(inputBuffer)
-        return samples(from: converted)
+        return try samples(from: file, count: endFrame - startFrame,
+                           chunkSeconds: chunkSeconds, isCancelled: { false })
     }
 
     /// Write 16 kHz mono float32 samples as an IEEE-float WAV. Used to
