@@ -483,6 +483,10 @@ final class RecordingStore: ObservableObject {
         recordingsDirectory.appendingPathComponent(recording.subtitleFileName)
     }
 
+    /// Names every audio file Mila creates in the recordings folder. The
+    /// `<UTC stamp>-<6 hex>` ending is also how Mila recognises its own files
+    /// there: change it only together with `isMintedAudioFileName`, which must
+    /// keep accepting the old shape.
     func freshAudioURL(suggestedName: String? = nil) -> URL {
         let stamp = ISO8601DateFormatter().string(from: Date())
             .replacingOccurrences(of: ":", with: "-")
@@ -490,6 +494,17 @@ final class RecordingStore: ObservableObject {
         let base = (suggestedName?.isEmpty == false ? suggestedName! : "Recording")
             + " " + stamp + "-" + suffix
         return recordingsDirectory.appendingPathComponent(base + ".wav")
+    }
+
+    /// Whether `name` (one extension, any type) ends the way `freshAudioURL`
+    /// ends a name, i.e. Mila created the file. The recordings folder can be
+    /// one the user already keeps other files in, so anything that adopts or
+    /// deletes a file no recording points at has to ask this first (#474).
+    nonisolated static func isMintedAudioFileName(_ name: String) -> Bool {
+        (name as NSString).deletingPathExtension.range(
+            of: #" [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z-[0-9A-F]{6}\z"#,
+            options: .regularExpression
+        ) != nil
     }
 
     /// Written before returning, unlike an edit (#406). A crash before a
@@ -2411,6 +2426,12 @@ final class RecordingStore: ObservableObject {
     /// for transcription. Returns the list of newly-added recordings so
     /// the caller can decide whether to re-persist.
     ///
+    /// Only files Mila named (`isMintedAudioFileName`) or a dropped row names
+    /// are taken. A recovered row is transcribed, then compressed, which
+    /// deletes its WAV, or auto-dropped when short and silent, which deletes
+    /// it too. Another program's `.wav` in a folder the user chose must never
+    /// enter that path (#474).
+    ///
     /// An orphan can also be the audio of a `recordings.json` row that failed
     /// to decode (`salvaged`, keyed by audio file name). That changes four
     /// things:
@@ -2457,8 +2478,10 @@ final class RecordingStore: ObservableObject {
         func isRecoverable(_ url: URL) -> Bool {
             let name = url.lastPathComponent
             let ext = url.pathExtension.lowercased()
-            guard ext == "wav" || (salvaged[name] != nil && AudioTrimmer.supportedExtensions.contains(ext))
-            else { return false }
+            let isOurs = salvaged[name] != nil
+                ? ext == "wav" || AudioTrimmer.supportedExtensions.contains(ext)
+                : ext == "wav" && Self.isMintedAudioFileName(name)
+            guard isOurs else { return false }
             return !referenced.contains(name) && audioSize(url) != nil
         }
         func baseName(_ name: String) -> String { (name as NSString).deletingPathExtension }

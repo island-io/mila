@@ -729,12 +729,15 @@ final class RecordingShareImporter: ObservableObject {
     }
 
     /// Remove `*.partial` left by a crash between the audio copy and the
-    /// store write. They were never referenced by `recordings.json`.
+    /// store write. They were never referenced by `recordings.json`. Only
+    /// names `freshDestination` can produce: the folder may hold another
+    /// program's unfinished `.partial` download (#474).
     private func sweepPartialFiles() {
         guard let names = try? fileManager.contentsOfDirectory(atPath: store.recordingsDirectory.path) else {
             return
         }
-        for name in names where (name as NSString).pathExtension == Self.partialSuffix {
+        for name in names where (name as NSString).pathExtension == Self.partialSuffix
+            && RecordingStore.isMintedAudioFileName((name as NSString).deletingPathExtension) {
             try? fileManager.removeItem(at: store.recordingsDirectory.appendingPathComponent(name))
         }
     }
