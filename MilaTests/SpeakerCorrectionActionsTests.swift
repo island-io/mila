@@ -545,6 +545,34 @@ final class SpeakerCorrectionActionsTests: XCTestCase {
                       "a re-diarize must never create a voice profile")
     }
 
+    /// The live diarizer timed out after three lines, so the rest have no live
+    /// label. Bob's only labelled line is a short one the live pass attached to
+    /// Alice; it must not put her name on everything he said afterwards, nor
+    /// cost her profile this recording's observation.
+    func test_after_a_timeout_a_stray_live_label_does_not_name_another_speaker() {
+        let voice: [Float] = [1, 0, 0, 0]
+        let w = makeWorld(segments: [segment("SPEAKER_00", 0, "one"),
+                                     segment("SPEAKER_00", 2, "two"),
+                                     segment("SPEAKER_00", 4, "mm-hm"),
+                                     segment(nil, 6, "four"),
+                                     segment(nil, 8, "five")],
+                          snapshotEntries: [("SPEAKER_00", voice, 1)])
+        w.store.setSpeakerName("Alice", forSpeaker: "SPEAKER_00", recordingID: w.recordingID)
+
+        let controller = makeController(for: w)
+        let before = row(w).segments
+        controller.applyRediarizedSpeakers(
+            rekeyed(before, to: ["SPEAKER_01", "SPEAKER_01", "SPEAKER_00", "SPEAKER_00", "SPEAKER_00"]),
+            replacing: before,
+            recordingID: w.recordingID,
+            liveLabelsArePartial: true)
+
+        XCTAssertEqual(row(w).speakerNames, ["SPEAKER_01": "Alice"])
+        XCTAssertNotNil(w.snapshots.observation(forSpeaker: "SPEAKER_01", in: w.recordingID))
+        XCTAssertNil(w.snapshots.observation(forSpeaker: "SPEAKER_00", in: w.recordingID))
+        XCTAssertEqual(w.profiles.profile(named: "Alice")?.sampleCount, 1)
+    }
+
     /// The recording was hard-deleted while the pass ran. Nothing is written
     /// and — the part that matters — nothing is subtracted from a profile for
     /// a change that never landed.

@@ -168,8 +168,30 @@ final class LiveSpeakerDiarizer: ObservableObject {
     private var stdoutTask: Task<Void, Never>?
     /// Pending one-shot response continuations. Each `embed` command
     /// resolves the next one — daemon protocol is strictly request /
-    /// response so first-in-first-out.
-    private var pending: [CheckedContinuation<EmbedResponse, Never>] = []
+    /// response so first-in-first-out. The id lets a request's time limit
+    /// tell whether it is still the one waiting.
+    private var pending: [(id: Int, continuation: CheckedContinuation<EmbedResponse, Never>)] = []
+    private var nextRequestID = 0
+
+    // A daemon that is alive but stuck (inside a Metal call, say) never
+    // answers, and Stop waits for the queue behind it. All three limits are
+    // measured on the suspending clock: time the Mac sleeps doesn't count.
+
+    /// Longest one embedding may take. An utterance is at most about 10 s of
+    /// audio and normally embeds in well under a second. Generous, because
+    /// passing it ends live labels for the rest of the recording, while a
+    /// daemon that was only slow would catch up. Stop doesn't wait this long:
+    /// see `stopWaitLimit`.
+    var requestTimeout: Duration = .seconds(60)
+    /// Longest `awaitPending()` waits for the whole queue, for a daemon that
+    /// is slow but still answering.
+    var stopWaitLimit: Duration = .seconds(20)
+    /// How long a daemon gets to exit after SIGTERM before SIGKILL.
+    var killDelay: Duration = .seconds(2)
+    /// Set when this recording's daemon was shut down for being too slow, so
+    /// some utterances have no label and the offline speaker pass must run.
+    /// Cleared by `reset()`.
+    private(set) var didTimeOut = false
     /// Tail of the chained background-diarize tasks. Each `submit(...)`
     /// chains a new Task that awaits the previous one before running
     /// `process(...)`, so the chain enforces FIFO over the daemon and
@@ -330,12 +352,31 @@ final class LiveSpeakerDiarizer: ObservableObject {
         // Close the current session so a start() that was detached for this
         // recording but hasn't run (or is still in its ready-wait) aborts.
         session += 1
+        shutDownDaemon()
+    }
+
+    /// Give up on a daemon that is too slow. Every waiting and queued request
+    /// is skipped at once, and labels already assigned are kept. The next
+    /// recording's `start()` launches a fresh one. Unlike `stop()` this
+    /// leaves `session` alone, so a start already issued for the next
+    /// recording still happens.
+    private func abandonDaemon(reason: String) {
+        didTimeOut = true
+        lastError = "Diar daemon: \(reason)"
+        diarLog.error("abandoning the daemon: \(reason, privacy: .public)")
+        shutDownDaemon()
+    }
+
+    private func shutDownDaemon() {
         if let stdin = stdinPipe {
             let cmd = #"{"cmd":"shutdown"}\#n"#
             try? stdin.fileHandleForWriting.write(contentsOf: Data(cmd.utf8))
             try? stdin.fileHandleForWriting.close()
         }
-        process?.terminate()
+        if let process {
+            process.terminate()
+            forceExit(process, after: killDelay)
+        }
         process = nil
         stdinPipe = nil
         // Detach the readability handlers BEFORE dropping the handles: bytes
@@ -352,9 +393,18 @@ final class LiveSpeakerDiarizer: ObservableObject {
         // on, so it has to be cancelled or it would never end.
         stdoutTask?.cancel()
         stdoutTask = nil
-        for cont in pending { cont.resume(returning: .init(embedding: nil, error: "stopped")) }
+        for request in pending {
+            request.continuation.resume(returning: .init(embedding: nil, error: "stopped"))
+        }
         pending.removeAll()
         isReady = false
+    }
+
+    private func forceExit(_ process: Process, after delay: Duration) {
+        Task.detached {
+            try? await Task.sleep(for: delay, clock: .suspending)
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        }
     }
 
     /// Reset the speaker pool. New recording = fresh pool — we never carry
@@ -364,6 +414,7 @@ final class LiveSpeakerDiarizer: ObservableObject {
     func reset() {
         pool.removeAll()
         intervals.removeAll()
+        didTimeOut = false
     }
 
     /// Pre-populate the pool with known speaker voice profiles so
@@ -490,9 +541,19 @@ final class LiveSpeakerDiarizer: ObservableObject {
 
     /// Wait for every queued `submit(...)` call to finish. Used at
     /// end-of-recording so the final utterance's interval lands in
-    /// `intervals` before the saved transcript is read.
+    /// `intervals` before the saved transcript is read. Never waits longer
+    /// than `stopWaitLimit`: past it the daemon is abandoned, which empties
+    /// the queue.
     func awaitPending() async {
-        await processQueue?.value
+        guard let processQueue else { return }
+        let wait = stopWaitLimit
+        let limit = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: wait, clock: .suspending)
+            guard !Task.isCancelled else { return }
+            self?.abandonDaemon(reason: "speaker labels were still pending at the Stop limit")
+        }
+        await processQueue.value
+        limit.cancel()
     }
 
     /// Diarize one chunk of samples covering [`startSeconds`, `endSeconds`]
@@ -680,8 +741,17 @@ final class LiveSpeakerDiarizer: ObservableObject {
         guard let stdin = stdinPipe else {
             return .init(embedding: nil, error: "no daemon")
         }
+        nextRequestID += 1
+        let id = nextRequestID
+        let wait = requestTimeout
+        let limit = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: wait, clock: .suspending)
+            guard !Task.isCancelled, let self, self.pending.contains(where: { $0.id == id }) else { return }
+            self.abandonDaemon(reason: "no reply within the time limit")
+        }
+        defer { limit.cancel() }
         return await withCheckedContinuation { (cont: CheckedContinuation<EmbedResponse, Never>) in
-            pending.append(cont)
+            pending.append((id: id, continuation: cont))
             do {
                 try stdin.fileHandleForWriting.write(contentsOf: Data(line.utf8))
             } catch {
@@ -771,7 +841,7 @@ final class LiveSpeakerDiarizer: ObservableObject {
             }
             return
         }
-        let cont = pending.removeFirst()
+        let cont = pending.removeFirst().continuation
         if let resp = try? JSONDecoder().decode(EmbedResponse.self, from: data) {
             cont.resume(returning: resp)
         } else {
@@ -780,8 +850,8 @@ final class LiveSpeakerDiarizer: ObservableObject {
     }
 
     private func failPending(error: String) {
-        for cont in pending {
-            cont.resume(returning: .init(embedding: nil, error: error))
+        for request in pending {
+            request.continuation.resume(returning: .init(embedding: nil, error: error))
         }
         pending.removeAll()
         isReady = false

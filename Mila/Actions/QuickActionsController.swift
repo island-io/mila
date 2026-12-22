@@ -1537,6 +1537,9 @@ final class QuickActionsController: ObservableObject {
                 liveTranscriber?.applySpeakerLabels(diar.intervals)
             }
         }
+        // Read now: the next recording's `reset()` clears it once this drain
+        // releases the live pipeline.
+        let liveDiarizerTimedOut = runsLivePipeline && (liveDiarizer?.didTimeOut ?? false)
         // The final Live-AI summary tick is deliberately NOT awaited here.
         // It used to run inline (feed the post-drain transcript, then
         // `awaitFinalTick()` the resulting `claude` call), which held the
@@ -1822,7 +1825,8 @@ final class QuickActionsController: ObservableObject {
         // (if any) before anything else on the main actor runs.
         isFinalizingRecording = false
 
-        finalizeTail(for: updated, liveTranscriptIsAuthoritative: liveTranscriptIsAuthoritative)
+        finalizeTail(for: updated, liveTranscriptIsAuthoritative: liveTranscriptIsAuthoritative,
+                     liveDiarizerTimedOut: liveDiarizerTimedOut)
     }
 
     /// Whether the offline re-diarize pass is worth running given how many
@@ -1860,10 +1864,24 @@ final class QuickActionsController: ObservableObject {
     /// spin up.
     static func willFinalizeSpeakers(liveTranscriptIsAuthoritative: Bool,
                                      liveSpeakerCount: Int,
-                                     diarizationConfigured: Bool) -> Bool {
+                                     diarizationConfigured: Bool,
+                                     liveDiarizerTimedOut: Bool = false) -> Bool {
         liveTranscriptIsAuthoritative
             && diarizationConfigured
-            && shouldRediarize(liveSpeakerCount: liveSpeakerCount)
+            // After a timeout some lines have no label, however few speakers
+            // the live pass found.
+            && (liveDiarizerTimedOut || shouldRediarize(liveSpeakerCount: liveSpeakerCount))
+    }
+
+    /// Time limit for the offline speaker pass, `nil` for none.
+    ///
+    /// The pass uses the same GPU as the live daemon. When that daemon has
+    /// just hung, the pass can hang too, and nothing cancels the tail: the
+    /// `.srt`, the summary and the audio compression would never happen. The
+    /// limit is generous because a long recording is legitimately slow.
+    static func rediarizeTimeout(recordingSeconds: Double,
+                                 liveDiarizerTimedOut: Bool) -> TimeInterval? {
+        liveDiarizerTimedOut ? max(600, recordingSeconds) : nil
     }
 
     /// The HEAVY, live-singleton-free tail of finalization, run as a
@@ -1883,7 +1901,8 @@ final class QuickActionsController: ObservableObject {
     /// the live-pipeline drain that precedes it in `stopRecording` needs a
     /// real audio session that CI can't spin up, but the tail itself is
     /// pure store + service work and is the part this PR decoupled.
-    func finalizeTail(for recording: Recording, liveTranscriptIsAuthoritative: Bool) {
+    func finalizeTail(for recording: Recording, liveTranscriptIsAuthoritative: Bool,
+                      liveDiarizerTimedOut: Bool = false) {
         let id = recording.id
         // Bound to a local, and captured strongly by the task below (which
         // holds `self` weakly): the `defer` there MUST be able to release the
@@ -1904,7 +1923,8 @@ final class QuickActionsController: ObservableObject {
         let willRediarize = Self.willFinalizeSpeakers(
             liveTranscriptIsAuthoritative: liveTranscriptIsAuthoritative,
             liveSpeakerCount: liveSpeakerCount,
-            diarizationConfigured: transcription.isDiarizationConfigured)
+            diarizationConfigured: transcription.isDiarizationConfigured,
+            liveDiarizerTimedOut: liveDiarizerTimedOut)
         if willRediarize { transcription.beginSpeakerFinalization(id) }
         // Replace (and cancel) any previous tail for the same id —
         // defensive; ids are unique per recording so this shouldn't
@@ -1954,7 +1974,10 @@ final class QuickActionsController: ObservableObject {
                     if let rediarized = await self.transcription.rediarizeSegments(
                         wavURL: self.store.audioURL(for: updated),
                         segments: updated.segments,
-                        recordingID: id) {
+                        recordingID: id,
+                        timeout: Self.rediarizeTimeout(
+                            recordingSeconds: updated.duration,
+                            liveDiarizerTimedOut: liveDiarizerTimedOut)) {
                         let preRediarize = updated.segments
                         updated.segments = rediarized
                         // Names, retired names and observations all move
@@ -1963,7 +1986,8 @@ final class QuickActionsController: ObservableObject {
                         // copy still carries the new segments so the `.srt`
                         // below is written from them.
                         if let current = self.applyRediarizedSpeakers(
-                            rediarized, replacing: preRediarize, recordingID: id) {
+                            rediarized, replacing: preRediarize, recordingID: id,
+                            liveLabelsArePartial: liveDiarizerTimedOut) {
                             updated = current
                         }
                     }
@@ -2062,16 +2086,22 @@ final class QuickActionsController: ObservableObject {
     /// observation must agree about which old fragment each new id came from,
     /// or a contribution gets subtracted from a profile it was never added to.
     ///
+    /// `liveLabelsArePartial` (the live diarizer timed out) selects the
+    /// stricter mapping, see `dominantOldIDsFromPartialLabels`.
+    ///
     /// `internal`, and split out of `finalizeTail`, so a test can drive this
     /// sequence: `rediarizeSegments` needs a pyannote subprocess, so the
     /// ordering is otherwise unreachable from CI.
     @discardableResult
     func applyRediarizedSpeakers(_ rediarized: [TranscriptSegment],
                                  replacing preRediarize: [TranscriptSegment],
-                                 recordingID id: UUID) -> Recording? {
+                                 recordingID id: UUID,
+                                 liveLabelsArePartial: Bool = false) -> Recording? {
         guard var current = store.recordings.first(where: { $0.id == id }) else { return nil }
         let namesBeforeRekey = current.speakerNames
-        let newToOld = SpeakerNameRemapper.dominantOldIDs(from: preRediarize, to: rediarized)
+        let newToOld = liveLabelsArePartial
+            ? SpeakerNameRemapper.dominantOldIDsFromPartialLabels(from: preRediarize, to: rediarized)
+            : SpeakerNameRemapper.dominantOldIDs(from: preRediarize, to: rediarized)
         current.segments = rediarized
         current.speakerNames = SpeakerNameRemapper.remap(names: namesBeforeRekey,
                                                          dominantOldIDs: newToOld)
