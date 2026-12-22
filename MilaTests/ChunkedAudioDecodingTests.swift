@@ -84,6 +84,21 @@ final class ChunkedAudioDecodingTests: XCTestCase {
         XCTAssertThrowsError(try decode(source, chunkFrames: 16_000))
     }
 
+    /// No memory for a chunk is not the end of the file: ending there would
+    /// pass off what was read so far as the whole recording.
+    func test_a_chunk_that_cannot_be_allocated_throws() throws {
+        // 200 million frames of 8 interleaved channels need 6.4 GB in one
+        // buffer, past the 32-bit byte count, so AVFAudio returns nil.
+        let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 8))
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
+                                   interleaved: true, channelLayout: layout)
+        XCTAssertNil(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 200_000_000))
+        XCTAssertThrowsError(try AudioConvert.forEachWhisperChunk(
+            count: 200_000_000, format: format, chunkFrames: 200_000_000,
+            atEnd: { false }, read: { _, _ in XCTFail("nothing to read into") },
+            body: { _ in }))
+    }
+
     /// The short read of #376 inside a chunk: the frames it leaves out are
     /// collected, and a failure of THAT read counts like any other.
     func test_a_short_read_is_completed_within_each_chunk() throws {

@@ -207,6 +207,9 @@ enum AudioConvert {
                 buffer = try readFrames(count: min(AVAudioFramePosition(chunkFrames), count - consumed),
                                         format: format, atEnd: atEnd, read: read,
                                         laterReadFailed: { failure = $0 })
+                // Nil here can only mean no memory for the chunk. Taken for
+                // the end of the file, it would cut the recording short.
+                if buffer == nil { throw NSError(domain: "AudioConvert", code: 4) }
             } catch {
                 failure = error
             }
