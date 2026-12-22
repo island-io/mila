@@ -284,6 +284,89 @@ final class RemotePieceTranscriptionTests: XCTestCase {
         }
     }
 
+    // MARK: - A server 500 on a piece with no speech (#470)
+
+    /// A speaches server answers a bare 500, every time, for a piece with
+    /// nothing said in it — the quiet end of a meeting. That piece must
+    /// count as one that came back with no words, not end the run and
+    /// throw away the pieces already transcribed.
+    func test_a_500_on_a_piece_with_no_speech_counts_as_no_words() async throws {
+        let probe = SpeechProbeLog(answer: false)
+        let fixture = PieceServerFixture(model: "whisper-1", replies: [
+            .ok(#"{"text":"one"}"#),
+            .init(status: 500, body: "Internal Server Error"),
+            .ok(#"{"text":"three"}"#),
+        ], speechProbe: probe.probe)
+        defer { fixture.cleanUp() }
+        let segments = try await fixture.transcribe(threePieceAudio())
+        XCTAssertEqual(segments.map(\.text), ["one", " three"])
+        XCTAssertEqual(fixture.server.requestCount, 3, "a 500 is not retried, and the run goes on")
+        XCTAssertEqual(probe.askedSampleCounts, [fixture.encoded.pieceSampleCounts[1]],
+                       "only the piece that failed is checked, and it is the one checked")
+    }
+
+    /// With speech in the piece the 500 is a real failure, reported as
+    /// before — a half-transcribed recording must not pass as finished.
+    func test_a_500_on_a_piece_with_speech_still_ends_the_run() async throws {
+        let probe = SpeechProbeLog(answer: true)
+        let fixture = PieceServerFixture(model: "whisper-1", replies: [
+            .ok(#"{"text":"one"}"#),
+            .init(status: 500, body: "Internal Server Error"),
+            .ok(#"{"text":"three"}"#),
+        ], speechProbe: probe.probe)
+        defer { fixture.cleanUp() }
+        do {
+            _ = try await fixture.transcribe(threePieceAudio())
+            XCTFail("A 500 on a piece with speech must fail the transcription")
+        } catch RemoteWhisperEngine.RemoteError.http(let status, _) {
+            XCTAssertEqual(status, 500)
+        }
+        XCTAssertEqual(fixture.server.requestCount, 2, "no request after the failure")
+        XCTAssertEqual(probe.askedSampleCounts.count, 1)
+    }
+
+    /// A recording that is one piece with no speech in it says so the way
+    /// an empty answer does, instead of as a server failure.
+    func test_a_500_on_a_lone_piece_with_no_speech_is_an_empty_result() async throws {
+        let fixture = PieceServerFixture(model: "whisper-1", replies: [
+            .init(status: 500, body: "Internal Server Error"),
+        ], speechProbe: SpeechProbeLog(answer: false).probe)
+        defer { fixture.cleanUp() }
+        do {
+            _ = try await fixture.transcribe(tone(5))
+            XCTFail("No words anywhere must still be reported")
+        } catch RemoteWhisperEngine.RemoteError.emptyResult {
+        }
+    }
+
+    /// Every other failure says something definite and is never put down
+    /// to a piece having no speech in it.
+    func test_only_a_plain_500_is_checked_for_speech() async throws {
+        XCTAssertTrue(RemoteWhisperEngine.failureMayMeanNoSpeech(
+            RemoteWhisperEngine.RemoteError.http(status: 500, body: "Internal Server Error")))
+        for status in [400, 401, 404, 413, 429, 502, 503, 504] {
+            XCTAssertFalse(RemoteWhisperEngine.failureMayMeanNoSpeech(
+                RemoteWhisperEngine.RemoteError.http(status: status, body: "")), "\(status)")
+        }
+        XCTAssertFalse(RemoteWhisperEngine.failureMayMeanNoSpeech(URLError(.networkConnectionLost)))
+        XCTAssertFalse(RemoteWhisperEngine.failureMayMeanNoSpeech(RemoteWhisperEngine.RemoteError.badResponse))
+        XCTAssertFalse(RemoteWhisperEngine.failureMayMeanNoSpeech(CancellationError()))
+
+        let probe = SpeechProbeLog(answer: false)
+        let fixture = PieceServerFixture(model: "whisper-1", replies: [
+            .ok(#"{"text":"one"}"#),
+            .init(status: 400, body: Self.inputTooLarge),
+        ], speechProbe: probe.probe)
+        defer { fixture.cleanUp() }
+        do {
+            _ = try await fixture.transcribe(threePieceAudio())
+            XCTFail("A refused piece must fail the transcription")
+        } catch RemoteWhisperEngine.RemoteError.http(let status, _) {
+            XCTAssertEqual(status, 400)
+        }
+        XCTAssertEqual(probe.askedSampleCounts, [], "a refusal is not a question about speech")
+    }
+
     func test_progress_climbs_once_across_the_whole_recording() async throws {
         let fixture = PieceServerFixture(model: "gpt-4o-mini-transcribe", replies: [
             .ok(#"{"text":"one"}"#), .ok(#"{"text":"two"}"#), .ok(#"{"text":"three"}"#),
@@ -390,8 +473,9 @@ final class RemoteLongRecordingServiceTests: XCTestCase {
     }
 
     private func makeService(model: String, englishModel: String? = nil, replies: [ScriptedReply],
-                             remoteEngine: (any RemoteTranscribing)? = nil) -> TranscriptionService {
-        let server = PieceServerFixture(model: model, replies: replies)
+                             remoteEngine: (any RemoteTranscribing)? = nil,
+                             speechProbe: @escaping RemoteWhisperEngine.SpeechProbe = { _ in true }) -> TranscriptionService {
+        let server = PieceServerFixture(model: model, replies: replies, speechProbe: speechProbe)
         fixture = server
         let suiteName = "\(label).remote"
         let suite = UserDefaults(suiteName: suiteName)!
@@ -522,6 +606,26 @@ final class RemoteLongRecordingServiceTests: XCTestCase {
         XCTAssertEqual(row.fullText, "one two")
         XCTAssertLessThan(try XCTUnwrap(row.segments.last?.end), 18)
         XCTAssertEqual(row.duration, 25, accuracy: 0.01)
+    }
+
+    /// The re-transcription #470 reports: the server answered a 500 for the
+    /// quiet last piece. The recording completes from the pieces with
+    /// speech in them and keeps its full length.
+    func test_a_500_on_a_speechless_last_piece_completes_the_recording() async throws {
+        let service = makeService(model: "whisper-1", replies: [
+            .ok(#"{"text":"one"}"#), .ok(#"{"text":"two"}"#),
+            .init(status: 500, body: "Internal Server Error"),
+        ], speechProbe: SpeechProbeLog(answer: false).probe)
+        let recording = try addVoiceMemo(threePieceAudio())
+
+        service.enqueue(recording)
+        await service.waitForIdle()
+
+        let row = try XCTUnwrap(store.recordings.first { $0.id == recording.id })
+        XCTAssertEqual(row.status, .completed)
+        XCTAssertEqual(row.fullText, "one two")
+        XCTAssertEqual(row.duration, 25, accuracy: 0.01)
+        XCTAssertNil(service.lastError)
     }
 
     /// The row the issue describes: `failed`, 0 segments, no reason. Now the
@@ -776,6 +880,22 @@ final class EncodedPieces: @unchecked Sendable {
     func record(_ samples: [Float]) { lock.lock(); counts.append(samples.count); lock.unlock() }
 }
 
+/// A `RemoteWhisperEngine.SpeechProbe` that gives one fixed answer and
+/// remembers the length of every piece it was asked about.
+final class SpeechProbeLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var counts: [Int] = []
+    private let answer: Bool
+    init(answer: Bool) { self.answer = answer }
+    var askedSampleCounts: [Int] { lock.lock(); defer { lock.unlock() }; return counts }
+    var probe: RemoteWhisperEngine.SpeechProbe {
+        { [self] samples in
+            lock.lock(); counts.append(samples.count); lock.unlock()
+            return answer
+        }
+    }
+}
+
 final class ProgressLog: @unchecked Sendable {
     private let lock = NSLock()
     private var log: [Float] = []
@@ -794,7 +914,10 @@ struct PieceServerFixture {
     private let session: URLSession
     private let host: String
 
-    init(model: String, replies: [ScriptedReply], offlineDiarization: Bool = false) {
+    /// `speechProbe` answers "speech" by default, so a 500 fails the run as
+    /// it always has; the #470 tests pass a `SpeechProbeLog` instead.
+    init(model: String, replies: [ScriptedReply], offlineDiarization: Bool = false,
+         speechProbe: @escaping RemoteWhisperEngine.SpeechProbe = { _ in true }) {
         let host = "pieces-\(UUID().uuidString.lowercased()).invalid"
         self.host = host
         config = RemoteTranscriptionConfig(endpoint: URL(string: "https://\(host)/v1")!,
@@ -816,7 +939,8 @@ struct PieceServerFixture {
                                      },
                                      maxChunkSeconds: 10,
                                      // Retries without the production waits.
-                                     pieceRetryDelays: [0, 0])
+                                     pieceRetryDelays: [0, 0],
+                                     speechProbe: speechProbe)
     }
 
     func transcribe(_ samples: [Float],
