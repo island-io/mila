@@ -349,6 +349,8 @@ struct MilaApp: App {
     /// Raises the floating "your microphone is off" panel (#451). Publishes
     /// nothing; a `@StateObject` only to live as long as the app.
     @StateObject private var silentMicrophonePanel: SilentMicrophonePanelCoordinator
+    /// The floating panel for audio that isn't being saved. Same shape.
+    @StateObject private var recordingWarningPanel: RecordingWarningPanelCoordinator
     @StateObject private var liveAISettings: LiveAISettings
     @StateObject private var liveTranscriber: LiveTranscriber
     @StateObject private var liveSpeakerDiarizer: LiveSpeakerDiarizer
@@ -968,6 +970,7 @@ struct MilaApp: App {
             actions: actions
         )
         let silentMicPanel = SilentMicrophonePanelCoordinator(session: session, actions: actions)
+        let warningPanel = RecordingWarningPanelCoordinator(session: session, actions: actions)
         // Applies `.milaconfig` files. Given the settings objects it's allowed
         // to mutate; the open event is routed in from `MilaAppDelegate`.
         let configImporter = MilaConfigImporter(
@@ -1013,6 +1016,7 @@ struct MilaApp: App {
         _meetingDetector = StateObject(wrappedValue: detector)
         _meetingPrompt = StateObject(wrappedValue: promptCoordinator)
         _silentMicrophonePanel = StateObject(wrappedValue: silentMicPanel)
+        _recordingWarningPanel = StateObject(wrappedValue: warningPanel)
         _liveAISettings = StateObject(wrappedValue: liveAI)
         _liveTranscriber = StateObject(wrappedValue: liveTrans)
         _liveSpeakerDiarizer = StateObject(wrappedValue: liveDiar)
@@ -1104,6 +1108,7 @@ struct MilaApp: App {
                 .of("meetingDetector", detector),
                 .of("meetingPrompt", promptCoordinator),
                 .of("silentMicrophonePanel", silentMicPanel),
+                .of("recordingWarningPanel", warningPanel),
                 .of("liveAISettings", liveAI),
                 .of("liveTranscriber", liveTrans),
                 .of("liveSpeakerDiarizer", liveDiar),

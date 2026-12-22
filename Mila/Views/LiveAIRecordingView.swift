@@ -56,6 +56,8 @@ struct LiveAIRecordingView: View {
             // itself, so this body still doesn't; it renders nothing while
             // the microphone is fine.
             SilentMicrophoneBanner()
+            // Audio that isn't being saved; renders nothing otherwise.
+            RecordingWarningBanner()
             // Action items pane is rendered only when Live AI is on +
             // a CLI is configured. When AI is off the live transcript
             // takes the whole detail pane so the user still sees what
