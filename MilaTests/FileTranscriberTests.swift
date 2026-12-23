@@ -53,12 +53,15 @@ final class FileTranscriberTests: XCTestCase {
         XCTAssertEqual(outFile.processingFormat.channelCount, 1)
     }
 
-    /// 25 s is 400,000 frames, a length whose last read comes back short
-    /// (#376), so counting the frames asked for made the import too long.
+    /// The last of the import's reads asks for 16,963 frames here and gets
+    /// 16,384. Counting the frames asked for made this import 36 ms too long.
+    /// Most lengths don't do this: 400,000 frames, the one in #376, reads
+    /// back in full when it is read in the import's chunks.
     func test_duration_matches_the_audio_when_a_read_comes_back_short() async throws {
         let source = tempRoot.appendingPathComponent("short-read.wav")
-        try TestSupport.writeSineWav(at: source, durationSeconds: 25)
+        try TestSupport.writeSineWav(at: source, durationSeconds: 1_000_003.5 / 16_000)
         let frames = try AVAudioFile(forReading: source).length
+        XCTAssertEqual(frames, 1_000_003)
 
         let recording = try await FileTranscriber.importFile(at: source, into: store)
 
