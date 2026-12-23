@@ -209,6 +209,13 @@ final class NormalizeTests: XCTestCase {
         XCTAssertEqual(WhisperEngine.peakMagnitude([.nan, -0.4, 0.2]), 0.4)
         XCTAssertEqual(WhisperEngine.peakMagnitude([.nan, .nan]), 0)
     }
+
+    /// The batch pass rejects a silent recording by its peak, so one infinite
+    /// sample must not make it look loud (#439).
+    func test_peakMagnitude_ignores_infinity() {
+        XCTAssertEqual(WhisperEngine.peakMagnitude([.infinity, -0.4, -.infinity]), 0.4)
+        XCTAssertEqual(WhisperEngine.peakMagnitude([0, .infinity]), 0)
+    }
 }
 
 /// Reports where its `samples` buffer lived on arrival and after the same

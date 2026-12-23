@@ -565,10 +565,13 @@ public actor WhisperEngine {
     /// with NaN used to report a NaN peak. It now reports the largest finite
     /// magnitude (0 for an all-NaN buffer), which the silence guard reads as
     /// silent instead of letting NaN slip past `peak < minimumAudioPeak`.
+    /// Infinite samples are skipped for the same reason: `normalize` turns
+    /// them into silence, so they must not make a silent recording look loud
+    /// (#439).
     public static func peakMagnitude(_ samples: [Float]) -> Float {
         samples.withUnsafeBufferPointer { buf in
             var peak: Float = 0
-            for s in buf { let a = abs(s); if a > peak { peak = a } }
+            for s in buf { let a = abs(s); if a > peak, a.isFinite { peak = a } }
             return peak
         }
     }
@@ -584,9 +587,9 @@ public actor WhisperEngine {
     /// its samples `consuming` so the batch path can do that.
     ///
     /// Non-finite samples become silence first, whatever the gain turns out to
-    /// be: `whisper_full` must never see one, and an infinite peak would cancel
-    /// the gain (#439). A plain loop, since Accelerate is not available on
-    /// Linux, where TranscriptionCore also builds.
+    /// be, since `whisper_full` must never see one (#439). A plain loop,
+    /// because Accelerate is not available on Linux, where TranscriptionCore
+    /// also builds.
     static func normalize(_ samples: inout [Float]) {
         guard !samples.isEmpty else { return }
         silenceNonFinite(&samples)
