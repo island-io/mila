@@ -1427,6 +1427,9 @@ final class QuickActionsController: ObservableObject {
             summary: initialSummary.isEmpty ? nil : initialSummary,
             actionItems: initialItems.isEmpty ? nil : initialItems
         )
+        // From here, not from the end of the drain: the user can delete the
+        // recording or change the storage folder while the drain runs.
+        if driveWasGone { waitingForAudio.insert(recording.id) }
         store.add(recording)
         // The live sidecar is deliberately NOT closed here. `finish()`
         // publishes `completed` + `final_recording_id`, and that pair is a
@@ -1699,6 +1702,12 @@ final class QuickActionsController: ObservableObject {
             // recording. (CodeRabbit on #111.)
             liveAISettings?.meetingContext = ""
             isFinalizingRecording = false
+            // The delete couldn't reach audio on a drive that is away: wait
+            // for the drive and remove it then.
+            if driveWasGone {
+                finalizeTailWhenAudioIsBack(for: recording, liveTranscriptIsAuthoritative: false,
+                                            driveWasGone: true)
+            }
             return
         }
         updated.segments = finalTranscriptSegments

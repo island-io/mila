@@ -264,6 +264,7 @@ final class RecordingWriteFailureStopTests: XCTestCase {
     private var transcription: TranscriptionService!
     private var controller: QuickActionsController!
     private var writer: FakeAudioWriter!
+    private var postRecording: PostRecordingCoordinator!
 
     override func setUp() async throws {
         tempRoot = TestSupport.makeTempRoot(label: "RecordingWriteFailureStopTests")
@@ -282,12 +283,13 @@ final class RecordingWriteFailureStopTests: XCTestCase {
         session.freeSpaceReader = { _ in plenty }
         writer = FakeAudioWriter()
         let defaults = UserDefaults(suiteName: "RecordingWriteFailureStopTests.language")!
+        postRecording = PostRecordingCoordinator(
+            store: store, transcription: transcription,
+            llm: LLMSettings(defaults: UserDefaults(suiteName: "RecordingWriteFailureStopTests.llm")!))
         controller = QuickActionsController(
             session: session, store: store, transcription: transcription,
             languageSettings: RecordingLanguageSettings(defaults: defaults),
-            postRecording: PostRecordingCoordinator(
-                store: store, transcription: transcription,
-                llm: LLMSettings(defaults: UserDefaults(suiteName: "RecordingWriteFailureStopTests.llm")!)))
+            postRecording: postRecording)
         controller.audioReturnPollInterval = .milliseconds(20)
     }
 
@@ -389,6 +391,28 @@ final class RecordingWriteFailureStopTests: XCTestCase {
         try reconnect()
         try await waitUntil { !FileManager.default.fileExists(atPath: url.path) }
         XCTAssertEqual(RecordingStore(rootDirectory: tempRoot).recordings.count, 0)
+    }
+
+    /// Cancel in the rename sheet, which is up while Stop is still finishing
+    /// the live transcript.
+    func test_a_recording_deleted_before_stop_finishes_does_not_come_back() async throws {
+        let url = await startRecording()
+        try Data(count: 8_192).write(to: url)
+        let folder = url.deletingLastPathComponent()
+        let elsewhere = tempRoot.appendingPathComponent("unplugged", isDirectory: true)
+        try FileManager.default.moveItem(at: folder, to: elsewhere)
+        var wasWaiting = false
+        let cancelled = postRecording.$pending.compactMap { $0 }.sink { [store, controller] recording in
+            wasWaiting = controller!.isWaitingForRecordingsDrive
+            store!.permanentlyDelete(recording)
+        }
+        defer { cancelled.cancel() }
+        await controller.stopRecording()
+        XCTAssertTrue(wasWaiting, "the storage folder must not change from here on")
+        XCTAssertTrue(store.recordings.isEmpty)
+
+        try FileManager.default.moveItem(at: elsewhere, to: folder)
+        try await waitUntil { !FileManager.default.fileExists(atPath: url.path) }
     }
 
     func test_a_recording_in_the_trash_is_saved_but_not_transcribed() async throws {
