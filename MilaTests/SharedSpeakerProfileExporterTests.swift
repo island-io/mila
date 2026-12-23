@@ -90,4 +90,18 @@ final class SharedSpeakerProfileExporterTests: XCTestCase {
         XCTAssertEqual(sparse.sampleCount, 0)
         XCTAssertEqual(sparse.embeddingModel, "")
     }
+    /// The note a profile carries while a name is being saved names a
+    /// recording and holds its voice. Neither leaves in a `.milashare`.
+    func test_a_note_about_an_unsaved_name_is_not_exported() throws {
+        let store = makeStore(enabled: true)
+        store.updateProfile(name: "Daniel", embedding: [1, 0], sampleCount: 1,
+                            for: .init("SPEAKER_00", in: recording))
+        let available = SharedSpeakerProfileExporter.availableProfiles(for: recording, store: store)
+        XCTAssertEqual(available.first?.unsavedNames.count, 1, "precondition: there is a note")
+        var selection = SharedSpeakersExportSelection(available: available)
+        selection.includeProfiles = true
+        let data = try JSONEncoder().encode(SharedSpeakerProfileExporter.manifestEntries(selection))
+        let entry = try XCTUnwrap((JSONSerialization.jsonObject(with: data) as? [[String: Any]])?.first)
+        XCTAssertEqual(Set(entry.keys), ["name", "embedding", "sampleCount", "embeddingModel"])
+    }
 }
