@@ -270,14 +270,23 @@ actor RemoteWhisperEngine: RemoteTranscribing {
     /// How long to wait before each retry of a piece that failed
     /// transiently — one entry per retry. See `transcribeInPieces`.
     private let pieceRetryDelays: [TimeInterval]
+    /// Whether a piece of audio has speech in it. Asked only about a piece
+    /// the server failed with HTTP 500 (#470) — see `transcribeInPieces`.
+    private let speechProbe: SpeechProbe
     private var isShutDown = false
+
+    /// Answers "is there speech in these samples?". Must fail open: when it
+    /// can't tell, it says yes, so a server error is never mistaken for a
+    /// stretch with nothing said in it.
+    typealias SpeechProbe = @Sendable ([Float]) async -> Bool
 
     init(session: URLSession? = nil,
          encodeAudio: @escaping @Sendable ([Float]) async throws -> Data = {
              try await RemoteWhisperEngine.encodeM4A(samples: $0)
          },
          maxChunkSeconds: TimeInterval? = nil,
-         pieceRetryDelays: [TimeInterval] = RemoteWhisperEngine.defaultPieceRetryDelays) {
+         pieceRetryDelays: [TimeInterval] = RemoteWhisperEngine.defaultPieceRetryDelays,
+         speechProbe: SpeechProbe? = nil) {
         let configuration = URLSessionConfiguration.default
         // A long meeting can take a while to transcribe server-side; the
         // resource timeout has to clear the whole round trip, not just the
@@ -288,6 +297,12 @@ actor RemoteWhisperEngine: RemoteTranscribing {
         self.encodeAudio = encodeAudio
         self.maxChunkSecondsOverride = maxChunkSeconds
         self.pieceRetryDelays = pieceRetryDelays
+        if let speechProbe {
+            self.speechProbe = speechProbe
+        } else {
+            let bundled = BundledSpeechProbe()
+            self.speechProbe = { await bundled.containsSpeech($0) }
+        }
     }
 
     // MARK: - RemoteTranscribing
@@ -353,6 +368,16 @@ actor RemoteWhisperEngine: RemoteTranscribing {
         return TranscriptionService.isTransientRemoteFailure(error)
     }
 
+    /// Whether a piece that failed with `error` may simply have had no
+    /// speech in it — and so is worth asking `speechProbe` about. Only a
+    /// plain HTTP 500: that is what a speaches server answers for audio with
+    /// nothing said in it (#470). Anything else says something definite
+    /// about the request or the server and is never second-guessed.
+    static func failureMayMeanNoSpeech(_ error: Error) -> Bool {
+        guard case RemoteError.http(let status, _) = error else { return false }
+        return status == 500
+    }
+
     /// Transcribe a whole recording as a series of requests, each no longer
     /// than `ResponseFormat.maxRequestSeconds` (#376).
     ///
@@ -372,6 +397,13 @@ actor RemoteWhisperEngine: RemoteTranscribing {
     ///   it as "no audio captured"), and a piece the server answers with no
     ///   words contributes nothing. Only a recording with no words ANYWHERE
     ///   is `emptyResult`, as it was for one request.
+    /// * A piece the server fails with HTTP 500 is checked for speech
+    ///   (`speechProbe`, #470). A speaches server answers a bare 500, every
+    ///   time, for audio with no speech in it instead of an empty
+    ///   transcript, and a piece cut from the quiet end of a meeting is
+    ///   exactly that. With no speech in it the piece counts as one that
+    ///   came back with no words; with speech — or when the probe can't
+    ///   tell — the 500 is the run's error, as before.
     /// * Server-side speaker labels (`gpt-4o-transcribe-diarize`) name one
     ///   request's voices: "A" in one piece is not "A" in the next. So each
     ///   piece's speakers get numbers of their own (`speakersRenumbered`) —
@@ -446,6 +478,20 @@ actor RemoteWhisperEngine: RemoteTranscribing {
                         """)
                     try await pauseBeforeRetry(seconds: delay, isCancelled: isCancelled)
                 } catch {
+                    if Self.failureMayMeanNoSpeech(error), !(await speechProbe(piece)) {
+                        try checkCancellation(isCancelled)
+                        remoteLog.log("""
+                            transcribe: piece \(index + 1, privacy: .public)/\(pieces.count, privacy: .public) \
+                            at \(Int(offset), privacy: .public)s: HTTP 500 on a stretch with no speech \
+                            in it — counted as no words
+                            """)
+                        // The same answer a server that says "no words" gives:
+                        // nothing from this piece, or `emptyResult` when the
+                        // piece is the whole recording.
+                        guard pieces.count > 1 else { throw RemoteError.emptyResult }
+                        segments = []
+                        break
+                    }
                     if !(error is CancellationError) {
                         remoteLog.error("""
                             transcribe: piece \(index + 1, privacy: .public)/\(pieces.count, privacy: .public) \
@@ -785,5 +831,37 @@ private extension Data {
     /// Append UTF-8 bytes of a string. Used to assemble multipart bodies.
     mutating func append(_ string: String) {
         if let data = string.data(using: .utf8) { append(data) }
+    }
+}
+
+/// The production `RemoteWhisperEngine.SpeechProbe`: the app's bundled
+/// Silero VAD (`ggml-silero-v5.1.2.bin`, the model the live speech gate
+/// uses), loaded on the first question — a run whose server never answers
+/// 500 never loads it.
+///
+/// Fails open: with no model, or a model that won't load, every answer is
+/// "speech", so the server's error surfaces exactly as it did before #470.
+private actor BundledSpeechProbe {
+    /// More willing to call a stretch speech than Silero's 0.5 default: the
+    /// cost of a wrong "no speech" is words silently left out of the
+    /// transcript. 0.35 still calls the quiet end of a meeting silent and
+    /// still finds speech played at 5% volume.
+    static let threshold: Float = 0.35
+
+    private var vad: SileroVAD?
+    private var loadAttempted = false
+
+    func containsSpeech(_ samples: [Float]) async -> Bool {
+        if !loadAttempted {
+            loadAttempted = true
+            if let path = Bundle.main.path(forResource: "ggml-silero-v5.1.2", ofType: "bin") {
+                vad = try? SileroVAD(modelPath: path)
+            }
+            if vad == nil {
+                remoteLog.error("speech probe: Silero model unavailable — HTTP 500s are reported as they come")
+            }
+        }
+        guard let vad else { return true }
+        return await vad.containsSpeech(samples, threshold: Self.threshold)
     }
 }

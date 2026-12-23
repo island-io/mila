@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct HistoryListView: View {
     let category: HistoryCategory
@@ -16,7 +17,7 @@ struct HistoryListView: View {
     }
 
     var body: some View {
-        ScrollView {
+        RecordingListWithBulkActions(inTrash: category == .recentlyDeleted) {
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
                     Text(category.displayName)
@@ -39,13 +40,6 @@ struct HistoryListView: View {
             .padding(.bottom, 24)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        // Force the ScrollView to fit the detail pane height instead of
-        // expanding to its content's intrinsic height. Without this,
-        // NavigationSplitView's column layout misaligned both the
-        // detail pane and the sidebar (visible as the sidebar's
-        // Home/Queue/More items being scrolled off the top of the
-        // visible area).
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -59,7 +53,7 @@ struct FolderListView: View {
     @EnvironmentObject private var store: RecordingStore
 
     var body: some View {
-        ScrollView {
+        RecordingListWithBulkActions(inTrash: false) {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(spacing: 8) {
                     Image(systemName: "folder.fill").foregroundStyle(.tint)
@@ -78,7 +72,6 @@ struct FolderListView: View {
             .padding(.bottom, 24)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("folder.list.\(folderName)")
     }
 }
@@ -93,7 +86,7 @@ struct DefaultFolderListView: View {
     @EnvironmentObject private var store: RecordingStore
 
     var body: some View {
-        ScrollView {
+        RecordingListWithBulkActions(inTrash: false) {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(spacing: 8) {
                     Image(systemName: "tray.fill").foregroundStyle(.tint)
@@ -112,8 +105,38 @@ struct DefaultFolderListView: View {
             .padding(.bottom, 24)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("folder.list.default")
+    }
+}
+
+private struct RecordingListWithBulkActions<Content: View>: View {
+    let inTrash: Bool
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Constrain the content to the detail pane and give the action
+            // bar its own hit-test area outside the scroll view.
+            ScrollView { content }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            RecordingBulkActionBar(inTrash: inTrash)
+        }
+    }
+}
+
+/// Hands a list's row order to the bulk selection. A modifier of its own so
+/// that, of the whole list, only this and the rows observe the selection: a
+/// ⌘-click or ⇧-click re-runs them, not `filterRecordings` and
+/// `bucketByDate` over the library (#408).
+private struct VisibleOrderReporter: ViewModifier {
+    let order: [UUID]
+
+    @EnvironmentObject private var multi: RecordingMultiSelection
+
+    func body(content: Content) -> some View {
+        content.onChange(of: order, initial: true) { _, order in
+            multi.setVisible(order)
+        }
     }
 }
 
@@ -125,7 +148,16 @@ struct BucketedRecordingsView: View {
     var body: some View {
         let filtered = filterRecordings(recordings, search: search)
         let buckets = bucketByDate(filtered)
+        // Top-to-bottom order as shown, which is what ⇧-click ranges and
+        // ⌘A run over (buckets can reorder rows relative to `filtered`).
+        let visibleOrder = buckets.flatMap { $0.items.map(\.id) }
 
+        list(filtered: filtered, buckets: buckets)
+            .modifier(VisibleOrderReporter(order: visibleOrder))
+    }
+
+    @ViewBuilder
+    private func list(filtered: [Recording], buckets: [DateBucket]) -> some View {
         if filtered.isEmpty {
             HStack {
                 Spacer()
@@ -198,11 +230,14 @@ private struct HistoryRow: View {
     @Binding var selection: SidebarSelection?
 
     @EnvironmentObject private var transcription: TranscriptionService
+    @EnvironmentObject private var multi: RecordingMultiSelection
 
     @State private var hovering = false
 
     var body: some View {
+        let isChecked = multi.contains(recording.id)
         let isSelected: Bool = {
+            if isChecked { return true }
             if case .recording(let id) = selection, id == recording.id { return true }
             return false
         }()
@@ -210,6 +245,14 @@ private struct HistoryRow: View {
         HStack(alignment: .top, spacing: 12) {
             RecordingSourceBadge(recording: recording, size: 24)
                 .padding(.top, 2)
+                .overlay(alignment: .bottomTrailing) {
+                    if isChecked {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.white, Color.accentColor)
+                            .offset(x: 4, y: 4)
+                    }
+                }
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline) {
@@ -272,17 +315,42 @@ private struct HistoryRow: View {
         )
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
-        .onTapGesture { selection = .recording(recording.id) }
+        .onTapGesture { tapped() }
         // Trashed rows can't be dragged into a folder — they're already in
         // the bin, restoring them via drag would be a UX surprise. Other
         // rows carry their id as a `RecordingDragPayload` so the sidebar
-        // folder rows can pick them up via `.dropDestination`.
+        // folder rows can pick them up via `.dropDestination`; one of several
+        // checked rows carries the whole selection.
         .draggable(recording.isTrashed
                    ? RecordingDragPayload(id: UUID())   // unused — won't be matched
-                   : RecordingDragPayload(id: recording.id))
+                   : RecordingDragPayload(id: recording.id, ids: multi.dragIDs(for: recording.id)))
         .recordingContextMenu(recording: recording, selection: $selection)
         .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isChecked ? .isSelected : [])
         .accessibilityIdentifier("history.row.\(recording.title)")
+    }
+
+    /// Plain click opens the recording. ⌘-click toggles the row into the
+    /// bulk selection and ⇧-click adds a range, both without leaving the
+    /// list, as in Finder.
+    private func tapped() {
+        let flags = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.contains(.command) || flags.contains(.shift) {
+            // A focused search field would otherwise take the Delete key
+            // meant for the selection. Its text stays.
+            if let window = NSApp.keyWindow,
+               RecordingListKeyMonitor.Coordinator.isEditingText(window.firstResponder) {
+                window.makeFirstResponder(nil)
+            }
+            if flags.contains(.command) {
+                multi.toggle(recording.id)
+            } else {
+                multi.extend(to: recording.id)
+            }
+            return
+        }
+        multi.clear()
+        selection = .recording(recording.id)
     }
 
     private var preview: String {

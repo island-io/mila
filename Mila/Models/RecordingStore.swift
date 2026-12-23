@@ -64,17 +64,21 @@ final class RecordingStore: ObservableObject {
     var onTranscriptLinesRemoved: ((Recording) -> Void)?
 
     /// Emits the ids of recordings that were just permanently deleted, from
-    /// both removal primitives — `permanentlyDelete(_:)` and `emptyTrash()`
-    /// — after the rows have left `recordings`. Every caller that throws a
-    /// recording away for good (context menu, Queue "Remove", discard sheet,
-    /// the short-empty auto-drop, "Empty Recently Deleted") goes through one
-    /// of those two, so a subscriber here hears about all of them without
-    /// each call site having to remember it.
+    /// every removal primitive — `permanentlyDelete(_:)`,
+    /// `permanentlyDelete(ids:)` and `emptyTrash()` (which goes through the
+    /// second) — after the rows have left `recordings`. Every caller that
+    /// throws a recording away for good (context menu, Queue "Remove",
+    /// discard sheet, the short-empty auto-drop, "Empty Recently Deleted",
+    /// a bulk or Delete-key delete in Recently Deleted) goes through one of
+    /// them, so a subscriber here hears about all of them without each call
+    /// site having to remember it.
     ///
     /// `RecordingSummarizer` subscribes to cancel a summary call still out
     /// for a deleted row: otherwise the `claude -p` / `cursor-agent` child
     /// runs to completion, holding one of its `maxConcurrent` slots and
     /// spending an LLM call on output that has nowhere to go.
+    /// `TranscriptionService` subscribes to stop a transcription still queued
+    /// or running for one (a trashed recording can still have one).
     ///
     /// A subject rather than an `on…` closure because the subscriber lives
     /// on an object (with its own cancellable bag), not in `MilaApp.init`,
@@ -479,6 +483,10 @@ final class RecordingStore: ObservableObject {
         recordingsDirectory.appendingPathComponent(recording.subtitleFileName)
     }
 
+    /// Names every audio file Mila creates in the recordings folder. The
+    /// `<UTC stamp>-<6 hex>` ending is also how Mila recognises its own files
+    /// there: change it only together with `isMintedAudioFileName`, which must
+    /// keep accepting the old shape.
     func freshAudioURL(suggestedName: String? = nil) -> URL {
         let stamp = ISO8601DateFormatter().string(from: Date())
             .replacingOccurrences(of: ":", with: "-")
@@ -486,6 +494,17 @@ final class RecordingStore: ObservableObject {
         let base = (suggestedName?.isEmpty == false ? suggestedName! : "Recording")
             + " " + stamp + "-" + suffix
         return recordingsDirectory.appendingPathComponent(base + ".wav")
+    }
+
+    /// Whether `name` (one extension, any type) ends the way `freshAudioURL`
+    /// ends a name, i.e. Mila created the file. The recordings folder can be
+    /// one the user already keeps other files in, so anything that adopts or
+    /// deletes a file no recording points at has to ask this first (#474).
+    nonisolated static func isMintedAudioFileName(_ name: String) -> Bool {
+        (name as NSString).deletingPathExtension.range(
+            of: #" [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z-[0-9A-F]{6}\z"#,
+            options: .regularExpression
+        ) != nil
     }
 
     /// Written before returning, unlike an edit (#406). A crash before a
@@ -1704,6 +1723,40 @@ final class RecordingStore: ObservableObject {
         }
     }
 
+    /// Bulk form of `assign(_:toFolder:)` for a multi-selection: same folder
+    /// normalization and the same write, once for the whole batch: on disk
+    /// before returning only when the move creates a folder. Trashed rows are
+    /// skipped, as a trashed row has no "Move to Folder" either. Returns how
+    /// many recordings were filed.
+    @discardableResult
+    func assign(ids: Set<UUID>, toFolder folderName: String?) -> Int {
+        let normalized = folderName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = (normalized?.isEmpty ?? true) ? nil : normalized
+        let target: String? = trimmed.map { input in
+            folders.first { $0.caseInsensitiveCompare(input) == .orderedSame } ?? input
+        }
+        // Edited as a local copy and published once: changing a `@Published`
+        // array in place copies all of it and publishes once per row, which
+        // is quadratic for a select-all on a large library.
+        var updated = recordings
+        var count = 0
+        for idx in updated.indices where ids.contains(updated[idx].id) && !updated[idx].isTrashed {
+            updated[idx].folder = target
+            count += 1
+        }
+        guard count > 0 else { return 0 }
+        recordings = updated
+        if let target, !folders.contains(target) {
+            folders.append(target)
+            folders.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+            persistFolders()
+            persistNow()  // same turn as folders.json, as in `assign(_:toFolder:)`
+        } else {
+            persist()
+        }
+        return count
+    }
+
     /// Persist (or clear) the `.txt` sidecar for a recording. Empty text
     /// removes the file so we never leave a stale transcript around after a
     /// re-transcription that came up silent.
@@ -1865,6 +1918,41 @@ final class RecordingStore: ObservableObject {
         persist()
     }
 
+    /// Bulk soft-delete for a multi-selection: one persist for the batch.
+    /// Rows already in the trash keep their original `deletedAt`. Returns how
+    /// many recordings moved to the trash.
+    @discardableResult
+    func softDelete(ids: Set<UUID>) -> Int {
+        let now = Date()
+        // A local copy, published once — see `assign(ids:toFolder:)`.
+        var updated = recordings
+        var count = 0
+        for idx in updated.indices where ids.contains(updated[idx].id) && !updated[idx].isTrashed {
+            updated[idx].deletedAt = now
+            count += 1
+        }
+        guard count > 0 else { return 0 }
+        recordings = updated
+        persistNow()
+        return count
+    }
+
+    /// Bulk restore from "Recently Deleted". Returns how many were restored.
+    @discardableResult
+    func restore(ids: Set<UUID>) -> Int {
+        // A local copy, published once — see `assign(ids:toFolder:)`.
+        var updated = recordings
+        var count = 0
+        for idx in updated.indices where ids.contains(updated[idx].id) && updated[idx].isTrashed {
+            updated[idx].deletedAt = nil
+            count += 1
+        }
+        guard count > 0 else { return 0 }
+        recordings = updated
+        persist()
+        return count
+    }
+
     /// Remove the metadata + every on-disk file for a recording: the audio
     /// plus all sidecars (`.txt` transcript, `.summary.txt`, `.srt`
     /// subtitles). Missing files are ignored — each is best-effort so one
@@ -1906,7 +1994,17 @@ final class RecordingStore: ObservableObject {
     /// skips persisting when the trash is already empty.
     @discardableResult
     func emptyTrash() -> Int {
-        let trashed = recordings.filter { $0.isTrashed }
+        permanentlyDelete(ids: Set(recordings.filter { $0.isTrashed }.map(\.id)))
+    }
+
+    /// Permanently delete the given recordings in one pass, with the same
+    /// per-recording cleanup as `permanentlyDelete(_:)` and one store and
+    /// tombstone write for the batch. Only trashed rows are removed: a live
+    /// recording has to go through the trash first, so a stray id can never
+    /// skip the undo step. Returns the number of recordings removed.
+    @discardableResult
+    func permanentlyDelete(ids: Set<UUID>) -> Int {
+        let trashed = recordings.filter { $0.isTrashed && ids.contains($0.id) }
         guard !trashed.isEmpty else { return 0 }
 
         var tombstonedAny = false
@@ -2328,6 +2426,12 @@ final class RecordingStore: ObservableObject {
     /// for transcription. Returns the list of newly-added recordings so
     /// the caller can decide whether to re-persist.
     ///
+    /// Only files Mila named (`isMintedAudioFileName`) or a dropped row names
+    /// are taken. A recovered row is transcribed, then compressed, which
+    /// deletes its WAV, or auto-dropped when short and silent, which deletes
+    /// it too. Another program's `.wav` in a folder the user chose must never
+    /// enter that path (#474).
+    ///
     /// An orphan can also be the audio of a `recordings.json` row that failed
     /// to decode (`salvaged`, keyed by audio file name). That changes four
     /// things:
@@ -2374,8 +2478,10 @@ final class RecordingStore: ObservableObject {
         func isRecoverable(_ url: URL) -> Bool {
             let name = url.lastPathComponent
             let ext = url.pathExtension.lowercased()
-            guard ext == "wav" || (salvaged[name] != nil && AudioTrimmer.supportedExtensions.contains(ext))
-            else { return false }
+            let isOurs = salvaged[name] != nil
+                ? ext == "wav" || AudioTrimmer.supportedExtensions.contains(ext)
+                : ext == "wav" && Self.isMintedAudioFileName(name)
+            guard isOurs else { return false }
             return !referenced.contains(name) && audioSize(url) != nil
         }
         func baseName(_ name: String) -> String { (name as NSString).deletingPathExtension }
