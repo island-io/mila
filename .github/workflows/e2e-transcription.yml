@@ -53,6 +53,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake build-essential
 
+      # The libraries only work on the OS image they were built on, and
+      # `runner.os` says "Linux" for every Ubuntu release.
+      - name: Identify runner image
+        if: steps.changes.outputs.relevant == 'true'
+        id: runner-image
+        run: echo "os=${ImageOS:?}" >> "$GITHUB_OUTPUT"
+
       - name: Cache whisper.cpp build
         if: steps.changes.outputs.relevant == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -65,7 +72,7 @@ jobs:
             /usr/local/include/ggml*.h
             /usr/local/lib/cmake/whisper
             /usr/local/lib/pkgconfig/whisper.pc
-          key: whisper-build-${{ hashFiles('.github/whisper-cpp-pin.txt') }}
+          key: whisper-build-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-image.outputs.os }}-${{ hashFiles('.github/whisper-cpp-pin.txt') }}
 
       - name: Build and install whisper.cpp
         if: steps.changes.outputs.relevant == 'true' && (steps.whisper-build-cache.outputs.cache-hit != 'true')

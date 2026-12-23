@@ -583,12 +583,13 @@ public actor WhisperEngine {
     /// here once, which is no worse than before. `transcribe(samples:)` takes
     /// its samples `consuming` so the batch path can do that.
     ///
-    /// The per-sample expression is the one the copying version used, so the
-    /// output is bit-for-bit the same, NaN included (`min`/`max` map a NaN
-    /// sample to 1). `vDSP_vclip` would pass NaN through, and Accelerate is
-    /// not available on Linux, where TranscriptionCore also builds.
+    /// Non-finite samples become silence first, whatever the gain turns out to
+    /// be: `whisper_full` must never see one, and an infinite peak would cancel
+    /// the gain (#439). A plain loop, since Accelerate is not available on
+    /// Linux, where TranscriptionCore also builds.
     static func normalize(_ samples: inout [Float]) {
         guard !samples.isEmpty else { return }
+        silenceNonFinite(&samples)
         let peak = peakMagnitude(samples)
         guard peak > 0 else { return }
         let target: Float = 0.5
@@ -596,6 +597,18 @@ public actor WhisperEngine {
         if gain <= 1.05 { return }
         samples.withUnsafeMutableBufferPointer { buf in
             for i in buf.indices { buf[i] = max(-1, min(1, buf[i] * gain)) }
+        }
+    }
+
+    /// Looks before it writes: a write to clean audio that the caller still
+    /// holds would copy the whole recording.
+    private static func silenceNonFinite(_ samples: inout [Float]) {
+        let first = samples.withUnsafeBufferPointer { buf in
+            buf.firstIndex { !$0.isFinite }
+        }
+        guard let first else { return }
+        samples.withUnsafeMutableBufferPointer { buf in
+            for i in first..<buf.count where !buf[i].isFinite { buf[i] = 0 }
         }
     }
 }

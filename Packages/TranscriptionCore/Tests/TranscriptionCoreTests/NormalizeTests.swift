@@ -52,7 +52,7 @@ final class NormalizeTests: XCTestCase {
 
     /// The copying `normalize` this replaced, with its `peakMagnitude` call
     /// written out so the reference shares no code with what it checks. The
-    /// in-place version must produce the same bits for every input.
+    /// in-place version must produce the same bits for every finite input.
     private static func referenceNormalize(_ samples: [Float]) -> [Float] {
         guard !samples.isEmpty else { return samples }
         var peak: Float = 0
@@ -67,7 +67,7 @@ final class NormalizeTests: XCTestCase {
     }
 
     private func assertMatchesReference(_ input: [Float], file: StaticString = #filePath, line: UInt = #line) {
-        // Bit patterns, so NaN compares equal to NaN and -0 differs from +0.
+        // Bit patterns, so -0 differs from +0.
         XCTAssertEqual(normalized(input).map(\.bitPattern),
                        Self.referenceNormalize(input).map(\.bitPattern),
                        file: file, line: line)
@@ -83,9 +83,35 @@ final class NormalizeTests: XCTestCase {
         assertMatchesReference([-0.25, 0.125, -0.0])      // negative peak, signed zero
         let subnormal = Float.leastNormalMagnitude / 8
         assertMatchesReference([subnormal, -3 * subnormal, 0.002])  // subnormals
-        assertMatchesReference([.infinity, 0.1])          // infinite peak → gain 0 → untouched
-        assertMatchesReference([.nan, 0.1, -0.05])        // NaN skipped by the peak, mapped like before
-        assertMatchesReference([.nan, .nan])
+    }
+
+    // MARK: - Non-finite samples (#439)
+
+    func test_non_finite_samples_become_silence_when_no_gain_is_applied() {
+        XCTAssertEqual(normalized([0.5, .nan, -0.5, .infinity, -.infinity]), [0.5, 0, -0.5, 0, 0])
+    }
+
+    func test_non_finite_samples_become_silence_when_gain_is_applied() {
+        XCTAssertEqual(normalized([.nan, 0.25, -0.125]), [0, 0.5, -0.25])
+    }
+
+    /// The gain comes from the real audio: an infinite peak used to cancel it.
+    func test_an_infinite_sample_does_not_cancel_the_gain() {
+        XCTAssertEqual(normalized([.infinity, 0.25]), [0, 0.5])
+    }
+
+    func test_a_buffer_with_no_finite_samples_becomes_silence() {
+        XCTAssertEqual(normalized([.nan, .infinity]), [0, 0])
+    }
+
+    func test_clean_audio_without_gain_is_not_copied() {
+        // `held` shares the buffer, so any write would move `samples`.
+        var samples = [Float](repeating: 0.5, count: 16_000)
+        let held = samples
+        let before = samples.withUnsafeBufferPointer { $0.baseAddress }
+        WhisperEngine.normalize(&samples)
+        let after = samples.withUnsafeBufferPointer { $0.baseAddress }
+        withExtendedLifetime(held) { XCTAssertEqual(before, after) }
     }
 
     func test_inPlace_matches_the_copying_normalize_on_random_audio() {
