@@ -4,41 +4,47 @@ import XCTest
 @testable import Mila
 
 /// Sits where the library is encoded for `recordings.json`. Counts the
-/// encodes, says how many ran on the main thread, and can run a block just
-/// before the next one: at that moment everything a speaker change writes
-/// ahead of the library is on disk, and the library is not.
+/// encodes, says how many ran on the main thread, and can stop the ones that
+/// did not: while they are held, everything a speaker change writes ahead of
+/// the library is on disk, and the library is not.
 private final class EncodeTap: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = NSCondition()
     private var total = 0
     private var onMain = 0
-    private var beforeNext: (() -> Void)?
+    private var beforeNextOnMain: (() -> Void)?
     private var refusing = false
     private var holding = false
-    private let gate = DispatchSemaphore(value: 0)
 
     var totalEncodes: Int { locked { total } }
     var mainThreadEncodes: Int { locked { onMain } }
 
-    func beforeNextEncode(_ body: @escaping () -> Void) { locked { beforeNext = body } }
+    /// Run `body` before the next encode on the main thread; nil forgets it.
+    func beforeNextMainThreadEncode(_ body: (() -> Void)?) { locked { beforeNextOnMain = body } }
     func refuseEncodes(_ refuse: Bool) { locked { refusing = refuse } }
 
     /// Hold every encode that runs off the main thread until `release()`.
     func holdBackgroundEncodes() { locked { holding = true } }
     func release() {
-        locked { holding = false }
-        gate.signal()
+        locked {
+            holding = false
+            lock.broadcast()
+        }
     }
 
     func encode(_ recordings: [Recording]) throws -> Data {
-        let (body, refuse, hold): ((() -> Void)?, Bool, Bool) = locked {
+        let body: (() -> Void)? = locked {
             total += 1
-            if Thread.isMainThread { onMain += 1 }
-            defer { beforeNext = nil }
-            return (beforeNext, refusing, holding && !Thread.isMainThread)
+            guard Thread.isMainThread else {
+                let deadline = Date(timeIntervalSinceNow: 10)
+                while holding, lock.wait(until: deadline) {}
+                return nil
+            }
+            onMain += 1
+            defer { beforeNextOnMain = nil }
+            return beforeNextOnMain
         }
         body?()
-        if hold { _ = gate.wait(timeout: .now() + 10) }
-        if refuse { throw CocoaError(.fileWriteOutOfSpace) }
+        if locked({ refusing }) { throw CocoaError(.fileWriteOutOfSpace) }
         return try RecordingStore.encodeLibrary(recordings)
     }
 
@@ -195,17 +201,32 @@ final class SpeakerNamingCrashSafetyTests: XCTestCase {
 
     /// Runs `change`, crashes at `point`, and starts the app again on what
     /// was on disk there.
+    ///
+    /// Both copies are taken on the main thread with no write in flight. A
+    /// copy made from the writer's own thread overlaps what the main thread
+    /// writes after handing the library over (the `.srt`), and copying a
+    /// folder stops at a temporary file that is gone by the time it gets
+    /// there. That left a "crash" with no library or no profiles in it.
     private func crash(_ point: CrashPoint, during change: @MainActor (Session) async -> Void,
                        in s: Session, line: UInt = #line) async throws -> Session {
         let fm = FileManager.default
         let early = tempRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let late = tempRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let root = s.root
-        s.tap.beforeNextEncode { try? fm.copyItem(at: root, to: early) }
+        let encodes = s.tap.totalEncodes
+        var copied: Result<Void, Error>?
+        let takeEarly = { copied = Result { try fm.copyItem(at: root, to: early) } }
+        // A library write on the main thread cannot be held: copy ahead of it.
+        s.tap.beforeNextMainThreadEncode(takeEarly)
+        s.tap.holdBackgroundEncodes()
         await change(s)
+        s.tap.beforeNextMainThreadEncode(nil)
+        if copied == nil { takeEarly() }
+        s.tap.release()
         s.store.waitForPendingWrites()
+        try copied?.get()
         try fm.copyItem(at: root, to: late)
-        XCTAssertTrue(fm.fileExists(atPath: early.path), "the change never wrote the library", line: line)
+        XCTAssertGreaterThan(s.tap.totalEncodes, encodes, "the change never wrote the library", line: line)
         switch point {
         case .beforeTheLibraryWrite:
             return open(early)
@@ -227,18 +248,20 @@ final class SpeakerNamingCrashSafetyTests: XCTestCase {
                                             in s: Session) async throws -> [Session] {
         let fm = FileManager.default
         let root = s.root
-        var copies: [URL] = []
+        var copies: [Result<URL, Error>] = []
         let watch = s.profiles.$profiles.dropFirst().sink { [tempRoot] _ in
             let copy = tempRoot!.appendingPathComponent(UUID().uuidString, isDirectory: true)
-            try? fm.copyItem(at: root, to: copy)
-            copies.append(copy)
+            copies.append(Result {
+                try fm.copyItem(at: root, to: copy)
+                return copy
+            })
         }
         s.tap.holdBackgroundEncodes()
         await change(s)
         watch.cancel()
         s.tap.release()
         s.store.waitForPendingWrites()
-        return copies.map(open)
+        return try copies.map { open(try $0.get()) }
     }
 
     /// `parts` are the observations the profile should hold, each counted once.
