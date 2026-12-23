@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import TranscriptionCore
 import OSLog
 
 private let compressorLog = Logger(subsystem: "io.island.whisper.IslandWhisper", category: "AudioCompressor")
@@ -64,11 +65,30 @@ enum AudioCompressor {
     /// 16 kHz mono float32 WAV in the temp dir, so the Python diarizer's
     /// `soundfile`/libsndfile backend (which can't read m4a) gets a plain
     /// WAV. Caller owns the returned temp file and should delete it.
+    ///
+    /// Each chunk goes straight to the file, so the recording is never held in
+    /// memory: Whisper's copy is usually there already.
     static func decodeToTempWAV(_ url: URL) throws -> URL {
-        let samples = try AudioConvert.loadAsWhisperSamples(url: url)
+        let input = try AVAudioFile(forReading: url)
         let temp = FileManager.default.temporaryDirectory
             .appendingPathComponent("mila-diar-\(UUID().uuidString).wav")
-        try AudioConvert.writeWhisperWAV(samples: samples, to: temp)
+        do {
+            // The pool releases the writer, which finishes the WAV header,
+            // before the caller is handed the path.
+            try autoreleasepool {
+                let format = WhisperAudioFormat.pcmFloat32
+                let output = try AVAudioFile(forWriting: temp,
+                                             settings: format.settings,
+                                             commonFormat: .pcmFormatFloat32,
+                                             interleaved: false)
+                try AudioConvert.forEachWhisperChunk(in: input, count: input.length) {
+                    try output.write(from: $0)
+                }
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            throw error
+        }
         return temp
     }
 }

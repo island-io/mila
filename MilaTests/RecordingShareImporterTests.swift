@@ -811,10 +811,19 @@ final class RecordingShareImporterTests: XCTestCase {
     }
 
     func test_stray_partial_files_are_swept_at_init() throws {
-        let stray = storeB.recordingsDirectory.appendingPathComponent("crashed import.wav.partial")
+        let stray = storeB.freshAudioURL(suggestedName: "crashed import")
+            .appendingPathExtension(RecordingShareImporter.partialSuffix)
         try Data(count: 10_000).write(to: stray)
         _ = makeImporter()
         XCTAssertFalse(FileManager.default.fileExists(atPath: stray.path))
+    }
+
+    /// The recordings folder can be one the user already downloads into (#474).
+    func test_another_programs_partial_file_is_not_swept() throws {
+        let foreign = storeB.recordingsDirectory.appendingPathComponent("lecture.mp4.partial")
+        try Data(count: 10_000).write(to: foreign)
+        _ = makeImporter()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: foreign.path))
     }
 
     // MARK: - Voice profiles

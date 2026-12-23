@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import OSLog
+import MilaKit
 
 private let summarizerLog = Logger(subsystem: "io.island.whisper.IslandWhisper",
                                    category: "RecordingSummarizer")
@@ -61,6 +62,11 @@ final class RecordingSummarizer: ObservableObject {
 
     private let runLLM: RunLLM
 
+    /// The user's own name ("Your name", Settings → Speakers), for the
+    /// summary prompt's `{{MY_NAME}}`. A closure so the summarizer does not
+    /// hold a settings object it has no other use for.
+    private let myName: @MainActor () -> String?
+
     /// Background work tracked per-recording so a second `summarizeIfNeeded`
     /// call for the same id (e.g. a re-transcribe trigger) doesn't spawn
     /// two overlapping CLI invocations.
@@ -78,18 +84,25 @@ final class RecordingSummarizer: ObservableObject {
     /// transcript, a summary-language pick, a `.milashare` re-import — any of
     /// them can change the row while the call is out, and requests that
     /// arrive meanwhile hit the dedup guard. So the completion compares the
-    /// LIVE row's `fullText` and summary-language override against the
+    /// LIVE row's prompt transcript (`promptTranscript(for:)`) and
+    /// summary-language override against the
     /// snapshot (`completion(of:token:produced:)`): if either moved, the
     /// output is discarded and one follow-up runs from the live row. That
     /// replaces #313's language-only `replayIfSummaryLanguageChanged` rather
     /// than adding a second mechanism next to it.
+    ///
+    /// The snapshot is taken when the run is requested and re-taken once,
+    /// before the call, only after waiting for the app's own post-pass
+    /// writes (`awaitAutomaticUpdates`); hence the `var`s.
     private struct InFlightRun {
         /// Identifies THIS run, so a completion only acts on its own state:
         /// after `cancel(recordingID:)` a newer run for the same id can start
         /// while the cancelled task is still unwinding.
         let token: UUID
         let task: Task<Void, Never>
-        let inputs: SummaryInputs
+        var inputs: SummaryInputs
+        var metadataTemplate: String
+        var metadataFacts: String
         /// The global output language the run resolved against. The
         /// completion re-resolves the LIVE row's prompt language against
         /// this same global value: what matters is the language the prompt
@@ -97,7 +110,7 @@ final class RecordingSummarizer: ObservableObject {
         /// already resolved to English, or normalising an unrecognised stored
         /// code to Default, costs no call. A GLOBAL flip mid-flight with no
         /// request keeps the result, as it always has.
-        let globalLanguage: LiveAISettings.OutputLanguage
+        var globalLanguage: LiveAISettings.OutputLanguage
         /// Starts as the run's own `force`; any `regenerate` that hits the
         /// dedup guard sets it, so the output is stored with force semantics
         /// (overwriting a summary another path stored meanwhile) and a
@@ -127,6 +140,7 @@ final class RecordingSummarizer: ObservableObject {
         let prompt: String
         let transcript: String
         let openAIBaseURL: String
+        let contextFilePath: String
     }
 
     /// How a completed call is handled — see `completion(of:token:produced:)`.
@@ -200,6 +214,46 @@ final class RecordingSummarizer: ObservableObject {
     /// so it follows the user's preference set in Settings → AI Provider.
     var timeoutSeconds: TimeInterval { llmSettings.cliTimeout }
 
+    /// How long a run waits for its context file before calling without it
+    /// (`SummaryPromptContext.readContextFile`). `cliTimeout` bounds only the
+    /// call itself, so without this a read stuck on a dead network share held
+    /// a `maxConcurrent` slot until the run was cancelled. A `var` so tests
+    /// can shorten it.
+    var contextReadTimeout: TimeInterval = SummaryPromptContext.contextReadTimeout
+
+    /// Reads the context file. Test seam: production uses
+    /// `SummaryPromptContext.loadContextFile`, which a test cannot make
+    /// stall the way a dead network share does.
+    var loadContextFile: @Sendable (String) -> SummaryPromptContext.ContextFileState = {
+        SummaryPromptContext.loadContextFile(at: $0)
+    }
+
+    /// Waits for what the app itself writes to a recording right after a
+    /// transcription pass, and says whether there was anything to wait for:
+    /// the voice match that names recognised speakers
+    /// (`OfflineVoiceEmbedder.matchAfterPass`) and, when the summary prompt
+    /// uses `{{TITLE}}` (`includingTitle`), the background auto-title job
+    /// (`PostRecordingCoordinator.awaitAutoTitle`).
+    ///
+    /// Both start in the same turn as the summary and usually finish while
+    /// its call is out. The completion compares the row's speaker-labelled
+    /// transcript and prompt facts against the run's snapshot, so each of
+    /// those writes made the run stale: the first result was thrown away and
+    /// a second full call ran, on every such recording, delaying the
+    /// Obsidian export with it. Waiting first costs seconds and one call,
+    /// with the names in it. A rename the USER makes while the call is out is
+    /// not waited for and still re-runs, so the summary follows it.
+    ///
+    /// Late-bound by `MilaApp`, which builds both writers after the
+    /// summarizer. Nil: nothing to wait for.
+    typealias AwaitAutomaticUpdates = @MainActor (_ recordingID: UUID, _ includingTitle: Bool) async -> Bool
+    var awaitAutomaticUpdates: AwaitAutomaticUpdates?
+
+    /// Upper bound on that wait. Past it the call goes out with the row as it
+    /// is then, and a write that arrives later makes the run stale the
+    /// ordinary way (one follow-up).
+    var automaticUpdatesTimeout: TimeInterval = 60
+
     /// `runLLM` defaults to the real CLI invocation (`LLMRunner.run`).
     /// Tests pass a deterministic stub to remove the subprocess-timing
     /// dependency. The default forwards exactly the arguments
@@ -207,6 +261,7 @@ final class RecordingSummarizer: ObservableObject {
     init(store: RecordingStore,
          llmSettings: LLMSettings,
          liveAISettings: LiveAISettings,
+         myName: @escaping @MainActor () -> String? = { nil },
          runLLM: @escaping RunLLM = { tool, prompt, transcript, executableOverride, model, extraArgs, timeout, openAIBaseURL, openAIAPIKey, jsonMode, transport in
              try await LLMRunner.run(
                  tool: tool,
@@ -228,6 +283,7 @@ final class RecordingSummarizer: ObservableObject {
         self.store = store
         self.llmSettings = llmSettings
         self.liveAISettings = liveAISettings
+        self.myName = myName
         self.runLLM = runLLM
 
         // Backfill on off→on transitions of LLM configured-ness. The
@@ -546,7 +602,7 @@ final class RecordingSummarizer: ObservableObject {
         // the running call (same inputs) or gets a follow-up (new inputs).
         if var run = inFlight[id] {
             if force {
-                if run.inputs == summaryInputs(for: recording) {
+                if run.inputs.contextFilePath.isEmpty, run.inputs == summaryInputs(for: recording) {
                     run.regenerateFolded = true
                     summarizerLog.log("\(self.shortID(id), privacy: .public): already in flight — regenerate folded into it")
                 } else {
@@ -562,8 +618,13 @@ final class RecordingSummarizer: ObservableObject {
         }
         let globalLanguage = liveAISettings.outputLanguage
         let inputs = summaryInputs(for: recording)
+        let metadataTemplate = liveAISettings.summaryPrompt
+        let metadataFacts = SummaryPromptContext.resolveVariables(
+            in: metadataTemplate, recording: recording, myName: myName())
         let hasLanguageOverride = recording.summaryLanguage != nil
         let timeout = timeoutSeconds
+        let contextTimeout = contextReadTimeout
+        let loadContext = loadContextFile
         // OpenAI-compatible config captured up front so the detached call
         // doesn't depend on `self` (mirrors tool/prompt/etc. above). Summary
         // is free-text, so `jsonMode` is false; `transport` stays nil so the
@@ -630,18 +691,41 @@ final class RecordingSummarizer: ObservableObject {
                 }
             }
             do {
+                // The app's own post-pass writes (a voice match naming
+                // speakers, an auto-title) go in before the call is built,
+                // rather than arriving mid-call and costing a second one.
+                // See `awaitAutomaticUpdates`.
+                var callInputs = inputs
+                if let self, let settled = await self.settleAutomaticUpdates(id: id, token: token) {
+                    callInputs = settled
+                }
+                try Task.checkCancellation()
                 // Routed through the injected `runLLM` seam (defaults to
                 // `LLMRunner.run`) so tests can return canned output without
                 // spawning a real CLI subprocess.
+                // A file on a disconnected/slow volume must not freeze the
+                // recording controls. Never read it in summaryInputs, which
+                // is also used synchronously by the dedup guard. Bounded: a
+                // read that has not answered within `contextTimeout` comes
+                // back `.unavailable` and the call goes out without it.
+                let context = await SummaryPromptContext.readContextFile(at: callInputs.contextFilePath,
+                                                                        timeout: contextTimeout,
+                                                                        load: loadContext)
+                try Task.checkCancellation()
+                if let context, context != .notSet, context.text == nil {
+                    // A keyword, never the path or the file's text.
+                    summarizerLog.log("\(self?.shortID(id) ?? "?", privacy: .public): context file not used (\(context.logName, privacy: .public)) — summarizing without it")
+                }
+                let prompt = SummaryPromptContext.prompt(callInputs.prompt, withContext: context?.text)
                 let raw = try await runLLM(
-                    inputs.tool,
-                    inputs.prompt,
-                    inputs.transcript,
-                    inputs.executableOverride,
-                    inputs.model.isEmpty ? nil : inputs.model,
-                    inputs.extraArgs,
+                    callInputs.tool,
+                    prompt,
+                    callInputs.transcript,
+                    callInputs.executableOverride,
+                    callInputs.model.isEmpty ? nil : callInputs.model,
+                    callInputs.extraArgs,
                     timeout,
-                    inputs.openAIBaseURL,
+                    callInputs.openAIBaseURL,
                     openAIAPIKey,
                     false,
                     nil
@@ -756,8 +840,43 @@ final class RecordingSummarizer: ObservableObject {
         inFlight[id] = InFlightRun(token: token,
                                    task: task,
                                    inputs: inputs,
+                                   metadataTemplate: metadataTemplate,
+                                   metadataFacts: metadataFacts,
                                    globalLanguage: globalLanguage,
                                    force: force)
+    }
+
+    /// Wait, bounded by `automaticUpdatesTimeout`, for `awaitAutomaticUpdates`.
+    /// When it waited for anything, re-take this run's snapshot from the live
+    /// row, so the call carries what those writes put there and the
+    /// completion does not read them as the row having moved on. Returns the
+    /// inputs to call with, or nil to keep the request-time snapshot: nothing
+    /// was pending, the run was cancelled or replaced, or the row is gone.
+    private func settleAutomaticUpdates(id: UUID, token: UUID) async -> SummaryInputs? {
+        guard let settle = awaitAutomaticUpdates else { return nil }
+        let includingTitle = liveAISettings.summaryPrompt.contains("{{TITLE}}")
+        let bound = automaticUpdatesTimeout
+        switch await BoundedWait.result(within: bound, { await settle(id, includingTitle) }) {
+        case nil, .finished(false):
+            return nil
+        case .finished(true):
+            break
+        case .timedOut:
+            summarizerLog.log("\(self.shortID(id), privacy: .public): automatic naming still running after \(bound, privacy: .public)s — summarizing the row as it is")
+        }
+        guard var run = inFlight[id], run.token == token, let live = liveRecording(id) else { return nil }
+        let refreshed = summaryInputs(for: live)
+        run.inputs = refreshed
+        run.metadataTemplate = liveAISettings.summaryPrompt
+        run.metadataFacts = SummaryPromptContext.resolveVariables(
+            in: run.metadataTemplate, recording: live, myName: myName())
+        run.globalLanguage = liveAISettings.outputLanguage
+        // A `regenerate` that arrived during the wait asked for the current
+        // row under the current settings, which is what this snapshot is.
+        run.regenerateWithNewInputs = false
+        inFlight[id] = run
+        summarizerLog.log("\(self.shortID(id), privacy: .public): automatic updates settled — transcript=\(refreshed.transcript.count, privacy: .public)c")
+        return refreshed
     }
 
     /// Everything `runSummary` builds a call from, resolved now. Also used
@@ -782,8 +901,16 @@ final class RecordingSummarizer: ObservableObject {
         // pick while the call is out is caught by the completion.
         let promptLanguageName = Self.promptLanguageName(for: recording,
                                                          global: liveAISettings.outputLanguage)
-        let basePrompt = liveAISettings.summaryPrompt
-            .replacingOccurrences(of: "{{LANGUAGE}}", with: promptLanguageName)
+        // The user's prompt with this recording's facts filled in, behind
+        // the optional context file. Both are resolved per run: the file is
+        // re-read each time, so an edit to it reaches the next summary, and
+        // either one changing makes a `regenerate` a different call.
+        let facts = SummaryPromptContext.resolveVariables(
+            in: liveAISettings.summaryPrompt
+                .replacingOccurrences(of: "{{LANGUAGE}}", with: promptLanguageName),
+            recording: recording,
+            myName: myName())
+        let basePrompt = facts
         // Wrap the user's plain-text summary prompt so the one-shot call
         // also returns action items. Restores the summary + action-items
         // pair the pre-#87 inline final Live-AI tick used to produce. See
@@ -797,8 +924,34 @@ final class RecordingSummarizer: ObservableObject {
                              extraArgs: llmSettings.extraArgsTokens,
                              promptLanguageName: promptLanguageName,
                              prompt: prompt,
-                             transcript: recording.fullText,
-                             openAIBaseURL: llmSettings.openAIBaseURL)
+                             transcript: Self.promptTranscript(for: recording),
+                             openAIBaseURL: llmSettings.openAIBaseURL,
+                             contextFilePath: llmSettings.summaryContextFile)
+    }
+
+    /// The transcript a summary call is built from: one line per speaker
+    /// turn, prefixed with the speaker's display name when the recording was
+    /// diarized. Same rendering the Send action and the MCP server use
+    /// (`TranscriptFormatter.plainText`), so the summary can attribute a
+    /// decision or a task to the person who said it. `fullText` alone is the
+    /// plain join with no labels, which left the model writing "the main
+    /// speaker" for a recording whose speakers were all named.
+    ///
+    /// Falls back to `fullText` for a recording with no speaker labels, and
+    /// when the labelled rendering comes out empty (segments that carry a
+    /// speaker but no text), so the "is there anything to summarize" gates,
+    /// which read `fullText`, never disagree with what is sent.
+    ///
+    /// The staleness check in `completion(of:token:produced:)` compares this
+    /// same rendering, so renaming a speaker while a call is out counts as
+    /// the row having moved on: the follow-up carries the new name.
+    static func promptTranscript(for recording: Recording) -> String {
+        let labelled = TranscriptFormatter.plainText(segments: recording.segments,
+                                                     fallback: recording.fullText,
+                                                     names: recording.speakerNames)
+        return labelled.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? recording.fullText
+            : labelled
     }
 
     /// Decide what a completed call (`token`) does with its output. Called
@@ -827,8 +980,11 @@ final class RecordingSummarizer: ObservableObject {
         guard let live = liveRecording(id) else { return .proceed(run) }
         let reason: String
         let liveLanguage = Self.promptLanguageName(for: live, global: run.globalLanguage)
-        if live.fullText != run.inputs.transcript || liveLanguage != run.inputs.promptLanguageName {
-            reason = "transcript or summary language changed mid-flight"
+        if Self.promptTranscript(for: live) != run.inputs.transcript
+            || liveLanguage != run.inputs.promptLanguageName
+            || SummaryPromptContext.resolveVariables(in: run.metadataTemplate,
+                                                       recording: live, myName: myName()) != run.metadataFacts {
+            reason = "transcript, metadata or summary language changed mid-flight"
         } else if run.regenerateWithNewInputs {
             reason = "regenerate with new inputs requested mid-flight"
         } else if run.regenerateFolded, !produced {

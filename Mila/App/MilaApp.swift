@@ -576,9 +576,11 @@ struct MilaApp: App {
         }
         let liveDiar = LiveSpeakerDiarizer()
         let liveSession = LiveAISession(llmSettings: llm, liveAISettings: liveAI)
+        let speakerIdentity = SpeakerIdentitySettings()
         let summarizer = RecordingSummarizer(store: store,
                                              llmSettings: llm,
-                                             liveAISettings: liveAI)
+                                             liveAISettings: liveAI,
+                                             myName: { [speakerIdentity] in speakerIdentity.resolvedName })
         // Speaker-name SUGGESTIONS (issue #348): "Your name" for the one voice
         // on a mic-only recording, and names the transcript states, offered
         // for one-click accept. Runs once per fresh completion, after that
@@ -586,7 +588,6 @@ struct MilaApp: App {
         // `finalizeTail`, `suggestIfPending` in `onSummaryFinished`). Owned
         // by `actions` (strong, like its other late-bound collaborators);
         // every closure here holds it weakly.
-        let speakerIdentity = SpeakerIdentitySettings()
         let nameSuggester = SpeakerNameSuggester(store: store,
                                                  llmSettings: llm,
                                                  liveAISettings: liveAI,
@@ -928,6 +929,20 @@ struct MilaApp: App {
             offlineEmbedder.matchAfterPass(recordingID: rec.id)
         }
 
+        // The summary the callback above starts waits, bounded, for the
+        // names this match writes and (when its prompt uses `{{TITLE}}`) for
+        // the auto-title job, so neither arrives mid-call and makes it run
+        // twice. The match is registered in the same synchronous turn as the
+        // summary request, before the summary's task body can run. See
+        // `RecordingSummarizer.awaitAutomaticUpdates`.
+        summarizer.awaitAutomaticUpdates = { [weak offlineEmbedder, weak coordinator] recordingID, includingTitle in
+            var waited = await offlineEmbedder?.awaitMatch(for: recordingID) ?? false
+            if includingTitle, await coordinator?.awaitAutoTitle(for: recordingID) ?? false {
+                waited = true
+            }
+            return waited
+        }
+
         // Auto-drop accidental short+empty captures (issue #61). A recording
         // that finishes transcription with no text AND under the user's
         // minimum-duration threshold (Settings ▸ Storage, default 5s, 0 = keep
@@ -1126,7 +1141,7 @@ struct MilaApp: App {
         // this body when it publishes, and each evaluation re-diffs every
         // scene below — see `AppSceneChurnProbe` for why that is counted.
         let _ = AppSceneChurnProbe.noteBodyEvaluation()
-        WindowGroup("Mila") {
+        WindowGroup("Mila", id: "main") {
             ContentView()
                 .environmentObject(store)
                 .environmentObject(storageSettings)
@@ -1174,7 +1189,12 @@ struct MilaApp: App {
                 .task { startMeetingDetectionIfNeeded() }
                 .task { await simulateMeetingEndedIfRequested() }
                 .task { await simulateSilentMicrophoneIfRequested() }
-                .task { await wireLiveAIPipeline() }
+                .task {
+                    #if DEBUG
+                    seedUITestTranscriptIfRequested()
+                    #endif
+                    startLivePipelineWiringOnce()
+                }
                 .task { await injectFixtureWavIfRequested() }
                 .task { await runFinalizeRegressionIfRequested() }
                 .task { recordingSummarizer.backfillIfNeeded() }
@@ -1236,6 +1256,10 @@ struct MilaApp: App {
                 .environmentObject(mcpAccessSettings)
                 .environmentObject(claudeSetupSettings)
                 .environmentObject(obsidianExporter)
+                // Register ONLY this window with the resident controller:
+                // X hides it (keeping the recording and view state alive)
+                // instead of destroying it. Settings/panels are untouched.
+                .background(MenuBarMainWindowBridge(controller: appDelegate.menuBarWindow))
         }
         .commands {
             CommandGroup(after: .appInfo) {
@@ -1285,6 +1309,16 @@ struct MilaApp: App {
                 }
             }
         }
+
+        // Resident menu-bar control. A leaf scene: it observes the app
+        // delegate's model, never re-evaluating this App body on each state
+        // change (and never subscribing to progress/meters).
+        MenuBarExtra {
+            MenuBarMenuView(controller: appDelegate.menuBar)
+        } label: {
+            MenuBarStatusLabel(controller: appDelegate.menuBar)
+        }
+        .menuBarExtraStyle(.menu)
 
         Settings {
             SettingsView()
@@ -1367,6 +1401,27 @@ struct MilaApp: App {
         BundleRelocator.relocateIfNeeded()
     }
 
+    #if DEBUG
+    /// Keep the initial window launch on the ordinary seeded-recording path.
+    /// Add the trim fixture once the main content has mounted.
+    private func seedUITestTranscriptIfRequested() {
+        let arguments = CommandLine.arguments
+        guard arguments.contains("--ui-test-clean-store"),
+              arguments.contains("--ui-test-seed-recording"),
+              ProcessInfo.processInfo.environment["MILA_UI_TEST_SEED_TRANSCRIPT_LINES"] == "1",
+              store.recordings.count == 1,
+              var seed = store.recordings.first,
+              seed.audioFileName == "seed.wav",
+              seed.segments.isEmpty else { return }
+        seed.segments = [
+            TranscriptSegment(start: 0, end: 0.5, text: "First seeded transcript line."),
+            TranscriptSegment(start: 0.5, end: 1, text: "Second seeded transcript line.")
+        ]
+        seed.fullText = seed.segments.map(\.text).joined(separator: " ")
+        store.update(seed)
+    }
+    #endif
+
     private func wireDelegate() {
         appDelegate.transcription = transcription
         appDelegate.session = session
@@ -1378,6 +1433,14 @@ struct MilaApp: App {
         // wiring ran).
         appDelegate.configImporter = configImporter
         appDelegate.shareImporter = shareImporter
+        appDelegate.configureMenuBar(actions: actions,
+                                     transcription: transcription,
+                                     liveAISettings: liveAISettings,
+                                     session: session,
+                                     postRecording: postRecording,
+                                     shareImporter: shareImporter,
+                                     configImporter: configImporter,
+                                     store: store)
         appDelegate.flushBufferedOpens()
         // Normally already done at launch; a no-op then.
         appDelegate.startScreenLockObserversIfNeeded()
@@ -1802,9 +1865,37 @@ struct MilaApp: App {
         return (samples, Double(sampleRate))
     }
 
+    /// Start `wireLiveAIPipeline` exactly once, for the life of the app.
+    ///
+    /// It used to run as the main window's own `.task`, which SwiftUI cancels
+    /// when that window closes — and Mila keeps running and recording with its
+    /// window closed (menu bar, hotkey, meeting prompt). With the observer gone
+    /// nothing armed the live transcriber for the next recording, while
+    /// `session.onLiveSamples` could still point at it: the next windowless
+    /// meeting was saved from whatever the transcriber held — in builds before
+    /// #317 an earlier meeting's whole transcript, copied into every later
+    /// recording until relaunch; since then at most the last ~30 s of the
+    /// buffer, saved as final. Reopening the window started a SECOND copy whose
+    /// first `.recording` event called `transcriber.start()` mid-recording and
+    /// wiped the live transcript so far, and every extra window added another.
+    ///
+    /// So the window's `.task` only kicks it off; the loop runs in an
+    /// unstructured task the delegate holds, which a closing window does not
+    /// cancel and a reopening one does not duplicate.
+    @MainActor
+    private func startLivePipelineWiringOnce() {
+        guard appDelegate.livePipelineWiring == nil else { return }
+        appDelegate.livePipelineWiring = Task { @MainActor in
+            await wireLiveAIPipeline()
+        }
+    }
+
     /// MilaApp is a struct so we can't `[weak self]` here — but every
     /// dependency is a `@StateObject` (reference type), which is what
     /// the closures actually need. Captured directly by reference.
+    ///
+    /// Runs for the life of the app — start it only through
+    /// `startLivePipelineWiringOnce()`.
     @MainActor
     private func wireLiveAIPipeline() async {
         let transcriber = liveTranscriber
@@ -2626,9 +2717,30 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     weak var configImporter: MilaConfigImporter?
     weak var shareImporter: RecordingShareImporter?
 
+    /// Resident window + menu-bar leaf. Both live for the app's lifetime with
+    /// the delegate, not with a window/menu that can close. Neither is an
+    /// App-level `@StateObject`, so their publishes never re-evaluate
+    /// `MilaApp.body`.
+    let menuBar = MenuBarController()
+    let menuBarWindow: MenuBarWindowController
+
+    override convenience init() {
+        self.init(menuBarWindow: MenuBarWindowController(defaults: MenuBarDefaults.resolve()))
+    }
+
+    /// Tests pass a controller with a no-op `activate` and their own
+    /// defaults suite, so a restore never pulls the test host to the front.
+    init(menuBarWindow: MenuBarWindowController) {
+        self.menuBarWindow = menuBarWindow
+        super.init()
+    }
+
     private var didShutDown = false
     private var screenLockObserversInstalled = false
     private var windowChromeObserversInstalled = false
+    /// The live-pipeline observer (`MilaApp.wireLiveAIPipeline`), held here so
+    /// it lives as long as the app. See `MilaApp.startLivePipelineWiringOnce`.
+    var livePipelineWiring: Task<Void, Never>?
     /// `.milaconfig` / `.milashare` URLs delivered by a cold launch
     /// (double-click while Mila was not running) before `wireDelegate()`
     /// connected the importers. Drained by `flushBufferedOpens()`.
@@ -2694,6 +2806,9 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Quit (Cmd+Q or the menu item) must never show the background
+        // explanation or hide a window on the way out.
+        menuBarWindow.beginTermination()
         if didShutDown { return .terminateNow }
         didShutDown = true
         Task { @MainActor [weak self] in
@@ -2703,7 +2818,22 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
+    /// Closing every window must not end the app: capture and background
+    /// transcription keep running behind the menu-bar icon. Explicit still,
+    /// even though macOS does not generally quit non-document apps.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    /// Dock click / `open` on the running app brings the SAME resident window
+    /// back (deminiaturizing first), rather than creating a second window.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // AppKit should only handle reopening if we have no resident window.
+        !menuBarWindow.restoreMainWindow()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        menuBarWindow.beginTermination()
         // Backstop: if `applicationShouldTerminate` was bypassed (e.g. a force
         // quit through the dock), we still get a chance to free the metal
         // context here. A second call is a no-op via `didShutDown`.
@@ -2711,6 +2841,167 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
             didShutDown = true
             Task { @MainActor [weak self] in await self?.gracefulShutdown() }
         }
+    }
+
+    /// Wire the menu-bar leaf to the existing controllers. Idempotent — the
+    /// main window's `.onAppear` can run more than once.
+    func configureMenuBar(actions: QuickActionsController,
+                          transcription: TranscriptionService,
+                          liveAISettings: LiveAISettings,
+                          session: RecordingSession,
+                          postRecording: PostRecordingCoordinator,
+                          shareImporter: RecordingShareImporter,
+                          configImporter: MilaConfigImporter,
+                          store: RecordingStore) {
+        guard !menuBar.isConfigured else { return }
+        menuBarWindow.statusProvider = { [weak menuBar] in
+            menuBar?.currentStatus() ?? .ready
+        }
+        menuBarWindow.blockingStateProvider = {
+            Self.blockingUIState(actions: actions,
+                                 transcription: transcription,
+                                 postRecording: postRecording,
+                                 shareImporter: shareImporter,
+                                 configImporter: configImporter,
+                                 store: store).isBlocking
+        }
+
+        let runtime = MenuBarController.Runtime(
+            input: {
+                MenuBarStatusInput(
+                    activeJob: actions.activeJob,
+                    sessionState: session.state,
+                    isStoppingRecording: actions.isStoppingRecording,
+                    isModelPreparationBlockingStart: actions.modelPreparationBlocksRecordStart,
+                    isImporting: shareImporter.isImporting
+                        || shareImporter.isStaging
+                        || Self.isFileImport(actions.activeJob),
+                    isTranscriptionBusy: Self.hasTranscriptionWork(transcription)
+                )
+            },
+            start: { microphone, appAudio in
+                await actions.toggleRecord(microphone: microphone, appAudio: appAudio)
+            },
+            stop: {
+                await actions.stopRecording()
+            },
+            startBegan: {
+                actions.isRecording || actions.isStartingRecording
+            },
+            blockingState: {
+                Self.blockingUIState(actions: actions,
+                                     transcription: transcription,
+                                     postRecording: postRecording,
+                                     shareImporter: shareImporter,
+                                     configImporter: configImporter,
+                                     store: store)
+            },
+            revealIfHidden: { [weak self] mode in
+                self?.menuBarWindow.revealIfHidden(mode)
+            },
+            restoreMainWindow: { [weak self] in
+                self?.menuBarWindow.restoreMainWindow() ?? false
+            }
+        )
+        menuBar.configure(runtime: runtime,
+                          changes: [
+                              actions.objectWillChange.eraseToAnyPublisher(),
+                              session.objectWillChange.eraseToAnyPublisher(),
+                              postRecording.objectWillChange.eraseToAnyPublisher(),
+                              shareImporter.objectWillChange.eraseToAnyPublisher(),
+                              configImporter.objectWillChange.eraseToAnyPublisher(),
+                              store.objectWillChange.eraseToAnyPublisher(),
+                              liveAISettings.$transcribeWhileRecording.map { _ in () }.eraseToAnyPublisher(),
+                              liveAISettings.$forceLiveAIOnLowEndHardware.map { _ in () }.eraseToAnyPublisher(),
+                              Self.menuBarTranscriptionChanges(transcription)
+                          ])
+    }
+
+    /// Menu-relevant transcription changes only. Deliberately excludes
+    /// `$progress`: the menu derives Processing from the deduplicated job
+    /// IDs/state below, and an `objectWillChange` subscription would wake it
+    /// at whisper's progress cadence.
+    static func menuBarTranscriptionChanges(_ service: TranscriptionService) -> AnyPublisher<Void, Never> {
+        let publishers: [AnyPublisher<Void, Never>] = [
+            service.$activeRecordingID.map { _ in () }.eraseToAnyPublisher(),
+            service.$pendingIDs.map { _ in () }.eraseToAnyPublisher(),
+            service.$stoppingRecordingID.map { _ in () }.eraseToAnyPublisher(),
+            service.$diarizingRecordingID.map { _ in () }.eraseToAnyPublisher(),
+            service.$speakerFinalizationPendingIDs.map { _ in () }.eraseToAnyPublisher(),
+            service.$isPreparingModel.map { _ in () }.eraseToAnyPublisher(),
+            service.$lastError.map { _ in () }.eraseToAnyPublisher()
+        ]
+        var merged = publishers[0]
+        for publisher in publishers.dropFirst() {
+            merged = merged.merge(with: publisher).eraseToAnyPublisher()
+        }
+        return merged
+    }
+
+    /// `activeJob` intentionally has no URL-free accessor for its import case,
+    /// so the controller's file-import state is detected from the job itself.
+    static func isFileImport(_ job: QuickActionsController.ActiveJob) -> Bool {
+        if case .importingFile = job { return true }
+        return false
+    }
+
+    /// Deduplicated job IDs/state only. Never `TranscriptionService.progress`;
+    /// adding that here would reintroduce the #280 class of App-level churn
+    /// through a new observer.
+    static func hasTranscriptionWork(_ service: TranscriptionService) -> Bool {
+        service.activeRecordingID != nil
+            || service.stoppingRecordingID != nil
+            || service.diarizingRecordingID != nil
+            || !service.speakerFinalizationPendingIDs.isEmpty
+            || !service.pendingIDs.isEmpty
+    }
+
+    /// Existing blocking UI in ContentView. The leaf observes this set and
+    /// reveals the resident window when one appears while it is hidden,
+    /// leaving the original alerts/sheets/errors untouched.
+    ///
+    /// Split by what raised it, because that decides whether the reveal may
+    /// take focus (`MenuBarPolicy.reveal(from:to:userIsActing:)`).
+    /// `transcription.lastError` is a background alert: a failed remote
+    /// server check seconds after Start, or "Live transcription failed",
+    /// sets it mid-recording with no user action, typically while the user
+    /// is in a call, so it shows the window without activating Mila. One
+    /// raised while a menu Start or Stop is still in flight (a refused
+    /// Start) counts as the user's and takes focus. Everything else here
+    /// follows something the user just did and keeps the activating reveal.
+    ///
+    /// Only UI that waits for the user belongs here. `postRecording`'s
+    /// activity banner is left out even when it is an error: `postStatus`
+    /// clears it after 5 s, so revealing a hidden window for it stole focus
+    /// for a toast that was gone by the time anyone looked. And because the
+    /// reveal fires on the set's false→true edge, a banner already up hid
+    /// the edge of a real prompt appearing behind it.
+    ///
+    /// Nor does the What's New sheet (`UpdaterViewModel.availableUpdate`):
+    /// Sparkle's scheduled background check sets it with no user action, so
+    /// revealing for it pulled the window forward and took keyboard focus in
+    /// the middle of whatever the user was doing (a call, typically). The
+    /// value stays set until the user answers the sheet, so nothing is lost
+    /// by waiting for them to open the window.
+    static func blockingUIState(actions: QuickActionsController,
+                                transcription: TranscriptionService,
+                                postRecording: PostRecordingCoordinator,
+                                shareImporter: RecordingShareImporter,
+                                configImporter: MilaConfigImporter,
+                                store: RecordingStore) -> MenuBarBlockingState {
+        let userPrompt = actions.microphonePermissionMissing
+            || actions.screenRecordingPermissionMissing
+            || actions.sleepInterruption != nil
+            || actions.noSoundWarningShown
+            || postRecording.pending != nil
+            || configImporter.pending != nil
+            || configImporter.errorMessage != nil
+            || shareImporter.pending != nil
+            || shareImporter.errorMessage != nil
+            || store.trimNotice != nil
+            || actions.isAppPickerShown
+        return MenuBarBlockingState(userPrompt: userPrompt,
+                                    backgroundAlert: transcription.lastError != nil)
     }
 
     /// Subscribe to the events that affect a live recording:
