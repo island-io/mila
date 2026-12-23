@@ -163,12 +163,13 @@ final class LiveSpeakerDiarizer: ObservableObject {
     private var stdinPipe: Pipe?
     private var stdoutHandle: FileHandle?
     private var stderrHandle: FileHandle?
-    private var stdoutBuffer = Data()
+    /// Handles the current daemon's stdout, one line at a time. See
+    /// `startStdoutReader()`.
+    private var stdoutTask: Task<Void, Never>?
     /// Pending one-shot response continuations. Each `embed` command
     /// resolves the next one — daemon protocol is strictly request /
     /// response so first-in-first-out.
     private var pending: [CheckedContinuation<EmbedResponse, Never>] = []
-    private var stderrTask: Task<Void, Never>?
     /// Tail of the chained background-diarize tasks. Each `submit(...)`
     /// chains a new Task that awaits the previous one before running
     /// `process(...)`, so the chain enforces FIFO over the daemon and
@@ -264,18 +265,30 @@ final class LiveSpeakerDiarizer: ObservableObject {
         }
         diarLog.log("starting daemon python=\(pythonPath, privacy: .public)")
 
-        let script = Self.daemonScript
-        let stdin = Self.makeDaemonStdinPipe()
-        let stdout = Pipe()
-        let stderr = Pipe()
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: pythonPath)
-        process.arguments = ["-u", "-c", script, modelsPath]
         var env = ProcessInfo.processInfo.environment
         for (k, v) in SpeakerDiarizer.pythonEnvironment() {
             env[k] = v
         }
-        process.environment = env
+        await launchDaemon(executableURL: URL(fileURLWithPath: pythonPath),
+                           arguments: ["-u", "-c", Self.daemonScript, modelsPath],
+                           environment: env,
+                           session: session)
+    }
+
+    /// The part of `start()` that runs once its checks pass. Separate so tests
+    /// can run a shell script that speaks the daemon's line protocol, without
+    /// the bundled Python runtime.
+    func launchDaemon(executableURL: URL,
+                      arguments: [String],
+                      environment: [String: String] = ProcessInfo.processInfo.environment,
+                      session: Int? = nil) async {
+        let stdin = Self.makeDaemonStdinPipe()
+        let stdout = Pipe()
+        let stderr = Pipe()
+        let process = Process()
+        process.executableURL = executableURL
+        process.arguments = arguments
+        process.environment = environment
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = stderr
@@ -325,18 +338,22 @@ final class LiveSpeakerDiarizer: ObservableObject {
         process?.terminate()
         process = nil
         stdinPipe = nil
-        // Detach the readability handler BEFORE dropping the handle: bytes
+        // Detach the readability handlers BEFORE dropping the handles: bytes
         // still buffered in the dying daemon's stdout pipe would otherwise
         // keep arriving through the old handler and get matched against the
-        // NEXT daemon's `pending` queue.
+        // NEXT daemon's `pending` queue. Nobody drains the pipes after this,
+        // which is safe only because the daemon was sent SIGTERM above: that
+        // ends it even if it is blocked writing to a full one.
         stdoutHandle?.readabilityHandler = nil
         stdoutHandle = nil
+        stderrHandle?.readabilityHandler = nil
         stderrHandle = nil
-        stdoutBuffer.removeAll()
+        // With its handler gone nothing finishes the stream this task waits
+        // on, so it has to be cancelled or it would never end.
+        stdoutTask?.cancel()
+        stdoutTask = nil
         for cont in pending { cont.resume(returning: .init(embedding: nil, error: "stopped")) }
         pending.removeAll()
-        stderrTask?.cancel()
-        stderrTask = nil
         isReady = false
     }
 
@@ -681,8 +698,8 @@ final class LiveSpeakerDiarizer: ObservableObject {
     private func waitForReady(timeoutSeconds: Double) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
-            // The stdout reader fills `stdoutBuffer` and dispatches lines
-            // to pending continuations. If isReady is set elsewhere, exit.
+            // The stdout reader sets isReady on the handshake line and
+            // dispatches later lines to pending continuations.
             if isReady { return true }
             // Daemon died before the handshake (missing dep, bad models
             // path) or stop() ran mid-wait: bail now instead of spinning
@@ -696,41 +713,43 @@ final class LiveSpeakerDiarizer: ObservableObject {
         return isReady
     }
 
+    /// Reads the daemon's stdout and handles it line by line, in order.
+    ///
+    /// The readability handler runs serially, off the main actor, and only
+    /// feeds one stream that one main-actor task drains. It used to start a
+    /// `Task` per chunk, and separate tasks have no order: on macOS 14 a reply
+    /// split over two chunks could be put together backwards, and EOF could
+    /// overtake the last reply (#464).
+    ///
+    /// The handler and the task keep `handle` alive until EOF or `stop()`,
+    /// whichever comes first.
     private func startStdoutReader() {
         guard let handle = stdoutHandle else { return }
-        // Set up a readability handler that appends data, splits on newlines,
-        // and dispatches each complete line. Closures touching `self` hop
-        // back to the main actor before mutating state.
-        handle.readabilityHandler = { [weak self] fh in
+        let (chunks, feed) = AsyncStream.makeStream(of: Data.self)
+        handle.readabilityHandler = { fh in
             let data = fh.availableData
             if data.isEmpty {
-                // EOF — daemon exited.
-                Task { @MainActor [weak self] in
-                    // Identity gate: a task enqueued just before stop()
-                    // detached this handler can land AFTER a new daemon
-                    // is up — it must not fail the NEW daemon's pending
-                    // queue.
-                    guard let self, self.stdoutHandle === fh else { return }
-                    self.failPending(error: "daemon exited")
-                }
+                // EOF — daemon exited. The task still gets every chunk
+                // yielded before this.
                 fh.readabilityHandler = nil
+                feed.finish()
                 return
             }
-            Task { @MainActor [weak self] in
-                // Same identity gate: stale bytes from a dying daemon must
-                // not be matched against the next daemon's pending queue.
-                guard let self, self.stdoutHandle === fh else { return }
-                self.consumeStdout(data)
-            }
+            feed.yield(data)
         }
-    }
-
-    private func consumeStdout(_ data: Data) {
-        stdoutBuffer.append(data)
-        while let newlineIdx = stdoutBuffer.firstIndex(of: 0x0a) {
-            let lineData = stdoutBuffer.prefix(upTo: newlineIdx)
-            stdoutBuffer.removeSubrange(stdoutBuffer.startIndex...newlineIdx)
-            handleLine(lineData)
+        stdoutTask = Task { @MainActor [weak self] in
+            var splitter = DaemonLineSplitter()
+            for await chunk in chunks {
+                // Identity gate: chunks read just before stop() detached the
+                // handler can be delivered AFTER a new daemon is up. They must
+                // not be matched against the new daemon's pending queue.
+                guard let self, self.stdoutHandle === handle else { return }
+                for line in splitter.append(chunk) { self.handleLine(line) }
+            }
+            // Same gate for EOF: it must not fail the NEW daemon's requests.
+            guard let self, self.stdoutHandle === handle else { return }
+            if let line = splitter.finish() { self.handleLine(line) }
+            self.failPending(error: "daemon exited")
         }
     }
 
@@ -771,25 +790,29 @@ final class LiveSpeakerDiarizer: ObservableObject {
         lastError = lastError ?? error
     }
 
+    /// Logs the daemon's stderr. A handler, not a loop on `availableData`: the
+    /// loop held a cooperative-pool thread for the whole recording (#464). It
+    /// has to keep reading for as long as the daemon runs, because a full pipe
+    /// (~64 KB) blocks the daemon on its next write.
     private func startStderrReader() {
-        guard let handle = stderrHandle else { return }
-        stderrTask = Task.detached(priority: .utility) { [weak self] in
-            while !Task.isCancelled {
-                let data = handle.availableData
-                if data.isEmpty { break }
-                if let text = String(data: data, encoding: .utf8) {
-                    // Route stderr through os.Logger so we can read
-                    // Python progress + tracebacks via `log show`.
-                    // The daemon's `print(..., file=sys.stderr,
-                    // flush=True)` lines land here, including the
-                    // "live-diar: embed error" traceback we'd
-                    // otherwise miss on silent failures.
-                    let stripped = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !stripped.isEmpty {
-                        diarLog.log("daemon stderr: \(stripped, privacy: .public)")
-                    }
+        stderrHandle?.readabilityHandler = { fh in
+            let data = fh.availableData
+            if data.isEmpty {
+                // EOF — a handler left in place would keep firing.
+                fh.readabilityHandler = nil
+                return
+            }
+            if let text = String(data: data, encoding: .utf8) {
+                // Route stderr through os.Logger so we can read
+                // Python progress + tracebacks via `log show`.
+                // The daemon's `print(..., file=sys.stderr,
+                // flush=True)` lines arrive here, including the
+                // "live-diar: embed error" traceback we'd
+                // otherwise miss on silent failures.
+                let stripped = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !stripped.isEmpty {
+                    diarLog.log("daemon stderr: \(stripped, privacy: .public)")
                 }
-                _ = self  // keep reference alive
             }
         }
     }
@@ -935,6 +958,30 @@ def main():
 
 main()
 """
+}
+
+/// Cuts the daemon's stdout into lines. Works on bytes, not text: a chunk can
+/// end inside a multi-byte character, and the byte 0x0A never occurs in one.
+struct DaemonLineSplitter {
+    /// The start of a line whose newline has not arrived yet.
+    private var partial = Data()
+
+    /// The lines `chunk` completes, in order, without their newlines.
+    mutating func append(_ chunk: Data) -> [Data] {
+        partial.append(chunk)
+        var lines: [Data] = []
+        while let newline = partial.firstIndex(of: 0x0a) {
+            lines.append(Data(partial[..<newline]))
+            partial.removeSubrange(...newline)
+        }
+        return lines
+    }
+
+    /// Call at EOF: the last line, if the daemon exited without ending it.
+    mutating func finish() -> Data? {
+        defer { partial.removeAll() }
+        return partial.isEmpty ? nil : partial
+    }
 }
 
 /// Cosine similarity between two equal-length vectors. Returns 0 for
