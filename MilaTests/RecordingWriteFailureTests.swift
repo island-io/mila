@@ -173,6 +173,18 @@ final class RecordingSessionWriteFailureTests: XCTestCase {
         XCTAssertNil(session.meters.recordingWarning)
     }
 
+    /// Writes that failed and then worked again still cost some audio.
+    func test_audio_lost_before_writes_recovered_is_reported_at_stop() async throws {
+        session.freeSpaceReader = { _ in 0 }
+        writer.fails = true
+        try await feed(4)
+        writer.fails = false
+        try await feed(2)
+        _ = await session.stop()
+        XCTAssertEqual(session.lastProblem, .diskFull)
+        XCTAssertEqual(session.lastSavedSeconds, 1, accuracy: 0.001)
+    }
+
     func test_a_healthy_recording_reports_no_problem() async throws {
         try await feed(2)
         _ = await session.stop()
@@ -341,6 +353,55 @@ final class RecordingWriteFailureStopTests: XCTestCase {
             RecordingStore(rootDirectory: tempRoot).recordings.count == 1
         }
     }
+
+    /// The folder is back but the file isn't: the recording must still reach
+    /// its end instead of waiting for the file forever.
+    func test_a_drive_that_returns_without_the_file_does_not_wait_forever() async throws {
+        let url = await startRecording()
+        let folder = url.deletingLastPathComponent()
+        try FileManager.default.removeItem(at: folder)
+        await controller.stopRecording()
+        XCTAssertEqual(store.recordings.first?.status, .pending)
+
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try await waitUntil { store.recordings.first?.status == .failed }
+        try await waitUntil { !controller.isWaitingForRecordingsDrive }
+    }
+
+    /// Stops with audio on a drive that is gone; returns the file and a way
+    /// to bring the drive back.
+    private func stopWithoutTheDrive() async throws -> (url: URL, reconnect: () throws -> Void) {
+        let url = await startRecording()
+        try Data(count: 8_192).write(to: url)
+        let folder = url.deletingLastPathComponent()
+        let elsewhere = tempRoot.appendingPathComponent("unplugged", isDirectory: true)
+        try FileManager.default.moveItem(at: folder, to: elsewhere)
+        await controller.stopRecording()
+        XCTAssertTrue(controller.isWaitingForRecordingsDrive)
+        return (url, { try FileManager.default.moveItem(at: elsewhere, to: folder) })
+    }
+
+    func test_a_recording_deleted_while_its_drive_is_away_does_not_come_back() async throws {
+        let (url, reconnect) = try await stopWithoutTheDrive()
+        store.permanentlyDelete(try XCTUnwrap(store.recordings.first))
+        XCTAssertFalse(controller.isWaitingForRecordingsDrive, "nothing left to lose")
+
+        try reconnect()
+        try await waitUntil { !FileManager.default.fileExists(atPath: url.path) }
+        XCTAssertEqual(RecordingStore(rootDirectory: tempRoot).recordings.count, 0)
+    }
+
+    func test_a_recording_in_the_trash_is_saved_but_not_transcribed() async throws {
+        let (url, reconnect) = try await stopWithoutTheDrive()
+        store.softDelete(try XCTUnwrap(store.recordings.first))
+
+        try reconnect()
+        try await waitUntil { !controller.isWaitingForRecordingsDrive }
+        await controller.awaitFinalizeTails()
+        XCTAssertEqual(store.recordings.first?.status, .failed)
+        XCTAssertNil(store.recordings.first?.transcriptionFailureReason, "a pass ran")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    }
 }
 
 final class RecordingWarningPanelTests: XCTestCase {
@@ -363,5 +424,20 @@ final class RecordingWarningPanelTests: XCTestCase {
         XCTAssertTrue(C.shouldShow(.writeFailing(.unknown), shown: shown, epoch: 1))
         XCTAssertTrue(C.shouldShow(.lowSpace, shown: shown, epoch: 2))
         XCTAssertEqual(C.key(.writeFailing(.unknown), epoch: 1), C.key(.writeFailing(.diskFull), epoch: 1))
+    }
+
+    /// The first warning goes up before its cause is known.
+    func test_a_panel_still_up_is_updated_with_the_cause_but_a_dismissed_one_stays_away() {
+        typealias C = RecordingWarningPanelCoordinator
+        let key = C.key(.writeFailing(.unknown), epoch: 1)
+        XCTAssertTrue(C.shouldShow(.writeFailing(.diskFull), shown: [key], showing: key, epoch: 1))
+        XCTAssertFalse(C.shouldShow(.writeFailing(.diskFull), shown: [key], showing: nil, epoch: 1))
+    }
+
+    func test_the_not_saved_panel_goes_when_only_low_space_is_left() {
+        typealias C = RecordingWarningPanelCoordinator
+        XCTAssertTrue(C.isOutdated(showing: C.key(.writeFailing(.diskFull), epoch: 1), by: .lowSpace, epoch: 1))
+        XCTAssertFalse(C.isOutdated(showing: C.key(.lowSpace, epoch: 1), by: .writeFailing(.unknown), epoch: 1))
+        XCTAssertFalse(C.isOutdated(showing: nil, by: .lowSpace, epoch: 1))
     }
 }

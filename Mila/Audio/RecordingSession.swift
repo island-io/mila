@@ -115,6 +115,9 @@ final class RecordingSession: ObservableObject {
     private var failedSeconds: TimeInterval = 0
     private var savedSeconds: TimeInterval = 0
     private var failureCause: RecordingProblemCause = .unknown
+    /// Why audio was lost earlier in this recording, when writes failed and
+    /// then worked again.
+    private var recoveredCause: RecordingProblemCause?
     private var isLowOnSpace = false
     /// Why this recording was asked to stop, once it has been.
     private var stopCause: RecordingProblemCause?
@@ -422,7 +425,9 @@ final class RecordingSession: ObservableObject {
         if failedSeconds > 0, let url = fileURL {
             lastProblem = await diagnose(url)
         } else {
-            lastProblem = stopCause
+            // The last write worked, so the drive is there after all.
+            let cause = stopCause ?? recoveredCause
+            lastProblem = cause == .driveUnavailable ? .unknown : cause
         }
         recLog.log("stop: source=\(self.source.rawValue, privacy: .public) micFrames=\(micFrames, privacy: .public) systemBuffers=\(self.systemBuffersSinceStart, privacy: .public) writes=\(self.writesSinceStart, privacy: .public)")
         if (source == .microphone || source == .meeting) && micFrames == 0 {
@@ -537,6 +542,7 @@ final class RecordingSession: ObservableObject {
         guard !succeeded else {
             savedSeconds += seconds
             guard failedSeconds > 0 else { return }
+            recoveredCause = failureCause
             failedSeconds = 0
             failureCause = .unknown
             updateWarning()
@@ -567,6 +573,7 @@ final class RecordingSession: ObservableObject {
         failedSeconds = 0
         savedSeconds = 0
         failureCause = .unknown
+        recoveredCause = nil
         isLowOnSpace = false
         stopCause = nil
         if meters.recordingWarning != nil { meters.recordingWarning = nil }

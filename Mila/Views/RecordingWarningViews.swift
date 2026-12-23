@@ -76,6 +76,8 @@ final class RecordingWarningPanelCoordinator: ObservableObject {
     private var subscriptions: Set<AnyCancellable> = []
     private var panel: NSPanel?
     private var shown: Set<String> = []
+    /// `key` of the warning on the panel; nil for a notice or no panel.
+    private var showingKey: String?
     private var showingNotice = false
 
     init(session: RecordingSession, actions: QuickActionsController) {
@@ -86,8 +88,9 @@ final class RecordingWarningPanelCoordinator: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.update($0) }
             .store(in: &subscriptions)
+        // Not deduplicated: a second recording can stop with the same text,
+        // and that is news again.
         actions.$recordingStopNotice
-            .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.showNotice($0) }
             .store(in: &subscriptions)
@@ -100,8 +103,17 @@ final class RecordingWarningPanelCoordinator: ObservableObject {
         }
     }
 
-    nonisolated static func shouldShow(_ warning: RecordingWarning, shown: Set<String>, epoch: Int) -> Bool {
-        !shown.contains(key(warning, epoch: epoch))
+    /// `showing` is the key of the warning on the panel now. That one is
+    /// shown again: its cause is found only after the panel is up.
+    nonisolated static func shouldShow(_ warning: RecordingWarning, shown: Set<String>,
+                                       showing: String? = nil, epoch: Int) -> Bool {
+        let key = Self.key(warning, epoch: epoch)
+        return !shown.contains(key) || showing == key
+    }
+
+    /// "Not being saved" is over once only the low-space warning is left.
+    nonisolated static func isOutdated(showing: String?, by warning: RecordingWarning, epoch: Int) -> Bool {
+        warning == .lowSpace && showing == key(.writeFailing(.unknown), epoch: epoch)
     }
 
     /// The stop notice outlives the warning that is cleared at Stop.
@@ -112,8 +124,12 @@ final class RecordingWarningPanelCoordinator: ObservableObject {
             if Self.clearingHides(showingNotice: showingNotice) { hidePanel() }
             return
         }
-        guard Self.shouldShow(warning, shown: shown, epoch: session.captureEpoch) else { return }
-        shown.insert(Self.key(warning, epoch: session.captureEpoch))
+        let epoch = session.captureEpoch
+        guard Self.shouldShow(warning, shown: shown, showing: showingKey, epoch: epoch) else {
+            if Self.isOutdated(showing: showingKey, by: warning, epoch: epoch) { hidePanel() }
+            return
+        }
+        shown.insert(Self.key(warning, epoch: epoch))
         present(RecordingWarningPanelView(
             title: warning.title,
             message: warning.message,
@@ -123,6 +139,7 @@ final class RecordingWarningPanelCoordinator: ObservableObject {
                 self?.hidePanel()
                 Task { @MainActor [weak self] in await self?.actions.stopRecording() }
             }))
+        showingKey = Self.key(warning, epoch: epoch)
     }
 
     private func showNotice(_ notice: String?) {
@@ -171,6 +188,7 @@ final class RecordingWarningPanelCoordinator: ObservableObject {
     private func hidePanel() {
         panel?.orderOut(nil)
         panel = nil
+        showingKey = nil
         showingNotice = false
     }
 }
