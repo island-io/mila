@@ -52,6 +52,13 @@ final class RecordingStore: ObservableObject {
     /// those two agree.
     var onSpeakerIDAbsorbed: ((_ recordingID: UUID, _ sourceRawID: String, _ targetRawID: String) -> Void)?
 
+    /// Called once a naming, un-naming, merge or reattachment has been handed
+    /// to the background writer, after the hooks above. Voice recognition
+    /// uses it with `whenSaved` to learn when the name reaches the disk: until
+    /// then the voice profile holds a contribution a crash would leave
+    /// without its name (#433).
+    var onSpeakerChangeHandedOff: ((_ recordingID: UUID) -> Void)?
+
     /// Called after the user removed lines from a recording's transcript
     /// ("Delete Segment(s)" / "End Conversation Here", island-io/mila#357),
     /// with the row as it now stands. The recording's own files are already
@@ -863,10 +870,7 @@ final class RecordingStore: ObservableObject {
         if let i = recordings.firstIndex(where: { $0.id == recordingID }) {
             recordings[i].speakerNameSuggestions.removeAll { $0.speaker == rawID }
         }
-        // The hooks above have already saved the voice profile. A background
-        // write would let a crash keep the fold but lose the name, and naming
-        // the speaker again would fold the same observation twice (#406).
-        persistNow()
+        persistSpeakerChange(recordingID)
         if recordings[idx].status == .completed {
             TranscriptExporter.writeSRT(for: recordings[idx], in: recordingsDirectory)
         }
@@ -993,10 +997,7 @@ final class RecordingStore: ObservableObject {
         // `onSpeakerUnnamed` to correct the profile it went into.
         guard recordings[idx].speakerNames[rawID] == nil else { return }
         recordings[idx].speakerNames[rawID] = trimmed
-        // Synchronous like `setSpeakerName`: the profile already holds this
-        // speaker's contribution, so a name lost to a crash would be typed
-        // again and fold it a second time.
-        persistNow()
+        persistSpeakerChange(recordingID)
         if recordings[idx].status == .completed {
             TranscriptExporter.writeSRT(for: recordings[idx], in: recordingsDirectory)
         }
@@ -1026,7 +1027,7 @@ final class RecordingStore: ObservableObject {
             }
         }
         retireSpeaker(sourceRawID, into: targetRawID, at: idx, recordingID: recordingID)
-        persistNow()  // the profile hooks have run: see `setSpeakerName`
+        persistSpeakerChange(recordingID)
         // Re-resolve: `retireSpeaker` ran caller-supplied hooks, and an index
         // held across a callback is only valid while nothing reorders or
         // removes a row. Nothing wired today does, which is exactly why this
@@ -1054,7 +1055,7 @@ final class RecordingStore: ObservableObject {
             // now the target — the same thing a merge does, and it gets the
             // same bookkeeping.
             retireSpeaker(prev, into: targetRawID, at: recIdx, recordingID: recordingID)
-            persistNow()  // the profile hooks have run: see `setSpeakerName`
+            persistSpeakerChange(recordingID)
         } else {
             persist()
         }
@@ -2599,6 +2600,28 @@ final class RecordingStore: ObservableObject {
         writer.enqueue(recordings, to: storeURL)
     }
 
+    /// `persist()` for a change to who a speaker is, whose voice-profile hooks
+    /// have already saved `speaker-profiles.json`.
+    ///
+    /// This is a background write like any other, so naming never waits for a
+    /// whole-library encode, and naming N speakers in a loop is written once
+    /// or twice rather than N times. A crash can therefore keep the voice and
+    /// lose the name; the profile carries a note of every contribution whose
+    /// name is not known to be on disk, so naming the speaker again replaces
+    /// it instead of counting the voice twice (`VoiceProfile.unsavedNames`).
+    private func persistSpeakerChange(_ recordingID: UUID) {
+        persist()
+        onSpeakerChangeHandedOff?(recordingID)
+    }
+
+    /// Run `body` once `recordings.json` holds every change made so far: at
+    /// once if it already does. While writes keep failing it waits, and it
+    /// is dropped if this session cannot write the store at all.
+    func whenSaved(_ body: @escaping @MainActor () -> Void) {
+        guard !storeIsUnreadable else { return }
+        writer.whenWritten(storeURL, body)
+    }
+
     /// Encode and write the library before returning, and report whether
     /// `recordings.json` on disk now reflects the in-memory store. `false`
     /// means a separate process still reads the previous contents — see
@@ -2616,11 +2639,8 @@ final class RecordingStore: ObservableObject {
     /// - a folder rename or delete, and a move that creates a folder,
     ///   written in the same turn as `folders.json`, so a crash cannot
     ///   bring an old folder back or leave a new one empty;
-    /// - naming, merging or retiring a speaker, whose voice-profile hooks
-    ///   have already saved `speaker-profiles.json` (a crash must not keep
-    ///   the fold and lose the name), reattaching a name after a re-key (the
-    ///   profile already holds that voice), and deferring a transcription,
-    ///   which the launch sweep would otherwise restart;
+    /// - deferring a transcription, which the launch sweep would otherwise
+    ///   restart;
     /// - `add`, since a lost row cannot be rebuilt from its audio (see
     ///   there);
     /// - an audio trim, which has already replaced the file the row

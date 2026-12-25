@@ -412,4 +412,47 @@ final class VoiceProfileValidationTests: XCTestCase {
         XCTAssertEqual(reloaded.profiles.map(\.name), ["Alice", "Bob"])
         XCTAssertEqual(reloaded.profiles.map(\.sampleCount), [40, 7])
     }
+    // MARK: - Notes about unsaved names (#433)
+
+    /// A profile with nothing to note is written exactly as earlier builds
+    /// wrote it, and their files, which have no such key, still load.
+    func test_a_profile_without_notes_does_not_mention_them() throws {
+        let store = openStore()
+        store.updateProfile(name: "Alice", embedding: [1, 0], sampleCount: 2)
+        let json = String(decoding: try Data(contentsOf: profilesFile), as: UTF8.self)
+        XCTAssertFalse(json.contains("unsavedNames"))
+        XCTAssertEqual(openStore().profile(named: "Alice")?.sampleCount, 2)
+    }
+
+    /// Notes nobody could subtract are dropped; the voice they sit on stays.
+    func test_an_unusable_note_costs_the_note_and_not_the_profile() throws {
+        let id = UUID().uuidString
+        let good = #"{"id":"\#(id)","recordingID":"\#(id)","speaker":"SPEAKER_00","embedding":[1,0],"sampleCount":1}"#
+        let bad = good.replacingOccurrences(of: #""sampleCount":1"#, with: #""sampleCount":-1"#)
+        let huge = good.replacingOccurrences(of: "[1,0]", with: "[1e30,0]")
+        for (notes, expected) in [("[\(good),\(bad),\(huge)]", 1), (#""not a list""#, 0), ("[{}]", 0), ("null", 0)] {
+            try writeRawProfilesFile("""
+                [{"id":"\(UUID())","name":"Alice","embedding":[1,0],"sampleCount":3,
+                  "createdAt":"2026-01-01T00:00:00Z","lastSeenAt":"2026-01-01T00:00:00Z",
+                  "unsavedNames":\(notes)}]
+                """)
+            let alice = try XCTUnwrap(openStore().profile(named: "Alice"), notes)
+            XCTAssertEqual(alice.sampleCount, 3)
+            XCTAssertEqual(alice.unsavedNames.count, expected, notes)
+        }
+    }
+
+    /// One note is an embedding, so a library that can never be written must
+    /// not grow the file without end.
+    func test_the_notes_on_one_profile_are_bounded() {
+        let store = openStore()
+        for i in 0..<(VoiceProfile.maxUnsavedNames + 5) {
+            let recording = Recording(title: "\(i)", source: .microphone, audioFileName: "\(i).wav")
+            store.updateProfile(name: "Alice", embedding: [1, 0], sampleCount: 1,
+                                for: .init("SPEAKER_00", in: recording))
+        }
+        XCTAssertEqual(store.profile(named: "Alice")?.unsavedNames.count, VoiceProfile.maxUnsavedNames)
+        XCTAssertEqual(openStore().profile(named: "Alice")?.unsavedNames.count, VoiceProfile.maxUnsavedNames)
+        XCTAssertEqual(openStore().profile(named: "Alice")?.sampleCount, VoiceProfile.maxUnsavedNames + 5)
+    }
 }

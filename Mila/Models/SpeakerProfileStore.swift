@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import os
 
@@ -30,6 +31,9 @@ struct VoiceProfile: Codable, Identifiable, Hashable {
     /// Lives here, not in a side ledger, so deleting the profile forgets
     /// them too (see `ImportedShareToken`).
     var importedShares: [ImportedShareToken]
+    /// Contributions already in `embedding` and `sampleCount` whose speaker
+    /// name is not known to be in `recordings.json` yet. See `UnsavedName`.
+    var unsavedNames: [UnsavedName] = []
 
     init(id: UUID, name: String, embedding: [Float], sampleCount: Int,
          createdAt: Date, lastSeenAt: Date,
@@ -53,7 +57,7 @@ struct VoiceProfile: Codable, Identifiable, Hashable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, embedding, sampleCount, createdAt, lastSeenAt, embeddingModel, importedShares
+        case id, name, embedding, sampleCount, createdAt, lastSeenAt, embeddingModel, importedShares, unsavedNames
     }
 
     init(from decoder: Decoder) throws {
@@ -66,9 +70,12 @@ struct VoiceProfile: Codable, Identifiable, Hashable {
         lastSeenAt = try c.decode(Date.self, forKey: .lastSeenAt)
         embeddingModel = try c.decodeIfPresent(String.self, forKey: .embeddingModel)
         importedShares = try c.decodeIfPresent([ImportedShareToken].self, forKey: .importedShares) ?? []
+        // A list that does not decode costs the notes, never the voice.
+        let notes = try? c.decodeIfPresent([UnsavedName].self, forKey: .unsavedNames)
+        unsavedNames = (notes ?? []).filter(\.isUsable).suffix(Self.maxUnsavedNames)
     }
 
-    /// The two new keys are written only when they carry something, so a
+    /// The optional keys are written only when they carry something, so a
     /// `speaker-profiles.json` nobody has imported into stays byte-identical
     /// to what earlier builds wrote — and an earlier build reading a newer
     /// file ignores the keys it doesn't know.
@@ -84,6 +91,93 @@ struct VoiceProfile: Codable, Identifiable, Hashable {
         if !importedShares.isEmpty {
             try c.encode(importedShares, forKey: .importedShares)
         }
+        if !unsavedNames.isEmpty {
+            try c.encode(unsavedNames, forKey: .unsavedNames)
+        }
+    }
+
+    /// What one named speaker added to this profile, kept until the name is
+    /// known to be in `recordings.json` (#433).
+    ///
+    /// Naming a speaker saves this file first and the library in the
+    /// background after it, so a crash in between keeps the voice and loses
+    /// the name. The user then names the speaker again, and without this note
+    /// the same voice would be counted a second time. It is written in the
+    /// same atomic save as the contribution it describes, so the two cannot
+    /// disagree, and `SpeakerProfileStore.updateProfile` takes that
+    /// contribution back out before it adds the new one.
+    ///
+    /// Normally it lives for about one library encode. One that outlives its
+    /// session belongs to a crash, or to a name a new transcription cleared
+    /// and did not bring back.
+    struct UnsavedName: Codable {
+        var id = UUID()
+        let recordingID: UUID
+        /// Raw speaker id the contribution was made under. nil when a pass
+        /// has re-keyed the recording since, so the id no longer means
+        /// anything and only the name can be matched.
+        let speaker: String?
+        let embedding: [Float]
+        let sampleCount: Int
+        /// Read from disk, so its name may never have been saved. One made
+        /// in this session still has its name in memory. Not persisted.
+        var isLeftover = false
+
+        init(recordingID: UUID, speaker: String?, embedding: [Float], sampleCount: Int) {
+            self.recordingID = recordingID
+            self.speaker = speaker
+            self.embedding = embedding
+            self.sampleCount = sampleCount
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, recordingID, speaker, embedding, sampleCount
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(UUID.self, forKey: .id)
+            recordingID = try c.decode(UUID.self, forKey: .recordingID)
+            speaker = try c.decodeIfPresent(String.self, forKey: .speaker)
+            embedding = try c.decode([Float].self, forKey: .embedding)
+            sampleCount = try c.decode(Int.self, forKey: .sampleCount)
+            isLeftover = true
+        }
+
+        /// The bounds `updateProfile` puts on what it folds in; subtracting
+        /// needs the same ones (see `VoiceProfile.unusableReason`).
+        fileprivate var isUsable: Bool {
+            !embedding.isEmpty
+                && embedding.allSatisfy { $0.isFinite && abs($0) <= VoiceProfile.maxEmbeddingMagnitude }
+                && sampleCount > 0 && sampleCount <= VoiceProfile.maxSampleCount
+        }
+    }
+
+    /// Ceiling on `unsavedNames`; the oldest go first. Reaching it takes this
+    /// many speakers given one name with no library write succeeding.
+    static let maxUnsavedNames = 32
+
+    fileprivate mutating func note(_ entry: UnsavedName) {
+        unsavedNames = (unsavedNames + [entry]).suffix(Self.maxUnsavedNames)
+    }
+
+    /// This profile without an observation that was folded into it: the exact
+    /// inverse of `updateProfile`'s weighted mean. nil when nothing usable is
+    /// left; unchanged when the vectors cannot be compared.
+    fileprivate func removing(_ observed: [Float], sampleCount count: Int) -> VoiceProfile? {
+        guard embedding.count == observed.count else { return self }
+        let remaining = sampleCount - count
+        guard remaining > 0 else { return nil }
+        var result = self
+        for i in observed.indices {
+            result.embedding[i] = (embedding[i] * Float(sampleCount)
+                                 - observed[i] * Float(count)) / Float(remaining)
+        }
+        // Non-finite: the centroid is irrecoverable, so drop it rather than
+        // persist poison.
+        guard result.embedding.allSatisfy(\.isFinite) else { return nil }
+        result.sampleCount = remaining
+        return result
     }
 
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
@@ -413,6 +507,29 @@ final class SpeakerProfileStore: ObservableObject {
 
     // MARK: - CRUD
 
+    /// The speaker a contribution came from. Passed by the naming paths, so
+    /// the profile can note the contribution until the name is saved; an
+    /// import has no such speaker and passes none.
+    struct NamedSpeaker {
+        let recordingID: UUID
+        let rawID: String
+        /// The names the recording's other speakers carry right now.
+        let otherNames: [String: String]
+
+        init(_ rawID: String, in recording: Recording) {
+            recordingID = recording.id
+            self.rawID = rawID
+            otherNames = recording.speakerNames.filter { $0.key != rawID }
+        }
+
+        /// Whether another speaker of the recording still carries `name` for
+        /// the contribution `entry` describes.
+        fileprivate func otherSpeaker(accountsFor entry: VoiceProfile.UnsavedName, as name: String) -> Bool {
+            guard let speaker = entry.speaker else { return otherNames.values.contains(name) }
+            return otherNames[speaker] == name
+        }
+    }
+
     /// Upsert a speaker profile by name. If a profile with the same name
     /// exists, merge the new embedding into its centroid via weighted
     /// average. Otherwise create a new profile.
@@ -422,8 +539,13 @@ final class SpeakerProfileStore: ObservableObject {
     /// below refuses when it differs from the stored one — the model-level
     /// twin of the dimension guard, because two same-width vectors from
     /// different models average into noise rather than into a voice.
+    ///
+    /// With `speaker`, a contribution the same recording made before a crash
+    /// lost its name is taken back out first, and this one is noted until
+    /// `confirmNames` hears that its name is saved (`VoiceProfile.UnsavedName`).
     func updateProfile(name: String, embedding: [Float], sampleCount: Int,
-                       embeddingModel: String = SpeakerEmbeddingModel.current.id) {
+                       embeddingModel: String = SpeakerEmbeddingModel.current.id,
+                       for speaker: NamedSpeaker? = nil) {
         // The write gate. Callers guard too (so an opted-out user's centroid
         // is never even read out of the diarizer pool), but the refusal that
         // actually matters is here: nothing reaches `save()` while off.
@@ -441,6 +563,12 @@ final class SpeakerProfileStore: ObservableObject {
               embedding.allSatisfy({ $0.isFinite && abs($0) <= VoiceProfile.maxEmbeddingMagnitude }),
               sampleCount > 0,
               sampleCount <= VoiceProfile.maxSampleCount else { return }
+
+        if let speaker { undoLostNames(of: speaker, nowNamed: trimmed) }
+        let note = speaker.map {
+            VoiceProfile.UnsavedName(recordingID: $0.recordingID, speaker: $0.rawID,
+                                     embedding: embedding, sampleCount: sampleCount)
+        }
 
         if let idx = profiles.firstIndex(where: { $0.name == trimmed }) {
             let existing = profiles[idx]
@@ -474,10 +602,11 @@ final class SpeakerProfileStore: ObservableObject {
             profiles[idx].lastSeenAt = Date()
             // A legacy row gets its stamp the first time it is touched.
             if profiles[idx].embeddingModel == nil { profiles[idx].embeddingModel = embeddingModel }
+            if let note { profiles[idx].note(note) }
             profileLog.log("updateProfile: merged into \(trimmed, privacy: .private) (now \(storedCount) samples)")
             save()
         } else {
-            let profile = VoiceProfile(
+            var profile = VoiceProfile(
                 id: UUID(),
                 name: trimmed,
                 embedding: embedding,
@@ -486,6 +615,7 @@ final class SpeakerProfileStore: ObservableObject {
                 lastSeenAt: Date(),
                 embeddingModel: embeddingModel
             )
+            if let note { profile.note(note) }
             profiles.append(profile)
             profileLog.log("updateProfile: created \(trimmed, privacy: .private) (\(sampleCount) samples)")
             save()
@@ -501,7 +631,11 @@ final class SpeakerProfileStore: ObservableObject {
     /// samples, the profile is deleted entirely. If the resulting centroid
     /// contains non-finite values (numerical drift), the profile is also
     /// deleted as irrecoverable.
-    func subtractObservation(name: String, embedding: [Float], sampleCount: Int) {
+    ///
+    /// With `speaker`, the note about that contribution goes with it, so a
+    /// crash cannot have it subtracted twice.
+    func subtractObservation(name: String, embedding: [Float], sampleCount: Int,
+                             for speaker: NamedSpeaker? = nil) {
         guard settings.isConfigured else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -516,30 +650,113 @@ final class SpeakerProfileStore: ObservableObject {
             return
         }
 
-        let remaining = existing.sampleCount - sampleCount
-        if remaining <= 0 {
-            profileLog.log("subtractObservation: removing \(trimmed, privacy: .private) (samples would drop to \(remaining))")
+        guard var corrected = existing.removing(embedding, sampleCount: sampleCount) else {
+            profileLog.log("subtractObservation: removing \(trimmed, privacy: .private) (nothing usable left of \(existing.sampleCount) samples)")
             deleteProfile(name: trimmed)
             return
         }
-
-        var restored = [Float](repeating: 0, count: embedding.count)
-        for i in 0..<restored.count {
-            restored[i] = (existing.embedding[i] * Float(existing.sampleCount)
-                         - embedding[i] * Float(sampleCount)) / Float(remaining)
+        if let speaker {
+            corrected.unsavedNames.removeAll {
+                $0.recordingID == speaker.recordingID && !speaker.otherSpeaker(accountsFor: $0, as: trimmed)
+            }
         }
+        profiles[idx] = corrected
+        profileLog.log("subtractObservation: corrected \(trimmed, privacy: .private) (now \(corrected.sampleCount) samples)")
+        save()
+    }
 
-        // If subtraction produced non-finite values, the centroid is
-        // irrecoverable — delete rather than persist poison.
-        guard restored.allSatisfy({ $0.isFinite }) else {
-            profileLog.log("subtractObservation: non-finite result for \(trimmed, privacy: .private), deleting profile")
-            deleteProfile(name: trimmed)
-            return
+    // MARK: - Names a crash can lose (#433)
+
+    /// Take back what `speaker`'s recording added in an earlier session under
+    /// a name that never reached `recordings.json`: whatever it added to
+    /// `name`, and whatever this same speaker added under any other name.
+    ///
+    /// A leftover whose name IS in the library (the crash fell between the
+    /// library write and `confirmNames`) is only forgotten. Notes made in
+    /// this session are left alone; two speakers given one name both count.
+    private func undoLostNames(of speaker: NamedSpeaker, nowNamed name: String) {
+        var emptied: Set<String> = []
+        var changed = false
+        let result: [VoiceProfile] = profiles.compactMap { stored in
+            var profile = stored
+            for entry in stored.unsavedNames where entry.isLeftover && entry.recordingID == speaker.recordingID {
+                let nameWasSaved = speaker.otherSpeaker(accountsFor: entry, as: stored.name)
+                guard nameWasSaved || stored.name == name || entry.speaker == speaker.rawID else { continue }
+                changed = true
+                profile.unsavedNames.removeAll { $0.id == entry.id }
+                guard !nameWasSaved else { continue }
+                profileLog.log("took back a contribution to \(stored.name, privacy: .private) whose speaker name was lost")
+                guard let without = profile.removing(entry.embedding, sampleCount: entry.sampleCount) else {
+                    emptied.insert(stored.name)
+                    return nil
+                }
+                profile = without
+            }
+            return profile
         }
+        guard changed else { return }
+        profiles = result
+        save()
+        // `name` itself is created again by the caller.
+        emptied.remove(name)
+        if !emptied.isEmpty { notifyDeleted(.named(emptied)) }
+    }
 
-        profiles[idx].embedding = restored
-        profiles[idx].sampleCount = remaining
-        profileLog.log("subtractObservation: corrected \(trimmed, privacy: .private) (now \(remaining) samples)")
+    /// A transcription pass has just taken `name` off `recordingID`'s row
+    /// while the profile keeps what that name contributed. Note it, in place
+    /// of any earlier note for the two, so a crash before the name is back on
+    /// the row leaves something for the next naming to replace.
+    func noteClearedName(_ name: String, in recordingID: UUID, embedding: [Float], sampleCount: Int) {
+        guard settings.isConfigured,
+              let idx = profiles.firstIndex(where: { $0.name == name }) else { return }
+        let entry = VoiceProfile.UnsavedName(recordingID: recordingID, speaker: nil,
+                                             embedding: embedding, sampleCount: sampleCount)
+        guard entry.isUsable, embedding.count == profiles[idx].embedding.count else { return }
+        var profile = profiles[idx]
+        profile.unsavedNames.removeAll { $0.recordingID == recordingID }
+        profile.note(entry)
+        profiles[idx] = profile
+        save()
+    }
+
+    /// The names now on `recordingID`'s row have been handed to the library
+    /// writer: forget the notes about them once the write is on disk. Nothing
+    /// is forgotten while writes fail.
+    ///
+    /// A leftover note is not confirmed here. The naming that replaces it may
+    /// still be extracting the voice (`OfflineVoiceEmbedder.learnNamedSpeaker`),
+    /// and forgetting the note first would let that count the voice twice.
+    func confirmNames(in recordingID: UUID, onceSavedBy store: RecordingStore) {
+        guard let row = store.recordings.first(where: { $0.id == recordingID }) else { return }
+        let names = Set(row.speakerNames.values)
+        let ids = Set(profiles.filter { names.contains($0.name) }
+            .flatMap(\.unsavedNames)
+            .filter { $0.recordingID == recordingID && !$0.isLeftover }
+            .map(\.id))
+        guard !ids.isEmpty else { return }
+        store.whenSaved { [weak self] in
+            self?.forgetUnsavedNames { ids.contains($0.id) }
+        }
+    }
+
+    /// A permanently deleted recording's names are never coming back, so the
+    /// notes about them go too.
+    func forgetUnsavedNamesOfDeletedRecordings(in store: RecordingStore) {
+        recordingDeletions = store.permanentlyDeleted.sink { [weak self] ids in
+            self?.forgetUnsavedNames { ids.contains($0.recordingID) }
+        }
+    }
+
+    private var recordingDeletions: AnyCancellable?
+
+    private func forgetUnsavedNames(where matches: (VoiceProfile.UnsavedName) -> Bool) {
+        guard profiles.contains(where: { $0.unsavedNames.contains(where: matches) }) else { return }
+        // One assignment: `profiles` is `@Published`.
+        profiles = profiles.map { stored in
+            var profile = stored
+            profile.unsavedNames.removeAll(where: matches)
+            return profile
+        }
         save()
     }
 
@@ -987,6 +1204,7 @@ final class SpeakerProfileStore: ObservableObject {
         for token in absorb.importedShares where !profiles[keepIdx].importedShares.contains(token) {
             profiles[keepIdx].importedShares.append(token)
         }
+        for entry in absorb.unsavedNames { profiles[keepIdx].note(entry) }
         profiles.removeAll { $0.id == absorb.id }
         profileLog.log("mergeProfiles: merged \(absorbName, privacy: .private) into \(keepName, privacy: .private)")
         save()
