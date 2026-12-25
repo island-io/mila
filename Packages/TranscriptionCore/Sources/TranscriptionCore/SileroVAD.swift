@@ -104,3 +104,39 @@ public actor SileroVAD {
         return whisper_vad_segments_n_segments(segs) > 0
     }
 }
+
+extension SileroVAD: SpeechDetecting {
+    /// Where the speech is in `samples` (mono 16 kHz), for cutting a recording
+    /// into chunks (#465). Nil on failure, so the caller transcribes the whole
+    /// recording as before.
+    ///
+    /// Quiet speech after loud speech can be missed: pass
+    /// `SpeechChunking.detectionCopy` of the recording, not the recording.
+    public func speechSegments(_ samples: [Float]) -> [SpeechSpan]? {
+        guard let vctx else { return nil }
+        guard !samples.isEmpty else { return [] }
+
+        var params = whisper_vad_default_params()
+        params.threshold = 0.5
+        params.min_speech_duration_ms = 250
+        params.min_silence_duration_ms = 200
+        // Below `SpeechChunking`'s hard-split length (28 s less its 0.25 s
+        // padding on each side), padding included, so a long stretch of speech
+        // is split here, at its quietest point, and never cut mid-word by the
+        // planner's fixed-length split.
+        params.max_speech_duration_s = 27
+        params.speech_pad_ms = 100
+
+        let segments: OpaquePointer? = samples.withUnsafeBufferPointer { ptr in
+            whisper_vad_segments_from_samples(vctx, params, ptr.baseAddress, Int32(ptr.count))
+        }
+        guard let segments else { return nil }
+        defer { whisper_vad_free_segments(segments) }
+
+        // whisper.cpp reports these times in centiseconds.
+        return (0..<whisper_vad_segments_n_segments(segments)).map { i in
+            SpeechSpan(start: Double(whisper_vad_segments_get_segment_t0(segments, i)) / 100,
+                       end: Double(whisper_vad_segments_get_segment_t1(segments, i)) / 100)
+        }
+    }
+}

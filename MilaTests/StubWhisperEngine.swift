@@ -48,6 +48,10 @@ actor StubWhisperEngine: TranscribingEngine {
     private(set) var isModelLoaded = false
     private(set) var unloadCount = 0
     private(set) var transcribeCalls: [(samples: [Float], language: String, audioCtx: Int32?)] = []
+    /// The chunked batch path's one call per recording (#465).
+    private(set) var chunkCalls: [(sampleCount: Int, chunks: [SpeechSpan], language: String)] = []
+    /// The model resident when audio last reached the engine.
+    private(set) var modelAtTranscribe: URL?
     private(set) var concurrentInFlight = 0
     private(set) var maxConcurrentInFlight = 0
     private(set) var transcribeEnteredCount = 0
@@ -158,6 +162,7 @@ actor StubWhisperEngine: TranscribingEngine {
         defer { concurrentInFlight -= 1 }
 
         transcribeCalls.append((samples: samples, language: language, audioCtx: audioCtx))
+        modelAtTranscribe = loadedModel
         transcribeEnteredCount += 1
         resumeEntryWaiters()
         await waitAtTranscribeGate()
@@ -180,6 +185,18 @@ actor StubWhisperEngine: TranscribingEngine {
 
         let segments = cannedQueue.isEmpty ? defaultCanned : cannedQueue.removeFirst()
         return segments
+    }
+
+    func transcribe(samples: [Float],
+                    chunks: [SpeechSpan],
+                    language: String,
+                    progress: (@Sendable (Float) -> Void)?,
+                    isCancelled: (@Sendable () -> Bool)?) async throws -> [TranscriptSegment] {
+        chunkCalls.append((sampleCount: samples.count, chunks: chunks, language: language))
+        modelAtTranscribe = loadedModel
+        if isCancelled?() == true { throw CancellationError() }
+        progress?(1.0)
+        return cannedQueue.isEmpty ? defaultCanned : cannedQueue.removeFirst()
     }
 
     func unload() async {

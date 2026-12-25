@@ -343,6 +343,7 @@ struct MilaApp: App {
     @StateObject private var postRecording: PostRecordingCoordinator
     @StateObject private var diarizationSettings: DiarizationSettings
     @StateObject private var remoteTranscriptionSettings: RemoteTranscriptionSettings
+    @StateObject private var speechChunkingSettings: SpeechChunkingSettings
     @StateObject private var meetingDetectionSettings: MeetingDetectionSettings
     @StateObject private var meetingDetector: MeetingDetector
     @StateObject private var meetingPrompt: MeetingPromptCoordinator
@@ -444,10 +445,18 @@ struct MilaApp: App {
         // here so the same instance backs both the Settings UI and the
         // transcription router.
         let remoteSettings = RemoteTranscriptionSettings(managed: managedSettings)
+        // Cutting batch transcription at its silences (#465). Off until the
+        // user turns it on; the batch pass gets its own detector instance.
+        let speechChunking = SpeechChunkingSettings()
         let svc = TranscriptionService(store: store,
                                        modelManager: mgr,
                                        diarizationSettings: diarSettings,
-                                       remoteSettings: remoteSettings)
+                                       remoteSettings: remoteSettings,
+                                       speechChunking: speechChunking,
+                                       speechDetector: { () -> (any SpeechDetecting)? in
+                                           Bundle.main.path(forResource: "ggml-silero-v5.1.2", ofType: "bin")
+                                               .flatMap { try? SileroVAD(modelPath: $0) }
+                                       })
         let session = RecordingSession()
         let langSettings = RecordingLanguageSettings(managed: managedSettings)
         let audioSettings = AudioInputSettings()
@@ -929,6 +938,7 @@ struct MilaApp: App {
         _transcription = StateObject(wrappedValue: svc)
         _diarizationSettings = StateObject(wrappedValue: diarSettings)
         _remoteTranscriptionSettings = StateObject(wrappedValue: remoteSettings)
+        _speechChunkingSettings = StateObject(wrappedValue: speechChunking)
         _session = StateObject(wrappedValue: session)
         _actions = StateObject(wrappedValue: actions)
         _hotkeySettings = StateObject(wrappedValue: hotkeys)
@@ -1020,6 +1030,7 @@ struct MilaApp: App {
                 .of("transcription", svc),
                 .of("diarizationSettings", diarSettings),
                 .of("remoteTranscriptionSettings", remoteSettings),
+                .of("speechChunkingSettings", speechChunking),
                 .of("session", session),
                 .of("actions", actions),
                 .of("hotkeySettings", hotkeys),
@@ -1079,6 +1090,7 @@ struct MilaApp: App {
                 .environmentObject(postRecording)
                 .environmentObject(diarizationSettings)
                 .environmentObject(remoteTranscriptionSettings)
+                .environmentObject(speechChunkingSettings)
                 .environmentObject(liveAISettings)
                 .environmentObject(liveTranscriber)
                 .environmentObject(liveSpeakerDiarizer)
@@ -1250,6 +1262,7 @@ struct MilaApp: App {
                 .environmentObject(llmSettings)
                 .environmentObject(diarizationSettings)
                 .environmentObject(remoteTranscriptionSettings)
+                .environmentObject(speechChunkingSettings)
                 .environmentObject(meetingDetectionSettings)
                 .environmentObject(liveAISettings)
                 .environmentObject(voiceMemosSettings)
