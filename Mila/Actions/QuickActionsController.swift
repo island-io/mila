@@ -428,8 +428,12 @@ final class QuickActionsController: ObservableObject {
     /// Recordings whose drive was gone at Stop, until they are finalized (or,
     /// if deleted meanwhile, until their audio is removed).
     private var waitingForAudio: Set<UUID> = []
-    /// The ones the user permanently deleted during that wait: the delete
-    /// could not reach the file, and orphan recovery would bring it back.
+    /// The recording whose live drain is running. Its drive can go away, and
+    /// the user can delete it, before the drain ends.
+    private var drainingID: UUID?
+    /// The ones the user permanently deleted during that wait or drain: the
+    /// delete may not have reached the file, and orphan recovery would bring
+    /// it back.
     private var deletedWhileWaiting: Set<UUID> = []
     private var deletionObserver: AnyCancellable?
 
@@ -472,7 +476,9 @@ final class QuickActionsController: ObservableObject {
         deletionObserver = store.permanentlyDeleted
             .sink { [weak self] ids in
                 guard let self else { return }
-                self.deletedWhileWaiting.formUnion(self.waitingForAudio.intersection(ids))
+                self.deletedWhileWaiting.formUnion(ids.filter {
+                    self.waitingForAudio.contains($0) || self.drainingID == $0
+                })
             }
     }
 
@@ -1303,12 +1309,15 @@ final class QuickActionsController: ObservableObject {
         // to measure, and must not be re-inflated to the full wall clock.
         let problem = session.lastProblem
         // A full disk can leave the header unfinished; fix it before reading.
-        if problem != nil { WAVHeaderRepair.repairIfNeeded(at: outputURL) }
+        if problem != nil { await WAVHeaderRepair.repairInBackground(at: outputURL) }
         // A drive that is gone keeps the audio: the row stays in memory until
         // it returns (`finalizeTailWhenAudioIsBack`).
         let audioIsMissing = !FileManager.default.fileExists(
             atPath: outputURL.deletingLastPathComponent().path)
-        let decodedDuration = audioDuration(at: outputURL)
+        var decodedDuration = audioDuration(at: outputURL)
+        // The exception to "zero frames is a real answer": audio was written,
+        // so the header is still unfinished and the repair failed.
+        if problem != nil, decodedDuration == 0, session.lastSavedSeconds > 0 { decodedDuration = nil }
         let capturedDuration = decodedDuration ?? 0
         let duration = decodedDuration
             ?? (problem == nil && !audioIsMissing ? durationBeforeStop : session.lastSavedSeconds)
@@ -1430,6 +1439,8 @@ final class QuickActionsController: ObservableObject {
         // From here, not from the end of the drain: the user can delete the
         // recording or change the storage folder while the drain runs.
         if driveWasGone { waitingForAudio.insert(recording.id) }
+        if ownsLivePipeline { drainingID = recording.id }
+        defer { if drainingID == recording.id { drainingID = nil } }
         store.add(recording)
         // The live sidecar is deliberately NOT closed here. `finish()`
         // publishes `completed` + `final_recording_id`, and that pair is a
@@ -1702,9 +1713,9 @@ final class QuickActionsController: ObservableObject {
             // recording. (CodeRabbit on #111.)
             liveAISettings?.meetingContext = ""
             isFinalizingRecording = false
-            // The delete couldn't reach audio on a drive that is away: wait
+            // The delete couldn't reach audio on a drive that was away: wait
             // for the drive and remove it then.
-            if driveWasGone {
+            if driveWasGone || deletedWhileWaiting.contains(recording.id) {
                 finalizeTailWhenAudioIsBack(for: recording, liveTranscriptIsAuthoritative: false,
                                             driveWasGone: true)
             }
@@ -1927,7 +1938,8 @@ final class QuickActionsController: ObservableObject {
                         // Read after the await, so an edit made during it is
                         // kept. Gone by now means deleted: go round again.
                         guard var repaired = self.store.recordings.first(where: { $0.id == id }) else { continue }
-                        if let duration = self.audioDuration(at: url) { repaired.duration = duration }
+                        // Zero after a failed repair is not the real length.
+                        if let duration = self.audioDuration(at: url), duration > 0 { repaired.duration = duration }
                         // Nothing in the trash is transcribed or sent to an
                         // LLM; `.failed` offers Transcribe after a restore.
                         let isTrashed = repaired.isTrashed

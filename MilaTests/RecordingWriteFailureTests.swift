@@ -304,6 +304,15 @@ final class RecordingWriteFailureStopTests: XCTestCase {
         return url
     }
 
+    /// One second of audio behind a header `AVAudioFile` never got to finish:
+    /// data size 0.
+    private func unfinishedWAV() -> Data {
+        var wav = Data("RIFF".utf8) + Data([0, 0, 0, 0]) + Data("WAVEfmt ".utf8)
+        wav += Data([16, 0, 0, 0, 3, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0xfa, 0, 0, 4, 0, 32, 0])
+        wav += Data("data".utf8) + Data([0, 0, 0, 0]) + Data(count: 64_000)
+        return wav
+    }
+
     private func waitUntil(_ condition: () -> Bool) async throws {
         for _ in 0..<250 where !condition() { try await Task.sleep(nanoseconds: 20_000_000) }
         XCTAssertTrue(condition(), "timed out")
@@ -334,11 +343,7 @@ final class RecordingWriteFailureStopTests: XCTestCase {
 
     func test_a_drive_that_is_gone_at_stop_is_saved_and_repaired_when_it_returns() async throws {
         let url = await startRecording()
-        // A header `AVAudioFile` never got to finish: data size 0.
-        var wav = Data("RIFF".utf8) + Data([0, 0, 0, 0]) + Data("WAVEfmt ".utf8)
-        wav += Data([16, 0, 0, 0, 3, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0xfa, 0, 0, 4, 0, 32, 0])
-        wav += Data("data".utf8) + Data([0, 0, 0, 0]) + Data(count: 64_000)
-        try wav.write(to: url)
+        try unfinishedWAV().write(to: url)
 
         let folder = url.deletingLastPathComponent()
         let elsewhere = tempRoot.appendingPathComponent("unplugged", isDirectory: true)
@@ -413,6 +418,50 @@ final class RecordingWriteFailureStopTests: XCTestCase {
 
         try FileManager.default.moveItem(at: elsewhere, to: folder)
         try await waitUntil { !FileManager.default.fileExists(atPath: url.path) }
+    }
+
+    /// As above, but the drive goes away only after Stop has looked for it.
+    func test_a_recording_deleted_after_its_drive_vanished_during_the_drain_does_not_come_back() async throws {
+        let url = await startRecording()
+        try Data(count: 8_192).write(to: url)
+        let folder = url.deletingLastPathComponent()
+        let elsewhere = tempRoot.appendingPathComponent("unplugged", isDirectory: true)
+        let cancelled = postRecording.$pending.compactMap { $0 }.sink { [store] recording in
+            do { try FileManager.default.moveItem(at: folder, to: elsewhere) } catch { XCTFail("\(error)") }
+            store!.permanentlyDelete(recording)
+        }
+        defer { cancelled.cancel() }
+        await controller.stopRecording()
+        XCTAssertTrue(store.recordings.isEmpty)
+
+        try? FileManager.default.removeItem(at: folder)
+        try FileManager.default.moveItem(at: elsewhere, to: folder)
+        try await waitUntil { !FileManager.default.fileExists(atPath: url.path) }
+    }
+
+    /// The audio is there but its header still says 0 seconds and can't be
+    /// repaired: the row must not claim nothing was recorded.
+    func test_an_unrepaired_header_does_not_turn_saved_audio_into_zero_seconds() async throws {
+        let url = await startRecording()
+        let buffer = try halfSecond()
+        for _ in 0..<4 { await session.consumeMic(buffer) }
+        writer.fails = true
+        await session.consumeMic(buffer)
+        // Copied while still open, so the header is the one a failed close leaves.
+        let open = tempRoot.appendingPathComponent("open.wav")
+        let file = try AVAudioFile(forWriting: open, settings: buffer.format.settings,
+                                   commonFormat: .pcmFormatFloat32, interleaved: false)
+        for _ in 0..<4 { try file.write(from: buffer) }
+        try FileManager.default.copyItem(at: open, to: url)
+        withExtendedLifetime(file) {}
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: url.path)
+        XCTAssertEqual(try AVAudioFile(forReading: url).length, 0)
+
+        var saved: TimeInterval?
+        let presented = postRecording.$pending.compactMap { $0 }.sink { saved = $0.duration }
+        defer { presented.cancel() }
+        await controller.stopRecording()
+        XCTAssertEqual(try XCTUnwrap(saved), 2, accuracy: 0.001)
     }
 
     func test_a_recording_in_the_trash_is_saved_but_not_transcribed() async throws {

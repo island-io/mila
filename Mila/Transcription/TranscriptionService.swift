@@ -2522,10 +2522,12 @@ final class TranscriptionService: ObservableObject {
         // accidental and/or their source audio wasn't captured in Mila, so
         // permanently deleting them would be data loss (issue #61 review).
         guard recording.source == .microphone else { return false }
-        // Use the freshly-decoded audio duration, NOT `recording.duration`,
-        // which can be stale (crash-recovered rows are seeded with 0) and
-        // would let a long-but-silent clip slip under the threshold.
-        guard shouldAutoDropShortEmpty?(duration, transcript) == true else { return false }
+        // Use the freshly-decoded audio duration, NOT `recording.duration`
+        // alone, which can be stale (crash-recovered rows are seeded with 0)
+        // and would let a long-but-silent clip slip under the threshold. A
+        // row that is longer than its file reads wins: a WAV header that
+        // couldn't be repaired hides audio that is still there.
+        guard shouldAutoDropShortEmpty?(max(duration, recording.duration), transcript) == true else { return false }
         serviceLog.log("""
             auto-dropping \(recording.id.uuidString.prefix(8), privacy: .public) \
             (\(recording.title, privacy: .private)) — \

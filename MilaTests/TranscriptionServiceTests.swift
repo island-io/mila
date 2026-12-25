@@ -389,6 +389,24 @@ final class TranscriptionServiceTests: XCTestCase {
         }
     }
 
+    /// The file reads shorter than what Stop knows was saved, as with a WAV
+    /// header that couldn't be repaired: the audio is still there, so keep it.
+    func test_a_recording_known_to_be_longer_than_its_file_reads_is_not_auto_dropped() async throws {
+        enableAutoDrop()
+        let fixture = try TestRecordingFixture.make(in: store, title: "Unfinished header",
+                                                    durationSeconds: 1.0)
+        var longer = fixture.recording
+        longer.duration = 600
+        store.update(longer)
+        await stub.setDefaultCanned([])
+
+        service.enqueue(longer)
+        await service.waitForIdle()
+
+        XCTAssertNotNil(store.recordings.first { $0.id == longer.id })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.audioURL.path))
+    }
+
     func test_short_empty_recording_is_auto_dropped_after_transcription() async throws {
         enableAutoDrop()
         // Audible + long enough to reach whisper (passes the silence guard),
