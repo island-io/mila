@@ -58,7 +58,7 @@ final class RecordingSession: ObservableObject {
     /// `AVAudioFile` writes the WAV header on construction and frames are
     /// appended without rewriting earlier bytes.
     private(set) var fileURL: URL?
-    private var audioFile: AVAudioFile?
+    private var audioFile: RecordingAudioWriter?
     private var startTime: Date?
     /// Wall-clock instant the current pause began. `nil` unless
     /// `state == .paused`. Used to accumulate `totalPaused` on resume so
@@ -94,6 +94,34 @@ final class RecordingSession: ObservableObject {
     /// The MacBook lid state, read once when the microphone goes silent.
     /// A seam so tests don't depend on the machine they run on.
     var lidClosedProvider: () -> Bool? = LidState.isClosed
+    // MARK: Saving the audio
+
+    /// Called at most once per recording when it can't usefully go on: writes
+    /// have failed for `failureStopSeconds` of audio, or the disk is nearly
+    /// full. The owner stops the recording the normal way.
+    var onMustStop: ((RecordingProblemCause) -> Void)?
+    /// Free bytes on the volume holding a folder; a seam for tests.
+    var freeSpaceReader: @Sendable (URL) -> Int64? = { DiskSpace.availableBytes(at: $0) }
+    /// Why the most recent recording wasn't all saved, snapshotted at
+    /// `stop()`; nil when it was.
+    private(set) var lastProblem: RecordingProblemCause?
+    /// Seconds of audio the most recent recording got onto disk.
+    private(set) var lastSavedSeconds: TimeInterval = 0
+    /// The last diagnosis in flight, so tests can wait for it.
+    private(set) var problemTask: Task<Void, Never>?
+    private static let failureStopSeconds: TimeInterval = 5
+    private static let spaceCheckInterval: Duration = .seconds(30)
+    /// Audio lost to failed writes since the last one that succeeded.
+    private var failedSeconds: TimeInterval = 0
+    private var savedSeconds: TimeInterval = 0
+    private var failureCause: RecordingProblemCause = .unknown
+    /// Why audio was lost earlier in this recording, when writes failed and
+    /// then worked again.
+    private var recoveredCause: RecordingProblemCause?
+    private var isLowOnSpace = false
+    /// Why this recording was asked to stop, once it has been.
+    private var stopCause: RecordingProblemCause?
+    private var spaceTask: Task<Void, Never>?
     private var timerTask: Task<Void, Never>?
     private var micTask: Task<Void, Never>?
     private var systemTask: Task<Void, Never>?
@@ -144,6 +172,15 @@ final class RecordingSession: ObservableObject {
     func start(source: RecordingSource, outputURL: URL,
                cancellation: CaptureStartCancellation? = nil) async throws {
         guard state == .idle else { return }
+        // Refuse before anything is opened: a recording that can't be saved
+        // must not look like one that is.
+        let freeBytes = await readFreeBytes(for: outputURL)
+        if let freeBytes, freeBytes < DiskSpace.minimumBytes {
+            recLog.error("start refused — only \(freeBytes, privacy: .public) bytes free")
+            throw NotEnoughSpaceToRecord()
+        }
+        guard state == .idle else { return }
+        resetSaveState()
         self.source = source
         self.fileURL = outputURL
         self.writesSinceStart = 0
@@ -234,6 +271,8 @@ final class RecordingSession: ObservableObject {
         captureEpoch += 1
         state = .recording
         startElapsedTimer()
+        applyFreeBytes(freeBytes)
+        startSpaceWatch()
     }
 
     /// Drives the `elapsed` clock while a session is active. Kept running
@@ -346,6 +385,7 @@ final class RecordingSession: ObservableObject {
         self.fileURL = outputURL
         self.writesSinceStart = 0
         self.isFakeForTesting = true
+        resetSaveState()
         // Skip AVAudioFile setup — the test injects samples directly
         // into onLiveSamples; nothing should be writing to disk.
         startTime = Date()
@@ -355,6 +395,12 @@ final class RecordingSession: ObservableObject {
         captureEpoch += 1
         state = .recording
         startElapsedTimer()
+        startSpaceWatch()
+    }
+
+    /// Test seam: give a fake session somewhere to write.
+    func setWriterForTesting(_ writer: RecordingAudioWriter) {
+        audioFile = writer
     }
 
     func stop() async -> URL? {
@@ -371,8 +417,18 @@ final class RecordingSession: ObservableObject {
         micTask?.cancel(); micTask = nil
         systemTask?.cancel(); systemTask = nil
         timerTask?.cancel(); timerTask = nil
+        spaceTask?.cancel(); spaceTask = nil
 
         await flushPendingSystemTail()
+        lastSavedSeconds = savedSeconds
+        lastProblem = nil
+        if failedSeconds > 0, let url = fileURL {
+            lastProblem = await diagnose(url)
+        } else {
+            // The last write worked, so the drive is there after all.
+            let cause = stopCause ?? recoveredCause
+            lastProblem = cause == .driveUnavailable ? .unknown : cause
+        }
         recLog.log("stop: source=\(self.source.rawValue, privacy: .public) micFrames=\(micFrames, privacy: .public) systemBuffers=\(self.systemBuffersSinceStart, privacy: .public) writes=\(self.writesSinceStart, privacy: .public)")
         if (source == .microphone || source == .meeting) && micFrames == 0 {
             recLog.error("recording stopped with 0 microphone frames (source=\(self.source.rawValue, privacy: .public)) — dead/muted input device, wrong input selected, or failed format conversion")
@@ -395,6 +451,7 @@ final class RecordingSession: ObservableObject {
         totalPaused = 0
         meters.elapsed = 0
         resetMicSilence()
+        resetSaveState()
         isFakeForTesting = false
         state = .idle
         return url
@@ -411,7 +468,9 @@ final class RecordingSession: ObservableObject {
         micTask?.cancel(); micTask = nil
         systemTask?.cancel(); systemTask = nil
         timerTask?.cancel(); timerTask = nil
+        spaceTask?.cancel(); spaceTask = nil
         audioFile = nil
+        resetSaveState()
         fileURL = nil
         startTime = nil
         pausedAt = nil
@@ -421,6 +480,103 @@ final class RecordingSession: ObservableObject {
         isFakeForTesting = false
         pendingSystem.removeAll(keepingCapacity: false)
         state = .idle
+    }
+
+    // MARK: - Audio that isn't being saved
+
+    /// Warn when the disk is getting full and stop while there is still room
+    /// to save. An unreadable value changes nothing.
+    func checkFreeSpace() async {
+        guard state == .recording || state == .paused, let url = fileURL else { return }
+        let epoch = captureEpoch
+        let free = await readFreeBytes(for: url)
+        guard epoch == captureEpoch, state == .recording || state == .paused else { return }
+        applyFreeBytes(free)
+    }
+
+    private func startSpaceWatch() {
+        spaceTask?.cancel()
+        spaceTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.spaceCheckInterval)
+                guard !Task.isCancelled else { return }
+                await self?.checkFreeSpace()
+            }
+        }
+    }
+
+    private func applyFreeBytes(_ free: Int64?) {
+        guard let free else { return }
+        isLowOnSpace = free < DiskSpace.warningBytes
+        updateWarning()
+        if free < DiskSpace.minimumBytes { askToStop(.diskNearlyFull) }
+    }
+
+    private func readFreeBytes(for file: URL) async -> Int64? {
+        let folder = file.deletingLastPathComponent()
+        let read = freeSpaceReader
+        return await Task.detached { read(folder) }.value
+    }
+
+    private func diagnose(_ file: URL) async -> RecordingProblemCause {
+        let folder = file.deletingLastPathComponent()
+        let read = freeSpaceReader
+        return await Task.detached { RecordingProblemCause.diagnose(folder: folder, freeBytes: read) }.value
+    }
+
+    /// Publishes only when the warning changes: `write` runs per audio buffer.
+    private func updateWarning() {
+        let warning: RecordingWarning? = failedSeconds > 0 ? .writeFailing(failureCause)
+            : isLowOnSpace ? .lowSpace : nil
+        if meters.recordingWarning != warning { meters.recordingWarning = warning }
+    }
+
+    private func askToStop(_ cause: RecordingProblemCause) {
+        guard stopCause == nil, state == .recording || state == .paused else { return }
+        stopCause = cause
+        recLog.error("asking to stop the recording: \(String(describing: cause), privacy: .public)")
+        onMustStop?(cause)
+    }
+
+    private func noteWrite(succeeded: Bool, seconds: TimeInterval) {
+        guard !succeeded else {
+            savedSeconds += seconds
+            guard failedSeconds > 0 else { return }
+            recoveredCause = failureCause
+            failedSeconds = 0
+            failureCause = .unknown
+            updateWarning()
+            return
+        }
+        let isFirst = failedSeconds == 0
+        let before = failedSeconds
+        // One large buffer (the system-audio backlog) is one failure, not
+        // thirty seconds of them.
+        failedSeconds += min(seconds, 1)
+        updateWarning()
+        let limitReached = before < Self.failureStopSeconds && failedSeconds >= Self.failureStopSeconds
+        guard isFirst || limitReached, let url = fileURL else { return }
+        let epoch = captureEpoch
+        problemTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let cause = await self.diagnose(url)
+            guard epoch == self.captureEpoch else { return }
+            if self.failedSeconds > 0 {
+                self.failureCause = cause
+                self.updateWarning()
+            }
+            if limitReached { self.askToStop(cause) }
+        }
+    }
+
+    private func resetSaveState() {
+        failedSeconds = 0
+        savedSeconds = 0
+        failureCause = .unknown
+        recoveredCause = nil
+        isLowOnSpace = false
+        stopCause = nil
+        if meters.recordingWarning != nil { meters.recordingWarning = nil }
     }
 
     // MARK: - Dead microphone (#451)
@@ -597,9 +753,25 @@ final class RecordingSession: ObservableObject {
             let hasOnLive = onLiveSamples != nil
             recLog.log("write #\(self.writesSinceStart) samples=\(samples.count) hasOnLiveCb=\(hasOnLive, privacy: .public)")
         }
+        noteWrite(succeeded: save(samples, to: file),
+                  seconds: Double(samples.count) / WhisperAudioFormat.sampleRate)
+        // Live-transcription feed: `.microphone` and `.meeting` fire
+        // `onLiveSamples` from `consumeMic` (the latter with the mic+system
+        // mix, so app audio reaches the live pane). `.systemAudio` has no
+        // mic clock, so it drives the live feed from here instead.
+        if source == .systemAudio, let onLive = onLiveSamples {
+            onLive(samples[0..<samples.count])
+        }
+    }
+
+    private func save(_ samples: [Float], to file: RecordingAudioWriter) -> Bool {
         let format = file.processingFormat
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format,
-                                            frameCapacity: AVAudioFrameCount(samples.count)) else { return }
+        guard format.commonFormat == .pcmFormatFloat32,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format,
+                                            frameCapacity: AVAudioFrameCount(samples.count)) else {
+            recLog.error("audio file write error: no buffer for \(samples.count, privacy: .public) samples")
+            return false
+        }
         buffer.frameLength = AVAudioFrameCount(samples.count)
         if let channel = buffer.floatChannelData?[0] {
             samples.withUnsafeBufferPointer { src in
@@ -608,6 +780,7 @@ final class RecordingSession: ObservableObject {
         }
         do {
             try file.write(from: buffer)
+            return true
         } catch {
             // The file being written lives in the recordings directory, which
             // is the folder the user chose in Settings → Storage, and Cocoa
@@ -622,13 +795,7 @@ final class RecordingSession: ObservableObject {
                 [\(ns.domain, privacy: .public) \(ns.code, privacy: .public)]: \
                 \(error.localizedDescription, privacy: .private)
                 """)
-        }
-        // Live-transcription feed: `.microphone` and `.meeting` fire
-        // `onLiveSamples` from `consumeMic` (the latter with the mic+system
-        // mix, so app audio reaches the live pane). `.systemAudio` has no
-        // mic clock, so it drives the live feed from here instead.
-        if source == .systemAudio, let onLive = onLiveSamples {
-            onLive(samples[0..<samples.count])
+            return false
         }
     }
 }
@@ -660,4 +827,8 @@ final class RecordingMeters: ObservableObject {
     /// session is an App-level `@StateObject` that must not publish while
     /// recording.
     @Published fileprivate(set) var silentMicrophone: SilentMicrophoneWarning?
+    /// Set while audio isn't being saved, or the disk is nearly full.
+    /// Assigned only on a change, like `silentMicrophone` and for the same
+    /// reason.
+    @Published fileprivate(set) var recordingWarning: RecordingWarning?
 }

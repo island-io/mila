@@ -111,6 +111,14 @@ final class QuickActionsController: ObservableObject {
     /// the recording ended where it did. Cleared when the user dismisses.
     @Published var sleepInterruption: SleepInterruption?
 
+    /// Set when a recording ended, or lost audio, because it couldn't be
+    /// saved. `lastError` carries the same text for the in-app alert; this one
+    /// drives the floating panel, which is seen from other apps.
+    @Published var recordingStopNotice: String?
+
+    /// How often to look for a recordings drive that was gone at Stop.
+    var audioReturnPollInterval: Duration = .seconds(5)
+
     struct SleepInterruption: Equatable {
         let recordingID: UUID
         let title: String
@@ -417,6 +425,24 @@ final class QuickActionsController: ObservableObject {
     /// `RecordingSummarizer`'s id-keyed background-task ownership model.
     private var finalizeTasks: [UUID: Task<Void, Never>] = [:]
 
+    /// Recordings whose drive was gone at Stop, until they are finalized (or,
+    /// if deleted meanwhile, until their audio is removed).
+    private var waitingForAudio: Set<UUID> = []
+    /// The recording whose live drain is running. Its drive can go away, and
+    /// the user can delete it, before the drain ends.
+    private var drainingID: UUID?
+    /// The ones the user permanently deleted during that wait or drain: the
+    /// delete may not have reached the file, and orphan recovery would bring
+    /// it back.
+    private var deletedWhileWaiting: Set<UUID> = []
+    private var deletionObserver: AnyCancellable?
+
+    /// True while a recording exists only in memory until its drive returns.
+    /// Changing the storage folder would drop it.
+    var isWaitingForRecordingsDrive: Bool {
+        store.recordings.contains { waitingForAudio.contains($0.id) }
+    }
+
     /// Returns true — and sets a user-facing `lastError` — when starting
     /// a new recording would exceed the configured storage cap. Called at
     /// the top of every record-start path.
@@ -442,6 +468,18 @@ final class QuickActionsController: ObservableObject {
         self.transcription = transcription
         self.languageSettings = languageSettings
         self.postRecording = postRecording
+        session.onMustStop = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.stopRecording()
+            }
+        }
+        deletionObserver = store.permanentlyDeleted
+            .sink { [weak self] ids in
+                guard let self else { return }
+                self.deletedWhileWaiting.formUnion(ids.filter {
+                    self.waitingForAudio.contains($0) || self.drainingID == $0
+                })
+            }
     }
 
     // MARK: - Unified Record
@@ -1269,9 +1307,20 @@ final class QuickActionsController: ObservableObject {
         // the wall clock only when the file can't be decoded at all — a
         // readable file reporting zero frames is a real answer, not a failure
         // to measure, and must not be re-inflated to the full wall clock.
-        let decodedDuration = audioDuration(at: outputURL)
+        let problem = session.lastProblem
+        // A full disk can leave the header unfinished; fix it before reading.
+        if problem != nil { await WAVHeaderRepair.repairInBackground(at: outputURL) }
+        // A drive that is gone keeps the audio: the row stays in memory until
+        // it returns (`finalizeTailWhenAudioIsBack`).
+        let audioIsMissing = !FileManager.default.fileExists(
+            atPath: outputURL.deletingLastPathComponent().path)
+        var decodedDuration = audioDuration(at: outputURL)
+        // The exception to "zero frames is a real answer": audio was written,
+        // so the header is still unfinished and the repair failed.
+        if problem != nil, decodedDuration == 0, session.lastSavedSeconds > 0 { decodedDuration = nil }
         let capturedDuration = decodedDuration ?? 0
-        let duration = decodedDuration ?? durationBeforeStop
+        let duration = decodedDuration
+            ?? (problem == nil && !audioIsMissing ? durationBeforeStop : session.lastSavedSeconds)
         let (title, source, appName, appBundleID): (String, RecordingSource, String?, String?) = {
             switch captured {
             case .recordingMic:
@@ -1315,30 +1364,26 @@ final class QuickActionsController: ObservableObject {
         nextRecordingTitle = ""
         nextRecordingFolder = nil
 
-        // A mic-only recording that captured zero frames produces an empty
-        // WAV → empty transcript → silent ".failed". Tell the user why
-        // (the recording itself is still saved, so the rename sheet appears
-        // as usual — this just explains the empty result). Meeting captures
-        // can still succeed on the system-audio leg, so don't warn there.
-        if source == .microphone, session.lastMicFrameCount == 0 {
-            transcription.lastError = "Microphone captured no audio. Check System Settings ▸ Privacy & Security ▸ Microphone, and that the input selected in Settings ▸ Audio Input isn't muted, disconnected, or in use by another app."
-            quickActionsLog.error("mic-only recording captured 0 frames — surfaced audio-input guidance to the user")
-        }
-
-        // Capture that died PART way through used to be completely silent: the
-        // row showed the full wall-clock length and the transcript just stopped
-        // early, so a lost meeting looked like a bad transcription. Say it out
-        // loud instead. `transcription.lastError` is only set when nothing more
-        // specific claimed it (the 0-frame case above is strictly better
-        // guidance for its own situation).
-        if Self.capturedAudioFellShort(source: source,
-                                       wallClock: durationBeforeStop,
-                                       captured: capturedDuration) {
-            quickActionsLog.error("captured only \(capturedDuration, privacy: .public)s of audio for a \(durationBeforeStop, privacy: .public)s recording (source=\(source.rawValue, privacy: .public), micRebuilds=\(self.session.mic.restartCount, privacy: .public)) — capture died mid-session")
-            if transcription.lastError == nil {
-                transcription.lastError = "Only \(formatDuration(capturedDuration)) of audio was captured for a \(formatDuration(durationBeforeStop)) recording — capture stopped early. This usually means the input device changed or went away mid-recording (headphones unplugged, a USB mic removed, or another app taking over the device). Pinning a specific input in Settings ▸ Audio Input makes it less likely."
+        // Say why the audio is missing or short. `lastError` is one string, so
+        // `stopMessage` picks the most specific explanation.
+        let driveWasGone = audioIsMissing || problem == .driveUnavailable
+        let stopProblem = driveWasGone ? .driveUnavailable : problem
+        if let message = Self.stopMessage(problem: stopProblem,
+                                          savedSeconds: session.lastSavedSeconds,
+                                          source: source,
+                                          micFrames: session.lastMicFrameCount,
+                                          wallClock: durationBeforeStop,
+                                          captured: capturedDuration) {
+            quickActionsLog.error("captured \(capturedDuration, privacy: .public)s of audio for a \(durationBeforeStop, privacy: .public)s recording (source=\(source.rawValue, privacy: .public), micFrames=\(self.session.lastMicFrameCount, privacy: .public), micRebuilds=\(self.session.mic.restartCount, privacy: .public), problem=\(String(describing: stopProblem), privacy: .public))")
+            // A write problem or an empty microphone recording replaces
+            // whatever was there; "stopped early" doesn't replace a more
+            // specific error.
+            let isEmptyMicRecording = source == .microphone && session.lastMicFrameCount == 0
+            if stopProblem != nil || isEmptyMicRecording || transcription.lastError == nil {
+                transcription.lastError = message
             }
         }
+        recordingStopNotice = stopProblem == nil ? nil : transcription.lastError
 
         // ---- IMMEDIATE: build a tentative Recording from whatever
         // live state is available RIGHT NOW (no awaits), add it to
@@ -1391,6 +1436,11 @@ final class QuickActionsController: ObservableObject {
             summary: initialSummary.isEmpty ? nil : initialSummary,
             actionItems: initialItems.isEmpty ? nil : initialItems
         )
+        // From here, not from the end of the drain: the user can delete the
+        // recording or change the storage folder while the drain runs.
+        if driveWasGone { waitingForAudio.insert(recording.id) }
+        if ownsLivePipeline { drainingID = recording.id }
+        defer { if drainingID == recording.id { drainingID = nil } }
         store.add(recording)
         // The live sidecar is deliberately NOT closed here. `finish()`
         // publishes `completed` + `final_recording_id`, and that pair is a
@@ -1463,7 +1513,8 @@ final class QuickActionsController: ObservableObject {
         // transcribes the WAV.
         guard ownsLivePipeline else {
             let saved = store.recordings.first(where: { $0.id == recording.id }) ?? recording
-            finalizeTail(for: saved, liveTranscriptIsAuthoritative: false)
+            finalizeTailWhenAudioIsBack(for: saved, liveTranscriptIsAuthoritative: false,
+                                        driveWasGone: driveWasGone)
             return
         }
 
@@ -1662,6 +1713,12 @@ final class QuickActionsController: ObservableObject {
             // recording. (CodeRabbit on #111.)
             liveAISettings?.meetingContext = ""
             isFinalizingRecording = false
+            // The delete couldn't reach audio on a drive that was away: wait
+            // for the drive and remove it then.
+            if driveWasGone || deletedWhileWaiting.contains(recording.id) {
+                finalizeTailWhenAudioIsBack(for: recording, liveTranscriptIsAuthoritative: false,
+                                            driveWasGone: true)
+            }
             return
         }
         updated.segments = finalTranscriptSegments
@@ -1822,7 +1879,118 @@ final class QuickActionsController: ObservableObject {
         // (if any) before anything else on the main actor runs.
         isFinalizingRecording = false
 
-        finalizeTail(for: updated, liveTranscriptIsAuthoritative: liveTranscriptIsAuthoritative)
+        finalizeTailWhenAudioIsBack(for: updated,
+                                    liveTranscriptIsAuthoritative: liveTranscriptIsAuthoritative,
+                                    driveWasGone: driveWasGone)
+    }
+
+    /// `finalizeTail`, once the recording's audio can be read. Normally that
+    /// is now. When the recordings drive was gone at Stop, wait for it, repair
+    /// the unfinished header, save the row that only exists in memory, and
+    /// then finalize. Quitting first is covered at the next launch by orphan
+    /// recovery, which loses the row's text but not the audio.
+    ///
+    /// `driveWasGone` is what Stop saw. The drive can return during the live
+    /// drain, before this runs; the header still needs its repair then, or
+    /// the audio reads as empty and the batch pass may auto-drop it.
+    private func finalizeTailWhenAudioIsBack(for recording: Recording,
+                                             liveTranscriptIsAuthoritative: Bool,
+                                             driveWasGone: Bool) {
+        let url = store.audioURL(for: recording)
+        let folder = url.deletingLastPathComponent()
+        guard driveWasGone || !FileManager.default.fileExists(atPath: folder.path) else {
+            finalizeTail(for: recording, liveTranscriptIsAuthoritative: liveTranscriptIsAuthoritative)
+            return
+        }
+        let id = recording.id
+        let transcription = self.transcription
+        waitingForAudio.insert(id)
+        // The row can already read `.completed`, so say now that its speaker
+        // labels aren't final, as `finalizeTail` does (#211).
+        if Self.willFinalizeSpeakers(
+            liveTranscriptIsAuthoritative: liveTranscriptIsAuthoritative,
+            liveSpeakerCount: Set(recording.segments.compactMap(\.speaker)).count,
+            diarizationConfigured: transcription.isDiarizationConfigured) {
+            transcription.beginSpeakerFinalization(id)
+        }
+        finalizeTasks[id] = Task { @MainActor [weak self] in
+            var handedOver = false
+            defer {
+                self?.waitingForAudio.remove(id)
+                self?.deletedWhileWaiting.remove(id)
+                if !handedOver { transcription.endSpeakerFinalization(id) }
+            }
+            while !Task.isCancelled {
+                guard let self else { return }
+                // The folder, not the file: a file that didn't survive the
+                // unplugging must not keep the row and its text unsaved.
+                let folderIsBack = FileManager.default.fileExists(atPath: folder.path)
+                if self.deletedWhileWaiting.contains(id) {
+                    transcription.endSpeakerFinalization(id)
+                    if folderIsBack {
+                        try? FileManager.default.removeItem(at: url)
+                        return
+                    }
+                } else {
+                    guard self.store.recordings.contains(where: { $0.id == id }) else { return }
+                    if folderIsBack {
+                        await WAVHeaderRepair.repairInBackground(at: url)
+                        // Read after the await, so an edit made during it is
+                        // kept. Gone by now means deleted: go round again.
+                        guard var repaired = self.store.recordings.first(where: { $0.id == id }) else { continue }
+                        // Zero after a failed repair is not the real length.
+                        if let duration = self.audioDuration(at: url), duration > 0 { repaired.duration = duration }
+                        // Nothing in the trash is transcribed or sent to an
+                        // LLM; `.failed` offers Transcribe after a restore.
+                        let isTrashed = repaired.isTrashed
+                        if isTrashed, repaired.status == .pending { repaired.status = .failed }
+                        if self.store.update(repaired) {
+                            guard !isTrashed else { return }
+                            handedOver = true
+                            self.finalizeTail(for: repaired,
+                                              liveTranscriptIsAuthoritative: liveTranscriptIsAuthoritative)
+                            return
+                        }
+                    }
+                }
+                try? await Task.sleep(for: self.audioReturnPollInterval)
+            }
+        }
+    }
+
+    /// What to tell the user about audio that is missing or short after a
+    /// Stop, or nil when there is nothing to say. A problem saving the audio
+    /// outranks the microphone explanations, which would be wrong for it.
+    nonisolated static func stopMessage(problem: RecordingProblemCause?,
+                                        savedSeconds: TimeInterval,
+                                        source: RecordingSource,
+                                        micFrames: Int,
+                                        wallClock: TimeInterval,
+                                        captured: TimeInterval) -> String? {
+        if let problem {
+            let saved = formatDuration(savedSeconds)
+            switch problem {
+            case .diskFull:
+                return "Not all of this recording could be saved: the disk is full or almost full. \(saved) of audio was saved. Free some space before recording again."
+            case .diskNearlyFull:
+                return "Mila stopped the recording because the disk is almost full. \(saved) of audio was saved. Free some space before recording again."
+            case .driveUnavailable:
+                return "The drive holding your recordings isn't available. The recording and its text are kept in Mila but aren't saved yet — reconnect the drive before quitting Mila. Up to \(saved) of audio was written to it."
+            case .unknown:
+                return "Not all of this recording could be saved: Mila couldn't write to the recording file. \(saved) of audio was saved."
+            }
+        }
+        // A mic-only recording with no frames produces an empty WAV. Meeting
+        // captures can still succeed on the system-audio leg.
+        if source == .microphone, micFrames == 0 {
+            return "Microphone captured no audio. Check System Settings ▸ Privacy & Security ▸ Microphone, and that the input selected in Settings ▸ Audio Input isn't muted, disconnected, or in use by another app."
+        }
+        // Capture that died part way through would otherwise be silent: the
+        // transcript just stops early.
+        if capturedAudioFellShort(source: source, wallClock: wallClock, captured: captured) {
+            return "Only \(formatDuration(captured)) of audio was captured for a \(formatDuration(wallClock)) recording — capture stopped early. This usually means the input device changed or went away mid-recording (headphones unplugged, a USB mic removed, or another app taking over the device). Pinning a specific input in Settings ▸ Audio Input makes it less likely."
+        }
+        return nil
     }
 
     /// Whether the offline re-diarize pass is worth running given how many

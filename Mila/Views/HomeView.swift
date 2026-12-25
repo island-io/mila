@@ -55,6 +55,7 @@ struct HomeView: View {
                     // "Transcribe while recording" off, Home is the
                     // recording screen.
                     SilentMicrophoneBanner(style: .card)
+                    RecordingWarningBanner(style: .card)
                 }
                 recordingDestination
                 dictationHint

@@ -389,10 +389,18 @@ final class LiveTranscriber: ObservableObject {
     /// Also skipped when the live path produced no text at all: Stop then
     /// sends the whole recording to the batch pass, which covers these spans
     /// along with everything else.
+    ///
+    /// And skipped when the file isn't there (its drive is away): the spans
+    /// would be marked unreadable, which "Retry missing parts" never retries.
     func recoverUntranscribedAudio(from audioURL: URL) async {
         guard !untranscribedSpans.isEmpty, !segments.isEmpty,
-              !drainFoundServerUnreachable else { return }
+              !drainFoundServerUnreachable,
+              FileManager.default.fileExists(atPath: audioURL.path) else { return }
         let runEpoch = epoch
+        // A drive that went away and came back left the header unfinished, and
+        // the file would read as empty. Does nothing to a finished file.
+        await WAVHeaderRepair.repairInBackground(at: audioURL)
+        guard runEpoch == epoch else { return }
         let spans = untranscribedSpans
         let result = await transcription.transcribeSpans(spans, audioURL: audioURL, language: language)
         guard runEpoch == epoch else { return }

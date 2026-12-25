@@ -353,6 +353,36 @@ final class RemoteConnectionDropTests: XCTestCase {
         XCTAssertNil(service.lastError)
     }
 
+    /// A span read while the drive is away would be marked unreadable, which
+    /// is never retried. Once it is back, the header is still unfinished.
+    func test_finalize_waits_for_the_file_and_repairs_its_header_before_reading_a_span() async throws {
+        let audioURL = try writeAudio(Self.speech(seconds: 1.2) + Self.silence(seconds: 1)
+                                      + Self.speech(seconds: 1.2))
+        var wav = try Data(contentsOf: audioURL)
+        let size = try XCTUnwrap(wav.range(of: Data("data".utf8))).upperBound
+        wav.replaceSubrange(size..<size + 4, with: Data(count: 4))
+        try FileManager.default.removeItem(at: audioURL)
+
+        transcriber.useVAD = true
+        transcriber.start(language: "en")
+        await engine.setFailure(RemoteWhisperEngine.RemoteError.http(status: 500, body: "hiccup"))
+        transcriber.ingest(ArraySlice(Self.speech(seconds: 1.2) + Self.silence(seconds: 1)))
+        let marked = await waitUntil { self.transcriber.untranscribedSpans.count == 1 }
+        XCTAssertTrue(marked)
+        await engine.setFailure(nil)
+        transcriber.ingest(ArraySlice(Self.speech(seconds: 1.2)))
+        transcriber.pauseBoundary()
+        await transcriber.transcribeNow()
+
+        await transcriber.recoverUntranscribedAudio(from: audioURL)
+        XCTAssertEqual(transcriber.untranscribedSpans.map(\.isRetryable), [true])
+
+        try wav.write(to: audioURL)
+        await transcriber.recoverUntranscribedAudio(from: audioURL)
+        XCTAssertTrue(transcriber.untranscribedSpans.isEmpty)
+        XCTAssertEqual(transcriber.segments.count, 2)
+    }
+
     func test_finalize_keeps_spans_that_still_fail() async throws {
         let audioURL = try writeAudio(Self.speech(seconds: 1.2) + Self.silence(seconds: 1)
                                       + Self.speech(seconds: 1.2))
