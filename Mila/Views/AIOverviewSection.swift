@@ -146,7 +146,9 @@ struct AIOverviewSection: View {
             }
             // Selectable + right-clickable so users can grab the summary
             // into another doc / chat. `textSelection(.enabled)` gives
-            // drag-select; the context menu mirrors the macOS-native
+            // drag-select; the context menu (`selectableTextContextMenu`,
+            // because a plain `.contextMenu` loses to the text's own menu)
+            // mirrors the macOS-native
             // "Copy" affordance plus a labelled "Copy summary" option,
             // and — when the caller wired it — a "Regenerate summary"
             // entry that re-runs the LLM against the current transcript.
@@ -164,7 +166,7 @@ struct AIOverviewSection: View {
                     .multilineTextAlignment(.leading)
                     .environment(\.layoutDirection, sectionIsRTL ? .rightToLeft : .leftToRight)
                     .textSelection(.enabled)
-                    .contextMenu {
+                    .selectableTextContextMenu {
                         Button("Copy summary") {
                             AIOverviewSection.copyToPasteboard(text)
                         }
@@ -240,7 +242,7 @@ struct AIOverviewSection: View {
                 .multilineTextAlignment(.leading)
                 .textSelection(.enabled)
                 .environment(\.layoutDirection, sectionIsRTL ? .rightToLeft : .leftToRight)
-                .contextMenu {
+                .selectableTextContextMenu {
                     Button("Copy") {
                         AIOverviewSection.copyToPasteboard(Self.actionItemsText(items))
                     }
