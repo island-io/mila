@@ -35,11 +35,30 @@ final class SummaryContextMenuTests: XCTestCase {
                        ["Copy summary"])
     }
 
-    func test_control_click_on_the_summary_text_opens_the_summary_menu() {
+    /// A control-click arrives as an ordinary `mouseDown`, so offering a menu
+    /// is not enough: the view that takes the click has to open it. This one
+    /// hands the click over and waits for the menu to start tracking.
+    func test_control_click_on_the_summary_text_opens_the_summary_menu() throws {
         let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en",
                                             showsBlockCopyButtons: false))
-        XCTAssertEqual(menuTitles(in: window, at: summaryPoint, .leftMouseDown, modifiers: .control),
-                       ["Copy summary"])
+        let hit = hitView(in: window, at: summaryPoint, .leftMouseDown, modifiers: .control)
+        let view = try XCTUnwrap(hit.view)
+        let event = try XCTUnwrap(hit.event)
+
+        var opened: [[String]] = []
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { note in
+                guard let menu = note.object as? NSMenu else { return }
+                opened.append(menu.items.map(\.title))
+                // Tracking blocks this thread until the menu closes, so close
+                // it from a timer that runs in the tracking run loop mode.
+                let close = Timer(timeInterval: 0.05, repeats: false) { _ in menu.cancelTracking() }
+                RunLoop.main.add(close, forMode: .eventTracking)
+            }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        view.mouseDown(with: event)
+
+        XCTAssertEqual(opened, [["Copy summary"]])
     }
 
     func test_right_click_on_the_action_items_opens_their_menu() {
