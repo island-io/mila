@@ -477,6 +477,30 @@ final class RemoteConnectionDropTests: XCTestCase {
         XCTAssertEqual(calls, 2)
     }
 
+    /// The file can go away at any point before a span is read. That says
+    /// nothing about the audio, so the span must stay retryable.
+    func test_a_span_whose_file_is_away_can_be_retried_when_it_returns() async throws {
+        let audioURL = store.freshAudioURL(suggestedName: "Away")
+        let spans = [UntranscribedSpan(start: 0.5, end: 1.5)]
+        let recording = Recording(
+            title: "Away", duration: 4, source: .meeting,
+            audioFileName: audioURL.lastPathComponent, status: .completed, language: "en",
+            segments: [TranscriptSegment(start: 3, end: 4, text: "later")],
+            fullText: "later",
+            untranscribedSpans: spans)
+        store.add(recording)
+
+        await service.retryUntranscribedSpans(of: recording.id)
+        XCTAssertEqual(store.recordings.first { $0.id == recording.id }?.untranscribedSpans, spans)
+        XCTAssertNotNil(service.lastError, "a retry the user asked for must say it did nothing")
+
+        try TestSupport.writeSineWav(at: audioURL, durationSeconds: 4)
+        await service.retryUntranscribedSpans(of: recording.id)
+        let row = try XCTUnwrap(store.recordings.first { $0.id == recording.id })
+        XCTAssertNil(row.untranscribedSpans)
+        XCTAssertEqual(row.segments.count, 2)
+    }
+
     func test_a_span_with_no_audio_on_disk_stays_missing() async throws {
         let audioURL = store.freshAudioURL(suggestedName: "Short")
         try TestSupport.writeSineWav(at: audioURL, durationSeconds: 1)

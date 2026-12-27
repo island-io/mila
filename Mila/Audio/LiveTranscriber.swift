@@ -390,8 +390,8 @@ final class LiveTranscriber: ObservableObject {
     /// sends the whole recording to the batch pass, which covers these spans
     /// along with everything else.
     ///
-    /// And skipped when the file isn't there (its drive is away): the spans
-    /// would be marked unreadable, which "Retry missing parts" never retries.
+    /// And skipped when the file isn't there (its drive is away). If it goes
+    /// away later, `transcribeSpans` keeps the spans it can't read retryable.
     func recoverUntranscribedAudio(from audioURL: URL) async {
         guard !untranscribedSpans.isEmpty, !segments.isEmpty,
               !drainFoundServerUnreachable,

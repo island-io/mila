@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 import TranscriptionCore
 @testable import Mila
@@ -404,6 +405,32 @@ final class TranscriptionServiceTests: XCTestCase {
         await service.waitForIdle()
 
         XCTAssertNotNil(store.recordings.first { $0.id == longer.id })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.audioURL.path))
+    }
+
+    /// Under the threshold too: zero seconds for a row with a length means the
+    /// audio couldn't be read, not that nothing was said.
+    func test_a_short_recording_whose_file_reads_as_zero_seconds_is_not_auto_dropped() async throws {
+        enableAutoDrop()
+        let fixture = try TestRecordingFixture.make(in: store, title: "Short unfinished header",
+                                                    durationSeconds: 2.0)
+        // Copied while still open, so the header is the one a failed close leaves.
+        let open = tempRoot.appendingPathComponent("open.wav")
+        let format = WhisperAudioFormat.pcmFloat32
+        let file = try AVAudioFile(forWriting: open, settings: format.settings,
+                                   commonFormat: .pcmFormatFloat32, interleaved: false)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 32_000))
+        buffer.frameLength = 32_000
+        try file.write(from: buffer)
+        try FileManager.default.removeItem(at: fixture.audioURL)
+        try FileManager.default.copyItem(at: open, to: fixture.audioURL)
+        withExtendedLifetime(file) {}
+        XCTAssertEqual(try AVAudioFile(forReading: fixture.audioURL).length, 0)
+
+        service.enqueue(fixture.recording)
+        await service.waitForIdle()
+
+        XCTAssertEqual(store.recordings.first { $0.id == fixture.recording.id }?.status, .failed)
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.audioURL.path))
     }
 
