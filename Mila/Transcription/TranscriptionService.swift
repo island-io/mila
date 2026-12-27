@@ -1275,7 +1275,10 @@ final class TranscriptionService: ObservableObject {
                     transcribeSpans: could not read span \(span.start, privacy: .public)–\(span.end, privacy: .public)s \
                     [\(ns.domain, privacy: .public) \(ns.code, privacy: .public)]
                     """)
-                unresolved.append(UntranscribedSpan(start: span.start, end: span.end, unreadable: true))
+                // A file that isn't there (its drive is away) can come back,
+                // so that span stays retryable.
+                let isAway = !FileManager.default.fileExists(atPath: audioURL.path)
+                unresolved.append(isAway ? span : UntranscribedSpan(start: span.start, end: span.end, unreadable: true))
                 continue
             }
             // Nothing on disk for this span, or nothing audible in it. The
@@ -1357,8 +1360,9 @@ final class TranscriptionService: ObservableObject {
               let spans = row.untranscribedSpans, spans.contains(where: \.isRetryable) else { return }
         spanRetryIDs.insert(recordingID)
         defer { spanRetryIDs.remove(recordingID) }
+        let audioURL = store.audioURL(for: row)
         let result = await transcribeSpans(spans,
-                                           audioURL: store.audioURL(for: row),
+                                           audioURL: audioURL,
                                            language: row.transcriptLanguage)
         // Re-read: the user kept working while the uploads ran. Apply only if
         // the row still has the same gaps — a full pass that ran meanwhile
@@ -1384,6 +1388,9 @@ final class TranscriptionService: ObservableObject {
         // marked on the span and shown in the note instead.
         if result.backendFailed, recovered.isEmpty, lastError == nil {
             lastError = "Couldn't transcribe the missing parts — the transcription server is still unreachable or refused them. They're kept on the recording; try again later."
+        } else if recovered.isEmpty, lastError == nil,
+                  !FileManager.default.fileExists(atPath: audioURL.path) {
+            lastError = "Couldn't transcribe the missing parts — the recording's audio file isn't available. If it's on an external drive, reconnect it and try again."
         }
     }
 
@@ -2598,10 +2605,15 @@ final class TranscriptionService: ObservableObject {
         // accidental and/or their source audio wasn't captured in Mila, so
         // permanently deleting them would be data loss (issue #61 review).
         guard recording.source == .microphone else { return false }
-        // Use the freshly-decoded audio duration, NOT `recording.duration`,
-        // which can be stale (crash-recovered rows are seeded with 0) and
-        // would let a long-but-silent clip slip under the threshold.
-        guard shouldAutoDropShortEmpty?(duration, transcript) == true else { return false }
+        // No audio read from a recording that has a length: its header
+        // couldn't be repaired. Nothing is known about what was said in it.
+        guard duration > 0 || recording.duration <= 0 else { return false }
+        // Use the freshly-decoded audio duration, NOT `recording.duration`
+        // alone, which can be stale (crash-recovered rows are seeded with 0)
+        // and would let a long-but-silent clip slip under the threshold. A
+        // row that is longer than its file reads wins: a WAV header that
+        // couldn't be repaired hides audio that is still there.
+        guard shouldAutoDropShortEmpty?(max(duration, recording.duration), transcript) == true else { return false }
         serviceLog.log("""
             auto-dropping \(recording.id.uuidString.prefix(8), privacy: .public) \
             (\(recording.title, privacy: .private)) — \
