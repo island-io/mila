@@ -41,8 +41,8 @@ struct AIOverviewSection: View {
     /// header buttons are shown. The rename sheet keeps them (default
     /// `true`); the detail view hides them — it consolidates copy into
     /// two location-based buttons (Summary+Action-items up top, the
-    /// transcript copy in the transcript area). The block's native
-    /// right-click "Copy" stays in both places either way.
+    /// transcript copy in the transcript area). The blocks' right-click
+    /// copy entries stay in both places either way.
     var showsBlockCopyButtons: Bool = true
     /// Per-recording summary language, for the "Summary language" submenu
     /// next to "Regenerate summary". The submenu is shown only when
@@ -243,7 +243,7 @@ struct AIOverviewSection: View {
                 .textSelection(.enabled)
                 .environment(\.layoutDirection, sectionIsRTL ? .rightToLeft : .leftToRight)
                 .selectableTextContextMenu {
-                    Button("Copy") {
+                    Button("Copy action items") {
                         AIOverviewSection.copyToPasteboard(Self.actionItemsText(items))
                     }
                 }

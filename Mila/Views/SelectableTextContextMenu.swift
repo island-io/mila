@@ -14,11 +14,16 @@ extension View {
     /// right-clicks and control-clicks. Everything else falls through to
     /// the text, so drag-selection keeps working. The layer spans
     /// the view's whole frame, so the empty end of a short line opens the menu
-    /// too. `SummaryContextMenuTests` pins both halves.
+    /// too.
+    ///
+    /// The text keeps the plain `.contextMenu` as well: the layer is not an
+    /// accessibility element, so that one is what gives VoiceOver its
+    /// "show menu" action. `SummaryContextMenuTests` pins all of this.
     func selectableTextContextMenu<MenuItems: View>(
         @ViewBuilder menuItems: () -> MenuItems
     ) -> some View {
-        overlay { SecondaryClickLayer().contextMenu(menuItems: menuItems) }
+        contextMenu(menuItems: menuItems)
+            .overlay { SecondaryClickLayer().contextMenu(menuItems: menuItems) }
     }
 }
 

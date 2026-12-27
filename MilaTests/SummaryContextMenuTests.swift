@@ -45,20 +45,28 @@ final class SummaryContextMenuTests: XCTestCase {
         let view = try XCTUnwrap(hit.view)
         let event = try XCTUnwrap(hit.event)
 
-        var opened: [[String]] = []
-        let observer = NotificationCenter.default.addObserver(
-            forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { note in
-                guard let menu = note.object as? NSMenu else { return }
-                opened.append(menu.items.map(\.title))
-                // Tracking blocks this thread until the menu closes, so close
-                // it from a timer that runs in the tracking run loop mode.
-                let close = Timer(timeInterval: 0.05, repeats: false) { _ in menu.cancelTracking() }
-                RunLoop.main.add(close, forMode: .eventTracking)
-            }
-        defer { NotificationCenter.default.removeObserver(observer) }
-        view.mouseDown(with: event)
+        XCTAssertEqual(menusOpened { view.mouseDown(with: event) }, [["Copy summary"]])
+    }
 
-        XCTAssertEqual(opened, [["Copy summary"]])
+    /// VoiceOver doesn't click: it opens the menu through an action on the
+    /// text itself, which the click layer on top can't provide.
+    func test_voiceover_can_open_the_summary_menu() throws {
+        // SwiftUI builds its accessibility tree only once an assistive app has
+        // announced itself this way.
+        let enhancedUI = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        NSApp.accessibilitySetValue(true, forAttribute: enhancedUI)
+        defer { NSApp.accessibilitySetValue(false, forAttribute: enhancedUI) }
+
+        let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en",
+                                            showsBlockCopyButtons: false))
+        let plain = host(Text(summary).textSelection(.enabled).contextMenu { Button("Plain") {} })
+        let expected = accessibilityActions(in: plain)
+        try XCTSkipIf(expected.isEmpty,
+                      "this macOS doesn't expose a context menu as a custom action")
+        let actions = accessibilityActions(in: window)
+        XCTAssertEqual(actions.map(\.name), expected.map(\.name))
+        let showMenu = try XCTUnwrap(actions.first)
+        XCTAssertEqual(menusOpened { perform(showMenu) }, [["Copy summary"]])
     }
 
     func test_right_click_on_the_action_items_opens_their_menu() {
@@ -66,7 +74,7 @@ final class SummaryContextMenuTests: XCTestCase {
                               timestampSeconds: 0, source: .llmInferred, addedAt: Date())
         let window = host(AIOverviewSection(summary: nil, items: [item], recordingLanguage: "en",
                                             showsBlockCopyButtons: false))
-        XCTAssertEqual(menuTitles(in: window, at: summaryPoint, .rightMouseDown), ["Copy"])
+        XCTAssertEqual(menuTitles(in: window, at: summaryPoint, .rightMouseDown), ["Copy action items"])
     }
 
     /// Taking over right-clicks must not cost drag-selection: a plain click
@@ -126,6 +134,47 @@ final class SummaryContextMenuTests: XCTestCase {
         _ = NSApp.nextEvent(matching: mask, until: Date().addingTimeInterval(1),
                             inMode: .default, dequeue: true)
         return (window.contentView?.hitTest(point), event)
+    }
+
+    /// Titles of every menu that starts tracking while `action` runs.
+    private func menusOpened(by action: () -> Void) -> [[String]] {
+        var opened: [[String]] = []
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { note in
+                guard let menu = note.object as? NSMenu else { return }
+                opened.append(menu.items.map(\.title))
+                // Tracking blocks this thread until the menu closes, so close
+                // it from a timer that runs in the tracking run loop mode.
+                let close = Timer(timeInterval: 0.05, repeats: false) { _ in menu.cancelTracking() }
+                RunLoop.main.add(close, forMode: .eventTracking)
+            }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        action()
+        return opened
+    }
+
+    private func perform(_ action: NSAccessibilityCustomAction) {
+        if let handler = action.handler {
+            _ = handler()
+        } else if let selector = action.selector {
+            _ = action.target?.perform(selector, with: action)
+        }
+        // SwiftUI may open the menu a turn later.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    }
+
+    /// Custom accessibility actions on the window's selectable text.
+    private func accessibilityActions(in window: NSWindow) -> [NSAccessibilityCustomAction] {
+        var found: [NSAccessibilityCustomAction] = []
+        var queue: [Any] = window.contentView.map { [$0] } ?? []
+        while !queue.isEmpty {
+            guard let element = queue.removeFirst() as? NSAccessibilityProtocol else { continue }
+            if element.accessibilityRole() == .staticText {
+                found += element.accessibilityCustomActions() ?? []
+            }
+            queue += element.accessibilityChildren() ?? []
+        }
+        return found
     }
 
     private func menuTitles(in window: NSWindow, at point: NSPoint, _ type: NSEvent.EventType,
