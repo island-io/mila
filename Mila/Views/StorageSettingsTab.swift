@@ -289,6 +289,7 @@ struct StorageSettingsTab: View {
             lastError = "A recording is in progress. Stop the recording before changing the storage location."
             return
         }
+        if refuseWhileRecordingAwaitsItsDrive() { return }
         // Don't allow picking the model cache — it's inside the
         // Application Support tree and the user almost certainly
         // didn't mean to mix recordings into it. Trying to do that
@@ -311,6 +312,14 @@ struct StorageSettingsTab: View {
         store.relocateRecordings(to: storage.customDirectory)
     }
 
+    /// A recording whose drive was gone at Stop is only in memory, and
+    /// relocating the store clears that.
+    private func refuseWhileRecordingAwaitsItsDrive() -> Bool {
+        guard actions.isWaitingForRecordingsDrive else { return false }
+        lastError = "A recording isn't saved yet because its drive isn't available. Reconnect the drive, or permanently delete that recording, before changing the storage location."
+        return true
+    }
+
     private func resetToDefault() {
         // Same recording-in-progress guard as applyChosenDirectory —
         // resetting also calls `store.relocateRecordings(to:)`, which
@@ -320,6 +329,7 @@ struct StorageSettingsTab: View {
             lastError = "A recording is in progress. Stop the recording before resetting the storage location."
             return
         }
+        if refuseWhileRecordingAwaitsItsDrive() { return }
         lastError = nil
         store.waitForPendingWrites()  // as in `applyChosenDirectory`
         storage.clearDirectory()

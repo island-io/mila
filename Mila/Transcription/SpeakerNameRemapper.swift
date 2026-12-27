@@ -53,8 +53,9 @@ enum SpeakerNameRemapper {
     }
 
     /// `dominantOldIDs` for a transcript whose live labels stop part-way (the
-    /// live diarizer timed out): each old ID keeps only the new ID that holds
-    /// most of its labelled time.
+    /// live diarizer timed out): a pair is kept only if it is the best match
+    /// both ways, i.e. the new ID also holds most of the old ID's labelled
+    /// time.
     ///
     /// With labels on every line, someone who spoke for an hour is outvoted by
     /// their own old ID. With labels on the first minutes only, one stray
@@ -63,15 +64,11 @@ enum SpeakerNameRemapper {
     /// missing name can be typed in; a wrong one goes unnoticed.
     static func dominantOldIDsFromPartialLabels(from old: [TranscriptSegment],
                                                 to new: [TranscriptSegment]) -> [String: String] {
-        let tallies = votes(from: old, to: new)
-        var best: [String: (newID: String, duration: Double)] = [:]
-        // Sorted so that a tie goes to the lower new ID.
-        for (newID, oldID) in dominantOldIDs(from: old, to: new).sorted(by: { $0.key < $1.key }) {
-            let duration = tallies[newID]?[oldID] ?? 0
-            if let current = best[oldID], current.duration >= duration { continue }
-            best[oldID] = (newID, duration)
+        // The same vote with the sides swapped: each old ID's best new ID.
+        let bestNewID = dominantOldIDs(from: new, to: old)
+        return dominantOldIDs(from: old, to: new).filter { newID, oldID in
+            bestNewID[oldID] == newID
         }
-        return Dictionary(uniqueKeysWithValues: best.map { ($0.value.newID, $0.key) })
     }
 
     /// Carry each new speaker ID's name over from the old ID that dominates
