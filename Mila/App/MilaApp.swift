@@ -343,6 +343,7 @@ struct MilaApp: App {
     @StateObject private var postRecording: PostRecordingCoordinator
     @StateObject private var diarizationSettings: DiarizationSettings
     @StateObject private var remoteTranscriptionSettings: RemoteTranscriptionSettings
+    @StateObject private var speechChunkingSettings: SpeechChunkingSettings
     @StateObject private var meetingDetectionSettings: MeetingDetectionSettings
     @StateObject private var meetingDetector: MeetingDetector
     @StateObject private var meetingPrompt: MeetingPromptCoordinator
@@ -446,10 +447,18 @@ struct MilaApp: App {
         // here so the same instance backs both the Settings UI and the
         // transcription router.
         let remoteSettings = RemoteTranscriptionSettings(managed: managedSettings)
+        // Cutting batch transcription at its silences (#465). Off until the
+        // user turns it on; the batch pass gets its own detector instance.
+        let speechChunking = SpeechChunkingSettings()
         let svc = TranscriptionService(store: store,
                                        modelManager: mgr,
                                        diarizationSettings: diarSettings,
-                                       remoteSettings: remoteSettings)
+                                       remoteSettings: remoteSettings,
+                                       speechChunking: speechChunking,
+                                       speechDetector: { () -> (any SpeechDetecting)? in
+                                           Bundle.main.path(forResource: "ggml-silero-v5.1.2", ofType: "bin")
+                                               .flatMap { try? SileroVAD(modelPath: $0) }
+                                       })
         let session = RecordingSession()
         let langSettings = RecordingLanguageSettings(managed: managedSettings)
         let audioSettings = AudioInputSettings()
@@ -794,25 +803,6 @@ struct MilaApp: App {
         actions.onSpeakerIDsRekeyed = { recordingID, newToOld in
             voiceSnapshots.remapSpeakerIDs(newToOld, in: recordingID)
         }
-        // Save a voice profile when a speaker is named — if the live
-        // diarizer observed that speaker *in that recording*, persist it.
-        // The store refuses writes while the feature is off; the guard here
-        // means an opted-out user's voice isn't so much as looked up.
-        //
-        // Resolved through the per-recording snapshot keyed on
-        // `recordingID`, never against the live pool. `SPEAKER_00` restarts from zero on every
-        // `reset()`, so a live-pool lookup silently returned the *current*
-        // recording's speaker for a name applied to an older one — writing a
-        // stranger's voice into the named profile. A recording with no
-        // snapshot resolves to nil and persists nothing, which is the honest
-        // answer: its pool is gone.
-        //
-        // The snapshot holds what was observed in that recording, not the
-        // pool's matching centroid — for a seeded speaker the latter carries
-        // weight already stored on disk, and folding it back counts it twice.
-        // This is the only place voice profiles are written, so a recognised
-        // speaker merges exactly once per recording.
-        let voiceLog = os.Logger(subsystem: "io.island.whisper.IslandWhisper", category: "VoiceProfile")
         // Voice recognition for the recordings the live pool never covered —
         // imports, batch-transcribed files, anything from before the feature
         // was switched on. Extracted into its own object rather than written
@@ -837,63 +827,10 @@ struct MilaApp: App {
                 return try await SpeakerDiarizer.embedSpeakers(
                     wavURL: url, pythonPath: pythonPath, speakerSegments: segments)
             })
-        store.onSpeakerNamed = { [offlineEmbedder] recordingID, rawID, name in
-            guard voiceSettings.isConfigured else { return }
-            if let observed = voiceSnapshots.observation(forSpeaker: rawID,
-                                                         in: recordingID) {
-                // Snapshot exists (live or batch) — save immediately.
-                profileStoreRef.updateProfile(
-                    name: name,
-                    embedding: observed.observedCentroid,
-                    sampleCount: observed.observedCount
-                )
-            } else {
-                // No observation for this speaker (an old recording, an
-                // import, or a batch pass whose extraction hasn't landed).
-                // Extract one on demand from their longest segment.
-                offlineEmbedder.learnNamedSpeaker(recordingID: recordingID,
-                                                  rawID: rawID, name: name)
-            }
-        }
-
-        // A raw `SPEAKER_NN` whose audio became another speaker's hands its
-        // observation over with it. Two things depend on this: the id comes
-        // back (`splitSegmentSpeaker` mints the lowest free number) and would
-        // otherwise resolve to the previous speaker's voice, and the store
-        // has just moved the source's profile contribution to the target, so
-        // the target's snapshot has to account for it or a later un-name
-        // cannot reverse the whole thing.
-        store.onSpeakerIDAbsorbed = { recordingID, sourceRawID, targetRawID in
-            voiceSnapshots.absorb(speaker: sourceRawID, into: targetRawID, in: recordingID)
-        }
-
-        // Reverse a profile merge when a speaker is un-named or renamed.
-        // Looks up the snapshot for what was merged when the speaker was
-        // originally named; if available, subtracts that observation from
-        // the old profile. If the snapshot has been evicted, the name is
-        // still cleared but the profile is left untouched (safe default).
-        store.onSpeakerUnnamed = { recordingID, rawID, previousName in
-            guard voiceSettings.isConfigured else { return }
-            if let observed = voiceSnapshots.observation(forSpeaker: rawID,
-                                                         in: recordingID) {
-                profileStoreRef.subtractObservation(
-                    name: previousName,
-                    embedding: observed.observedCentroid,
-                    sampleCount: observed.observedCount)
-            } else {
-                // No observation held: the snapshot was evicted (the LRU holds
-                // 20 recordings), or this speaker's was never taken. Leaving
-                // the profile alone is the safe direction, but it is not a
-                // clean outcome — whatever this speaker contributed when they
-                // were named STAYS under `previousName`, and the asymmetry is
-                // real: `onSpeakerNamed` can still *add*, through
-                // `OfflineVoiceEmbedder.learnNamedSpeaker`, which extracts a
-                // fresh observation on demand, while nothing can subtract one
-                // that is no longer held. So corrections here degrade to
-                // under-correcting, never to removing the wrong thing.
-                voiceLog.log("un-name: no snapshot for \(rawID, privacy: .public) — profile keeps this recording's contribution")
-            }
-        }
+        // Naming, un-naming and merging speakers reach the voice profiles
+        // through these hooks.
+        VoiceProfileNaming.connect(store, to: profileStoreRef, snapshots: voiceSnapshots,
+                                   settings: voiceSettings, offlineEmbedder: offlineEmbedder)
 
         // A pass that produced segments re-keyed every `SPEAKER_NN`, so the
         // service clears `speakerNames` wholesale — and that clear fires no
@@ -1004,6 +941,7 @@ struct MilaApp: App {
         _transcription = StateObject(wrappedValue: svc)
         _diarizationSettings = StateObject(wrappedValue: diarSettings)
         _remoteTranscriptionSettings = StateObject(wrappedValue: remoteSettings)
+        _speechChunkingSettings = StateObject(wrappedValue: speechChunking)
         _session = StateObject(wrappedValue: session)
         _actions = StateObject(wrappedValue: actions)
         _hotkeySettings = StateObject(wrappedValue: hotkeys)
@@ -1096,6 +1034,7 @@ struct MilaApp: App {
                 .of("transcription", svc),
                 .of("diarizationSettings", diarSettings),
                 .of("remoteTranscriptionSettings", remoteSettings),
+                .of("speechChunkingSettings", speechChunking),
                 .of("session", session),
                 .of("actions", actions),
                 .of("hotkeySettings", hotkeys),
@@ -1156,6 +1095,7 @@ struct MilaApp: App {
                 .environmentObject(postRecording)
                 .environmentObject(diarizationSettings)
                 .environmentObject(remoteTranscriptionSettings)
+                .environmentObject(speechChunkingSettings)
                 .environmentObject(liveAISettings)
                 .environmentObject(liveTranscriber)
                 .environmentObject(liveSpeakerDiarizer)
@@ -1327,6 +1267,7 @@ struct MilaApp: App {
                 .environmentObject(llmSettings)
                 .environmentObject(diarizationSettings)
                 .environmentObject(remoteTranscriptionSettings)
+                .environmentObject(speechChunkingSettings)
                 .environmentObject(meetingDetectionSettings)
                 .environmentObject(liveAISettings)
                 .environmentObject(voiceMemosSettings)

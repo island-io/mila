@@ -85,7 +85,7 @@ final class LiveSpeakerNamingTests: XCTestCase {
     }
 
     /// The shipping wiring, assembled from real objects — the same shape
-    /// `MilaApp.init` installs, plus a tap on the hook so the tests can count
+    /// `VoiceProfileNaming` installs, plus a tap on the hook so the tests can count
     /// its fires. `seedAlice` controls whether a stored profile exists to be
     /// auto-recognised; the live-naming tests that do not need one leave the
     /// pool unseeded, which is the ordinary case (a brand-new voice the user

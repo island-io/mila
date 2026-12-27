@@ -372,6 +372,48 @@ public actor WhisperEngine {
         return segments
     }
 
+    /// The chunk loop, run inside one engine call (#465). Live transcription,
+    /// dictation and batch share this engine and its one model; the default
+    /// loop would suspend between chunks, where another caller's
+    /// `loadIfNeeded` could swap the model under the rest of the recording.
+    ///
+    /// The engine is busy for the whole pass, so live transcription and
+    /// dictation wait behind a long recording. That is no longer than today's
+    /// single `whisper_full` call over the same audio, which holds the engine
+    /// just as long; chunking only shortens it where silence is skipped.
+    /// Letting other callers in between chunks would need a check that the
+    /// model is still the same one, so it is left out on purpose.
+    ///
+    /// `async` although nothing in it suspends, for the reason `unload()` is:
+    /// a synchronous version loses to the protocol's async default when called
+    /// on a `WhisperEngine` value from async code.
+    ///
+    /// Each chunk gets its own auto-gain, so a quiet stretch is not left quiet
+    /// because another part of the recording is loud.
+    public func transcribe(samples: [Float],
+                           chunks: [SpeechSpan],
+                           language: String,
+                           progress: (@Sendable (Float) -> Void)?,
+                           isCancelled: (@Sendable () -> Bool)?) async throws -> [TranscriptSegment] {
+        guard ctx != nil else {
+            throw Error.modelLoadFailed("(no model loaded)")
+        }
+        let pass = ChunkedPass(sampleCount: samples.count, chunks: chunks)
+        var segments: [TranscriptSegment] = []
+        for piece in pass.pieces {
+            if isCancelled?() == true { throw CancellationError() }
+            let chunkProgress = pass.progress(for: piece, into: progress)
+            let found = try transcribe(samples: Array(samples[piece.samples]),
+                                       language: language,
+                                       audioCtx: 0,
+                                       progress: chunkProgress,
+                                       isCancelled: isCancelled)
+            segments += SpeechChunking.place(found, in: piece.chunk)
+            chunkProgress?(1)
+        }
+        return segments
+    }
+
     /// Free the loaded model context synchronously. Calling this from
     /// `applicationShouldTerminate` lets ggml-metal tear down its devices
     /// while the app is still in a normal state (rather than during static

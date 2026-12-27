@@ -172,7 +172,8 @@ final class OfflineVoiceEmbedder {
             await MainActor.run {
                 guard self.settings.isConfigured else { return }
                 // The name must still be the one this extraction was for.
-                guard let live = self.store?.recordings.first(where: { $0.id == recordingID }),
+                guard let store = self.store,
+                      let live = store.recordings.first(where: { $0.id == recordingID }),
                       !live.isTrashed,
                       live.speakerNames[rawID] == name else {
                     embedLog.log("on-demand embedding discarded: \(rawID, privacy: .public) is no longer that name")
@@ -196,7 +197,11 @@ final class OfflineVoiceEmbedder {
                                        observedCount: 1,
                                        profileName: nil as String?)],
                                      for: recordingID)
-                self.profiles.updateProfile(name: name, embedding: centroid, sampleCount: 1)
+                self.profiles.updateProfile(name: name, embedding: centroid, sampleCount: 1,
+                                            for: .init(rawID, in: live))
+                // The name was handed to the library writer before the
+                // extraction started, so nothing else will confirm it.
+                self.profiles.confirmNames(in: recordingID, onceSavedBy: store)
                 embedLog.log("on-demand voice profile saved for \(rawID, privacy: .public)")
             }
         }
@@ -240,8 +245,12 @@ final class OfflineVoiceEmbedder {
     /// existed. It is the common case, not the corner: the snapshots do not
     /// survive a relaunch and the names do.
     ///
-    /// Nothing is written here. The worst this call can do is leave a stale
-    /// value in one slot, which the next `matchAfterPass` discards.
+    /// Each contribution is noted in its profile as one whose name is not on
+    /// the row (`SpeakerProfileStore.noteClearedName`), because the re-match
+    /// takes seconds and a crash before it is saved would leave the voice
+    /// counted with no name to show for it (#433). Nothing else is written
+    /// here. The worst the slot can do is hold a stale value, which the next
+    /// `matchAfterPass` discards.
     func notePassClearedSpeakerNames(_ previousNames: [String: String], for recordingID: UUID) {
         clearedByPass = nil
         guard settings.isConfigured, !previousNames.isEmpty else { return }
@@ -267,6 +276,10 @@ final class OfflineVoiceEmbedder {
         }
         clearedByPass = ClearedSpeakerNames(recordingID: recordingID,
                                             contributions: contributions)
+        for (name, contribution) in contributions.sorted(by: { $0.key < $1.key }) {
+            profiles.noteClearedName(name, in: recordingID,
+                                     embedding: contribution.centroid, sampleCount: contribution.count)
+        }
     }
 
     /// Consume the slot. Unconditional: a value for a different recording is
