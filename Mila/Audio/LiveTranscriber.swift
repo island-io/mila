@@ -181,6 +181,20 @@ final class LiveTranscriber: ObservableObject {
     /// Whether `start(language:)` has armed passes that `stop()` has not
     /// torn down yet: the fixed-window tick, or the VAD detector.
     var isRunning: Bool { tickTask != nil || detector != nil }
+    /// Whether `start(language:)` has run since the last `reset()` — that is,
+    /// whether what `segments` holds was transcribed for the recording now
+    /// ending. Every record start resets the transcriber
+    /// (`QuickActionsController.prepareLivePipeline`) and only the live wiring
+    /// starts it, so a recording the wiring never armed reads `false` here.
+    ///
+    /// `stopRecording` trusts the live transcript only when this is `true`.
+    /// Without it, a recording nothing armed was saved, marked final and
+    /// never batch-transcribed, with whatever the transcriber still held:
+    /// before #317 an earlier meeting's entire transcript, copied into every
+    /// later recording until relaunch; since then, the tail `runOnce` got from
+    /// a buffer that `onLiveSamples` kept filling. Deliberately left set by
+    /// `stop()`: Stop reads it after the capture has stopped.
+    private(set) var wasStartedSinceReset = false
     private var language: String = "he"
     /// Incremented on every `stop()` — and so on every `reset()` and
     /// `start()`, which begin with one. A `transcribeUtterance` call
@@ -229,10 +243,12 @@ final class LiveTranscriber: ObservableObject {
         self.lastError = nil
         self.untranscribedSpans = []
         self.drainFoundServerUnreachable = false
+        self.wasStartedSinceReset = false
     }
 
     func start(language: String) {
         reset()
+        self.wasStartedSinceReset = true
         self.language = language
         liveLog.log("LiveTranscriber.start lang=\(language, privacy: .public) chunk=\(self.chunkSeconds, privacy: .public)s window=\(self.windowSeconds, privacy: .public)s useVAD=\(self.useVAD, privacy: .public) epoch=\(self.epoch, privacy: .public)")
 

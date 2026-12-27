@@ -701,6 +701,53 @@ final class PostRecordingCoordinatorSendTests: XCTestCase {
         XCTAssertEqual(captured, .inline)
     }
 
+    /// A summary whose prompt uses `{{TITLE}}` waits on `awaitAutoTitle`
+    /// before building its call, so the title has to be on the row when it
+    /// returns — and another recording's job is not waited for.
+    func test_awaitAutoTitle_waits_for_that_recordings_title_job() async throws {
+        let suite = "PostRecordingCoordinatorSendTests.awaitTitle.\(#function)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let llm = LLMSettings(defaults: defaults, apiKeyKeychainKey: suite)
+        llm.tool = .claude
+        llm.nameGenerationEnabled = true
+
+        let gate = TestGate()
+        var started = 0
+        let coordinator = PostRecordingCoordinator(
+            store: store, transcription: service, llm: llm,
+            runLLM: { _, _, _, _, _, _, _, _, _, _, _, _, _, _ in
+                started += 1
+                await gate.wait()
+                return "A Tidy Title"
+            })
+        coordinator.transcriptWaitTimeout = Self.testTranscriptWait
+
+        let rec = addCompletedRecording(text: "the transcript text")
+        let other = addCompletedRecording(text: "another transcript")
+        coordinator.present(rec)
+        try await waitFor(started == 1)
+
+        let otherWaited = await coordinator.awaitAutoTitle(for: other.id)
+        XCTAssertFalse(otherWaited)
+
+        var titleWhenReturned: String?
+        let waiting = Task { @MainActor in
+            let waited = await coordinator.awaitAutoTitle(for: rec.id)
+            titleWhenReturned = self.store.recordings.first { $0.id == rec.id }?.title
+            return waited
+        }
+        // Let the waiter reach its `await` before the job can finish.
+        await Task.yield()
+        gate.open()
+        let waited = await waiting.value
+
+        XCTAssertTrue(waited)
+        XCTAssertEqual(titleWhenReturned, "A Tidy Title")
+        let again = await coordinator.awaitAutoTitle(for: rec.id)
+        XCTAssertFalse(again, "nothing left to wait for")
+    }
+
     /// A recording saved under a meeting name the user typed must not be
     /// auto-titled: the baseline guard in `applyAutoSuggestedTitle` can't
     /// protect it (the baseline IS the user's title), so the CLI suggestion

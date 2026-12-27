@@ -1177,6 +1177,21 @@ final class QuickActionsController: ObservableObject {
         // defence; this is the second, so a snapshot can never promote stray
         // live text into a final transcript and skip the batch pass.
         let runsLivePipeline = ownsLivePipeline && recordingRunsLivePipeline
+        // And the live TRANSCRIPT is this recording's only if the live wiring
+        // actually armed the transcriber for it. `prepareLivePipeline` resets
+        // it at every record start; only `MilaApp.wireLiveAIPipeline` starts
+        // it. When nothing did — the wiring was not running, as when it
+        // lived on the main window's `.task` and that window was closed —
+        // the transcriber holds only what a stray `runOnce` makes of
+        // leftover buffer (or, before #317, a previous meeting's whole
+        // transcript), and saving that as final skips the batch pass
+        // the recording needs. Unarmed means no live text: the row goes to
+        // the batch pass, which transcribes the WAV in full.
+        let liveTranscriptIsThisRecordings = runsLivePipeline
+            && (liveTranscriber?.wasStartedSinceReset ?? false)
+        if runsLivePipeline && !liveTranscriptIsThisRecordings {
+            quickActionsLog.error("stopRecording — the live transcriber was never started for this recording; ignoring its contents and sending the recording to batch transcription")
+        }
         let durationBeforeStop = session.elapsed
         let sleepReason = pendingSleepStopReason
         pendingSleepStopReason = nil
@@ -1335,7 +1350,7 @@ final class QuickActionsController: ObservableObject {
         // live pane. Now the dialog pops up instantly; the
         // background drain below updates the Recording (and thus
         // the sheet, which observes the store) as more data lands.
-        let initialTranscriptSegments = runsLivePipeline ? (liveTranscriber?.transcriptSegments ?? []) : []
+        let initialTranscriptSegments = liveTranscriptIsThisRecordings ? (liveTranscriber?.transcriptSegments ?? []) : []
         let initialSummary = (runsLivePipeline ? (liveAISession?.summary ?? "") : "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let initialItems = runsLivePipeline ? (liveAISession?.actionItems ?? []) : []
@@ -1502,8 +1517,10 @@ final class QuickActionsController: ObservableObject {
         // Nothing to drain when the live pipeline never ran for this
         // recording — and `transcribeNow()` would start a whisper pass over
         // whatever audio the transcriber happens to hold, which is not this
-        // recording's.
-        if runsLivePipeline {
+        // recording's. The same holds when the pipeline ran but the
+        // transcriber was never armed for this recording
+        // (`liveTranscriptIsThisRecordings`).
+        if liveTranscriptIsThisRecordings {
             await liveTranscriber?.transcribeNow()
             // Utterances the live path gave up on (the remote server was
             // unreachable through the drain, or refused them): transcribe just
@@ -1513,6 +1530,8 @@ final class QuickActionsController: ObservableObject {
             // uses the short live request timeout, and it is skipped outright
             // when the drain has just found the server unreachable (#355).
             await liveTranscriber?.recoverUntranscribedAudio(from: outputURL)
+        }
+        if runsLivePipeline {
             await liveDiarizer?.awaitPending()
             if let diar = liveDiarizer {
                 liveTranscriber?.applySpeakerLabels(diar.intervals)
@@ -1534,15 +1553,15 @@ final class QuickActionsController: ObservableObject {
         // Snapshot final state. Safe to read now because `.idle`
         // handler is skipping its `transcriber.stop()` /
         // `diarizer.stop()` while `isFinalizingRecording` is true.
-        let finalTranscriptSegments = runsLivePipeline ? (liveTranscriber?.transcriptSegments ?? []) : []
+        let finalTranscriptSegments = liveTranscriptIsThisRecordings ? (liveTranscriber?.transcriptSegments ?? []) : []
         // Snapshotted here for the same reason as the segments themselves —
         // before `liveTranscriber?.stop()` below — because it is what tells an
         // emptied live transcript apart from one that never existed. See
         // `liveTranscriptIsAuthoritative`.
-        let userDeletedLiveLines = runsLivePipeline && (liveTranscriber?.hasUserDeletedSegments ?? false)
+        let userDeletedLiveLines = liveTranscriptIsThisRecordings && (liveTranscriber?.hasUserDeletedSegments ?? false)
         // Same snapshot rule: audio the live transcript is still missing after
         // the span pass in the drain above (#355). Saved on the row below.
-        let untranscribedSpans = runsLivePipeline ? (liveTranscriber?.untranscribedSpans ?? []) : []
+        let untranscribedSpans = liveTranscriptIsThisRecordings ? (liveTranscriber?.untranscribedSpans ?? []) : []
         let finalSummary = (runsLivePipeline ? (liveAISession?.summary ?? "") : "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let finalItems = runsLivePipeline ? (liveAISession?.actionItems ?? []) : []

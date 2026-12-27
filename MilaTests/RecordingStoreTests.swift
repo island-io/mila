@@ -28,7 +28,7 @@ final class RecordingStoreTests: XCTestCase {
     func test_empty_orphan_wav_is_not_recovered() throws {
         let store = RecordingStore(rootDirectory: tempRoot)
         store.add(Recording(title: "Real", source: .microphone, audioFileName: "real.wav"))
-        let empty = store.recordingsDirectory.appendingPathComponent("empty-capture.wav")
+        let empty = store.freshAudioURL()
         try Data(count: RecordingStore.emptyWAVByteCount).write(to: empty)
 
         let relaunched = RecordingStore(rootDirectory: tempRoot)
@@ -45,15 +45,52 @@ final class RecordingStoreTests: XCTestCase {
     func test_orphan_wav_with_audio_is_still_recovered() throws {
         let store = RecordingStore(rootDirectory: tempRoot)
         store.add(Recording(title: "Real", source: .microphone, audioFileName: "real.wav"))
-        let crashed = store.recordingsDirectory.appendingPathComponent("crashed.wav")
+        let crashed = store.freshAudioURL(suggestedName: "Meeting")
         try Data(count: RecordingStore.emptyWAVByteCount + 1).write(to: crashed)
 
         let relaunched = RecordingStore(rootDirectory: tempRoot)
 
         XCTAssertEqual(relaunched.recordings.count, 2)
-        XCTAssertEqual(relaunched.recordings.first(where: { $0.audioFileName == "crashed.wav" })?.status,
-                       .pending)
+        XCTAssertEqual(
+            relaunched.recordings.first(where: { $0.audioFileName == crashed.lastPathComponent })?.status,
+            .pending)
         XCTAssertEqual(relaunched.consumePendingRecoveryIDs().count, 1)
+    }
+
+    /// The storage folder can be one the user already keeps audio in. A WAV
+    /// Mila didn't create is not a crashed recording: adopting it ends with
+    /// the original re-encoded and deleted (#474).
+    func test_a_wav_mila_did_not_create_is_not_adopted() throws {
+        let store = RecordingStore(rootDirectory: tempRoot)
+        store.add(Recording(title: "Real", source: .microphone, audioFileName: "real.wav"))
+        let foreign = ["Interview.wav", "ZOOM0001.WAV", "Session 2026-12-21.wav",
+                       "take 2026-12-21T12-37-20Z.wav"]
+            .map { store.recordingsDirectory.appendingPathComponent($0) }
+        for url in foreign {
+            try Data(count: RecordingStore.emptyWAVByteCount + 1).write(to: url)
+        }
+
+        let relaunched = RecordingStore(rootDirectory: tempRoot)
+
+        XCTAssertEqual(relaunched.recordings.map(\.title), ["Real"])
+        XCTAssertTrue(relaunched.consumePendingRecoveryIDs().isEmpty)
+        for url in foreign {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), url.lastPathComponent)
+        }
+    }
+
+    /// Recovery finds crashed recordings by name, so the two must agree. The
+    /// literals are names older versions wrote: a new format has to keep them.
+    func test_minted_audio_names_are_recognised() {
+        let store = RecordingStore(rootDirectory: tempRoot)
+        for title in [nil, "", "Weekly sync", "פגישה", "v2.0 plan"] {
+            let name = store.freshAudioURL(suggestedName: title).lastPathComponent
+            XCTAssertTrue(RecordingStore.isMintedAudioFileName(name), name)
+        }
+        XCTAssertTrue(RecordingStore.isMintedAudioFileName("Recording 2026-12-21T12-37-20Z-7BC736.wav"))
+        XCTAssertTrue(RecordingStore.isMintedAudioFileName("Call 2026-01-02T03-04-05Z-00AF19.m4a"))
+        XCTAssertFalse(RecordingStore.isMintedAudioFileName("Recording 2026-12-21T12-37-20Z-7BC736 copy.wav"))
+        XCTAssertFalse(RecordingStore.isMintedAudioFileName("Recording.wav"))
     }
 
     func test_store_persists_recordings_across_instances() throws {

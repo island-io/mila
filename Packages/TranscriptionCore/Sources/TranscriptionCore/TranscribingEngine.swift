@@ -53,6 +53,21 @@ public protocol TranscribingEngine: Sendable {
                     isCancelled: (@Sendable () -> Bool)?) async throws -> [TranscriptSegment]
     func shutdown() async
 
+    /// Transcribe only `chunks` of `samples`, each with full context, and
+    /// return the segments at their times in the whole recording (#465).
+    /// `progress` covers all chunks; a cancel between chunks throws
+    /// `CancellationError`.
+    ///
+    /// A requirement, not only an extension method, so that a call through
+    /// `any TranscribingEngine` reaches the engine's own implementation. An
+    /// engine whose model can be swapped by another caller must implement it
+    /// without suspending, or the swap can happen between two chunks.
+    func transcribe(samples: [Float],
+                    chunks: [SpeechSpan],
+                    language: String,
+                    progress: (@Sendable (Float) -> Void)?,
+                    isCancelled: (@Sendable () -> Bool)?) async throws -> [TranscriptSegment]
+
     /// Free the loaded model (if any) while keeping the engine usable: the
     /// next `loadIfNeeded` loads it again. Unlike `shutdown`, which is the
     /// one-way teardown for process exit, this is safe to call while idle so
@@ -94,5 +109,26 @@ extension TranscribingEngine {
 
     public func unload() async {
         // no-op default
+    }
+
+    public func transcribe(samples: [Float],
+                           chunks: [SpeechSpan],
+                           language: String,
+                           progress: (@Sendable (Float) -> Void)?,
+                           isCancelled: (@Sendable () -> Bool)?) async throws -> [TranscriptSegment] {
+        let pass = ChunkedPass(sampleCount: samples.count, chunks: chunks)
+        var segments: [TranscriptSegment] = []
+        for piece in pass.pieces {
+            if isCancelled?() == true { throw CancellationError() }
+            let chunkProgress = pass.progress(for: piece, into: progress)
+            let found = try await transcribe(samples: Array(samples[piece.samples]),
+                                             language: language,
+                                             audioCtx: 0,
+                                             progress: chunkProgress,
+                                             isCancelled: isCancelled)
+            segments += SpeechChunking.place(found, in: piece.chunk)
+            chunkProgress?(1)
+        }
+        return segments
     }
 }

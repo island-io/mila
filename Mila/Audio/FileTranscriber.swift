@@ -91,12 +91,16 @@ enum FileTranscriber {
             var totalFramesIn: AVAudioFramePosition = 0
             while inFile.framePosition < inFile.length {
                 let toRead = min(chunk, AVAudioFrameCount(inFile.length - inFile.framePosition))
-                inputBuffer.frameLength = toRead
                 try inFile.read(into: inputBuffer, frameCount: toRead)
+                // A read can return fewer frames than asked for (see
+                // `AudioConvert.readFrames`), so count what arrived. One that
+                // returns none would repeat forever.
+                let got = inputBuffer.frameLength
+                guard got > 0 else { break }
                 let converted = try converter?.convert(inputBuffer)
                     ?? AudioConvert.toWhisperFormat(inputBuffer)
                 try outFile.write(from: converted)
-                totalFramesIn += AVAudioFramePosition(toRead)
+                totalFramesIn += AVAudioFramePosition(got)
             }
             return Double(totalFramesIn) / inFile.processingFormat.sampleRate
         }.value

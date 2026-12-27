@@ -372,6 +372,48 @@ public actor WhisperEngine {
         return segments
     }
 
+    /// The chunk loop, run inside one engine call (#465). Live transcription,
+    /// dictation and batch share this engine and its one model; the default
+    /// loop would suspend between chunks, where another caller's
+    /// `loadIfNeeded` could swap the model under the rest of the recording.
+    ///
+    /// The engine is busy for the whole pass, so live transcription and
+    /// dictation wait behind a long recording. That is no longer than today's
+    /// single `whisper_full` call over the same audio, which holds the engine
+    /// just as long; chunking only shortens it where silence is skipped.
+    /// Letting other callers in between chunks would need a check that the
+    /// model is still the same one, so it is left out on purpose.
+    ///
+    /// `async` although nothing in it suspends, for the reason `unload()` is:
+    /// a synchronous version loses to the protocol's async default when called
+    /// on a `WhisperEngine` value from async code.
+    ///
+    /// Each chunk gets its own auto-gain, so a quiet stretch is not left quiet
+    /// because another part of the recording is loud.
+    public func transcribe(samples: [Float],
+                           chunks: [SpeechSpan],
+                           language: String,
+                           progress: (@Sendable (Float) -> Void)?,
+                           isCancelled: (@Sendable () -> Bool)?) async throws -> [TranscriptSegment] {
+        guard ctx != nil else {
+            throw Error.modelLoadFailed("(no model loaded)")
+        }
+        let pass = ChunkedPass(sampleCount: samples.count, chunks: chunks)
+        var segments: [TranscriptSegment] = []
+        for piece in pass.pieces {
+            if isCancelled?() == true { throw CancellationError() }
+            let chunkProgress = pass.progress(for: piece, into: progress)
+            let found = try transcribe(samples: Array(samples[piece.samples]),
+                                       language: language,
+                                       audioCtx: 0,
+                                       progress: chunkProgress,
+                                       isCancelled: isCancelled)
+            segments += SpeechChunking.place(found, in: piece.chunk)
+            chunkProgress?(1)
+        }
+        return segments
+    }
+
     /// Free the loaded model context synchronously. Calling this from
     /// `applicationShouldTerminate` lets ggml-metal tear down its devices
     /// while the app is still in a normal state (rather than during static
@@ -578,10 +620,13 @@ public actor WhisperEngine {
     /// with NaN used to report a NaN peak. It now reports the largest finite
     /// magnitude (0 for an all-NaN buffer), which the silence guard reads as
     /// silent instead of letting NaN slip past `peak < minimumAudioPeak`.
+    /// Infinite samples are skipped for the same reason: `normalize` turns
+    /// them into silence, so they must not make a silent recording look loud
+    /// (#439).
     public static func peakMagnitude(_ samples: [Float]) -> Float {
         samples.withUnsafeBufferPointer { buf in
             var peak: Float = 0
-            for s in buf { let a = abs(s); if a > peak { peak = a } }
+            for s in buf { let a = abs(s); if a > peak, a.isFinite { peak = a } }
             return peak
         }
     }
@@ -596,12 +641,13 @@ public actor WhisperEngine {
     /// here once, which is no worse than before. `transcribe(samples:)` takes
     /// its samples `consuming` so the batch path can do that.
     ///
-    /// The per-sample expression is the one the copying version used, so the
-    /// output is bit-for-bit the same, NaN included (`min`/`max` map a NaN
-    /// sample to 1). `vDSP_vclip` would pass NaN through, and Accelerate is
-    /// not available on Linux, where TranscriptionCore also builds.
+    /// Non-finite samples become silence first, whatever the gain turns out to
+    /// be, since `whisper_full` must never see one (#439). A plain loop,
+    /// because Accelerate is not available on Linux, where TranscriptionCore
+    /// also builds.
     static func normalize(_ samples: inout [Float]) {
         guard !samples.isEmpty else { return }
+        silenceNonFinite(&samples)
         let peak = peakMagnitude(samples)
         guard peak > 0 else { return }
         let target: Float = 0.5
@@ -609,6 +655,18 @@ public actor WhisperEngine {
         if gain <= 1.05 { return }
         samples.withUnsafeMutableBufferPointer { buf in
             for i in buf.indices { buf[i] = max(-1, min(1, buf[i] * gain)) }
+        }
+    }
+
+    /// Looks before it writes: a write to clean audio that the caller still
+    /// holds would copy the whole recording.
+    private static func silenceNonFinite(_ samples: inout [Float]) {
+        let first = samples.withUnsafeBufferPointer { buf in
+            buf.firstIndex { !$0.isFinite }
+        }
+        guard let first else { return }
+        samples.withUnsafeMutableBufferPointer { buf in
+            for i in first..<buf.count where !buf[i].isFinite { buf[i] = 0 }
         }
     }
 }

@@ -246,6 +246,71 @@ final class RecordingLibraryWriterTests: XCTestCase {
         XCTAssertEqual(onDisk.map(\.title), ["now"])
     }
 
+    // MARK: - Confirmation
+
+    func test_whenWritten_runs_at_once_with_nothing_outstanding() {
+        let writer = RecordingLibraryWriter()
+        var ran = false
+        writer.whenWritten(file) { ran = true }
+        XCTAssertTrue(ran)
+    }
+
+    /// Delivered without anyone draining, which is how the app gets it.
+    func test_whenWritten_runs_once_the_write_is_on_disk() async throws {
+        let probe = EncodeProbe()
+        let writer = RecordingLibraryWriter(encode: { try probe.encode($0) })
+        writer.enqueue(library("hold"), to: file)
+        XCTAssertTrue(probe.waitUntilHeld())
+        let confirmed = expectation(description: "confirmed")
+        var titlesThen: [String]?
+        writer.whenWritten(file) {
+            titlesThen = try? self.titlesOnDisk()
+            confirmed.fulfill()
+        }
+        XCTAssertNil(titlesThen, "confirmed a write that is still encoding")
+        probe.release()
+        await fulfillment(of: [confirmed], timeout: 10)
+        XCTAssertEqual(titlesThen, ["hold"])
+    }
+
+    /// What was handed off after the call is not waited for, and what was
+    /// handed off before it is.
+    func test_whenWritten_waits_for_the_newest_change_handed_off_before_it() throws {
+        let probe = EncodeProbe()
+        let writer = RecordingLibraryWriter(encode: { try probe.encode($0) })
+        var order: [String] = []
+        writer.enqueue(library("hold"), to: file)
+        XCTAssertTrue(probe.waitUntilHeld())
+        writer.whenWritten(file) { order.append("first") }
+        writer.enqueue(library("fail"), to: file)
+        writer.whenWritten(file) { order.append("second") }
+        probe.release()
+        writer.drain()
+        XCTAssertEqual(order, ["first"], "the second change could not be written")
+
+        writer.enqueue(library("later"), to: file)
+        writer.drain()
+        XCTAssertEqual(order, ["first", "second"], "a later write holds the same change")
+    }
+
+    /// A caller of `writeNow` may be half-way through a change of its own
+    /// (a `.milashare` import has its voice profiles staged), so nothing runs
+    /// before it returns.
+    func test_a_synchronous_write_confirms_only_after_it_returns() async throws {
+        let probe = EncodeProbe()
+        let writer = RecordingLibraryWriter(encode: { try probe.encode($0) })
+        writer.enqueue(library("fail"), to: file)
+        let confirmed = expectation(description: "confirmed")
+        var ran = false
+        writer.whenWritten(file) {
+            ran = true
+            confirmed.fulfill()
+        }
+        XCTAssertTrue(writer.writeNow(library("now"), to: file))
+        XCTAssertFalse(ran, "ran inside writeNow")
+        await fulfillment(of: [confirmed], timeout: 10)
+    }
+
     // MARK: - RecordingStore
 
     /// A store whose background writes are held until `probe.openBackground()`,
@@ -347,12 +412,12 @@ final class RecordingLibraryWriterTests: XCTestCase {
         XCTAssertFalse(probe.backgroundHoldTimedOut, "a background hold ran out, so the test did not run against held writes")
     }
 
-    /// Naming a speaker saves the voice profile first, so the name has to be
-    /// on disk with it: otherwise a crash keeps the fold, loses the name, and
-    /// naming the speaker again folds the same observation twice. "Stop
-    /// Transcribing" must be on disk too, or the launch sweep restarts the
-    /// pass. A rename is held in the background throughout.
-    func test_speaker_naming_and_a_deferral_are_on_disk_when_the_call_returns() throws {
+    /// "Stop Transcribing" must be on disk when the call returns, or the
+    /// launch sweep restarts the pass. Naming a speaker must not be: that
+    /// would be a whole-library encode on the main actor (#433; what a crash
+    /// before it is written leaves behind is `SpeakerNamingCrashSafetyTests`).
+    /// A rename is held in the background throughout.
+    func test_a_deferral_is_on_disk_when_the_call_returns_and_a_speaker_name_is_not() throws {
         let (store, probe, writer) = storeWithHeldBackgroundWrites()
         defer {
             probe.openBackground()
@@ -365,11 +430,14 @@ final class RecordingLibraryWriterTests: XCTestCase {
 
         store.setSpeakerName("Dana", forSpeaker: "SPEAKER_00", recordingID: rec.id)
         let named = try XCTUnwrap(rowsOnDisk(of: store).first)
-        XCTAssertEqual((named["speakerNames"] as? [String: String])?["SPEAKER_00"], "Dana")
+        XCTAssertNil((named["speakerNames"] as? [String: String])?["SPEAKER_00"],
+                     "the name went out through a synchronous write")
 
         store.markTranscriptionDeferred(rec.id)
         let deferred = try XCTUnwrap(rowsOnDisk(of: store).first)
         XCTAssertEqual(deferred["status"] as? String, "failed", "a deferred pass is still pending on disk")
+        XCTAssertEqual((deferred["speakerNames"] as? [String: String])?["SPEAKER_00"], "Dana",
+                       "the synchronous write carries the name along")
         XCTAssertFalse(probe.backgroundHoldTimedOut, "a background hold ran out, so the test did not run against held writes")
     }
 
