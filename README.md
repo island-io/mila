@@ -22,7 +22,8 @@ running through `whisper.cpp` (GPU via Metal).
   10-second countdown you can cancel, and stops its own recording the same way.
   Ticking **Record next time by default** before you click **Start transcribing**
   switches that app to Auto. Mila detects Google Meet by the browser using the
-  microphone, so that entry covers other calls in the browser too.
+  microphone, so that entry covers other calls in the browser too. Before macOS
+  14.4 Mila can't tell reliably when a call ends, so Auto only asks there.
   The prompt also has the recording language. A change there counts once the
   recording starts, and stays for the next recordings.
 - **Keep recording from the menu bar** — closing the main window (X) hides it

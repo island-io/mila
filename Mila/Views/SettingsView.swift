@@ -3349,6 +3349,9 @@ struct MeetingsSettingsTab: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("**Ask:** Mila asks before it starts or stops recording.")
                 Text("**Auto:** Mila starts recording after a 10-second countdown you can cancel, and stops the same way when the call ends. It asks before it stops a recording you started yourself.")
+                if #unavailable(macOS 14.4) {
+                    Text("Auto needs macOS 14.4 or later. On this Mac, Mila may ask instead.")
+                }
                 Text("**Off:** Mila ignores this app.")
                 Text("Google Meet also covers other calls in your browser.")
             }

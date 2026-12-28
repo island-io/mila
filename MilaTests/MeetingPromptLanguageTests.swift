@@ -25,7 +25,8 @@ final class MeetingPromptLanguageTests: XCTestCase {
 
         init(_ languageSettings: RecordingLanguageSettings) { self.languageSettings = languageSettings }
 
-        func startMeetingRecording(language: () -> RecordingLanguage?, cancellation: CaptureStartCancellation) async -> URL? {
+        func startMeetingRecording(language: () -> RecordingLanguage?, cancellation: CaptureStartCancellation,
+                                   automatic: Bool) async -> URL? {
             starts.append(language() ?? languageSettings.current)
             if let failure { failure(); return nil }
             if let language = language() { languageSettings.current = language }
@@ -44,6 +45,8 @@ final class MeetingPromptLanguageTests: XCTestCase {
     private var coordinator: MeetingPromptCoordinator!
     private var time = ContinuousClock.now
     private let zoom = MeetingDetector.supportedApps[0]
+    private let otherApp = MeetingDetector.supportedApps[1]
+    private let lockNotifications = NotificationCenter()
 
     override func setUp() async throws {
         suite = "MeetingPromptLanguageTests.\(UUID())"
@@ -65,7 +68,7 @@ final class MeetingPromptLanguageTests: XCTestCase {
         recorder = Recorder(language)
         coordinator = MeetingPromptCoordinator(
             detector: detector, settings: settings, actions: recorder, headless: true,
-            lockNotifications: NotificationCenter(), sleepNotifications: NotificationCenter(),
+            lockNotifications: lockNotifications, sleepNotifications: NotificationCenter(),
             screenIsLocked: { false }, now: { [unowned self] in time })
         coordinator.start()
     }
@@ -285,6 +288,42 @@ final class MeetingPromptLanguageTests: XCTestCase {
             }
             XCTAssertEqual(try beginCall().language, .hebrew, "records: \(records)")
         }
+    }
+
+    /// Auto's recording of one call doesn't answer the question about another.
+    func test_the_pick_stays_while_another_call_is_recorded_by_itself() async throws {
+        settings.setMode(.auto, forBundleID: otherApp.bundleID)
+        try beginCall().language = .english
+        detector.simulatePollForTesting(activeBundleIDs: [zoom.bundleID, otherApp.bundleID])
+        XCTAssertEqual(coordinator.card?.prompt.app, otherApp)
+        XCTAssertEqual(coordinator.card?.language, .hebrew)
+        wait(seconds: 10)
+        await settle()
+        XCTAssertEqual(recorder.starts, [.hebrew])
+        recorder.changes.send()
+        await settle()
+        XCTAssertNil(coordinator.card)
+
+        detector.simulatePollForTesting(activeBundleIDs: [zoom.bundleID])
+        recorder.meetingRecordingURL = nil
+        recorder.changes.send()
+        await settle()
+        XCTAssertEqual(coordinator.card?.prompt.app, zoom)
+        XCTAssertEqual(coordinator.card?.prompt.kind, .start)
+        XCTAssertEqual(coordinator.card?.language, .english)
+    }
+
+    func test_the_pick_is_still_there_after_the_screen_was_locked() async throws {
+        settings.setMode(.auto, forBundleID: zoom.bundleID)
+        try beginCall().language = .english
+        lockNotifications.post(name: .init("com.apple.screenIsLocked"), object: nil)
+        await settle()
+        XCTAssertNil(coordinator.card)
+        lockNotifications.post(name: .init("com.apple.screenIsUnlocked"), object: nil)
+        await settle()
+        XCTAssertEqual(coordinator.card?.prompt.automatic, false)
+        XCTAssertEqual(coordinator.card?.language, .english)
+        XCTAssertEqual(savedLanguage, .hebrew)
     }
 
     /// The user recorded the call with the Record button instead, in the

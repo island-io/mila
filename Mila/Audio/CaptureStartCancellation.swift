@@ -21,7 +21,8 @@ final class CaptureStartCancellation: Sendable {
     /// Thrown by the bring-up in place of opening capture.
     struct Cancelled: Error, Equatable {}
 
-    private let flag = OSAllocatedUnfairLock(initialState: false)
+    private enum State { case open, cancelled, screenLocked }
+    private let state = OSAllocatedUnfairLock(initialState: State.open)
     private let screenIsLocked: (@Sendable () -> Bool)?
 
     /// `screenIsLocked`, when given, is asked at every check and trips the
@@ -32,12 +33,16 @@ final class CaptureStartCancellation: Sendable {
     }
 
     var isCancelled: Bool {
-        if flag.withLock({ $0 }) { return true }
+        if state.withLock({ $0 != .open }) { return true }
         // Asked outside the lock, so `cancel()` never waits for the answer.
         guard let screenIsLocked, screenIsLocked() else { return false }
-        cancel()
+        state.withLock { if $0 == .open { $0 = .screenLocked } }
         return true
     }
+
+    /// The token tripped itself because the screen was locked. Nobody called
+    /// `cancel()` before that.
+    var foundScreenLocked: Bool { state.withLock { $0 == .screenLocked } }
 
     /// Whether the screen is locked right now, or shows another user's session.
     /// With no login session to ask, the answer is yes: nobody is there to be
@@ -52,7 +57,7 @@ final class CaptureStartCancellation: Sendable {
             || session[kCGSessionOnConsoleKey as String] as? Bool == false
     }
 
-    func cancel() { flag.withLock { $0 = true } }
+    func cancel() { state.withLock { if $0 == .open { $0 = .cancelled } } }
 
     func throwIfCancelled() throws {
         if isCancelled { throw Cancelled() }

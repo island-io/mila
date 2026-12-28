@@ -173,9 +173,11 @@ final class PostRecordingCoordinator: ObservableObject {
 
     /// Open the rename sheet for a freshly-added recording. Called by
     /// QuickActionsController right after `store.add(...)`. Idempotent: if
-    /// the sheet is already showing a different recording the new one is
-    /// dropped (we don't queue — concurrent voice memos are rare and a
-    /// stack of sheets is worse UX than just naming the first one).
+    /// the sheet is already showing a different recording the new one gets
+    /// no sheet (we don't queue — concurrent voice memos are rare and a
+    /// stack of sheets is worse UX than just naming the first one). It still
+    /// gets its suggested title: after an automatic stop nobody may be there
+    /// to close the first sheet before the next call is over.
     ///
     /// `titleWasUserProvided` reports that the recording was saved under a
     /// meeting name the user typed before / during recording. The background
@@ -192,9 +194,10 @@ final class PostRecordingCoordinator: ObservableObject {
         // the recording is still added to the store (the assertion target),
         // it just isn't surfaced for renaming. No effect on any real launch.
         if CommandLine.arguments.contains("--ui-test-finalize-regression") { return }
-        guard pending == nil else { return }
-        pendingFollowsClick = userIsActing
-        pending = recording
+        if pending == nil {
+            pendingFollowsClick = userIsActing
+            pending = recording
+        }
         guard !titleWasUserProvided else { return }
         armAutoSuggestTitle(for: recording)
     }

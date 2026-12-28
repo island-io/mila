@@ -19,9 +19,9 @@ protocol MeetingRecordingActions: AnyObject {
     var languageSettings: RecordingLanguageSettings { get }
     /// Returns the file being recorded, or nil when nothing was started.
     /// What `language` returns when the recording starts becomes the current one;
-    /// nil leaves it.
-    func startMeetingRecording(language: () -> RecordingLanguage?, cancellation: CaptureStartCancellation) async -> URL?
-    /// `automatic`: nobody clicked just now.
+    /// nil leaves it. `automatic`, here and below: nobody clicked just now.
+    func startMeetingRecording(language: () -> RecordingLanguage?, cancellation: CaptureStartCancellation,
+                               automatic: Bool) async -> URL?
     func stopMeetingRecording(expectedURL: URL, automatic: Bool) async
 }
 
@@ -166,12 +166,17 @@ final class MeetingPromptCard: ObservableObject {
 ///   * **Ask** — a prompt offers to record when a call starts, and to stop when
 ///     it ends. Ignoring it changes nothing: it closes after ten seconds.
 ///   * **Auto** — the same prompts, but the countdown does the action. It stops
-///     only a recording it started itself, once no call is on any more.
+///     only a recording it started itself, once no call on Auto is on any more.
 ///   * **Off** — nothing.
 ///
 /// An automatic start can be cancelled until the microphone opens: by the user,
-/// by turning Auto off, by the call ending, by locking the screen and by sleep.
+/// by turning Auto off, by the call ending and by the user leaving.
 /// `pendingStart` holds the token that reaches the capture code for that.
+///
+/// The user is away when the screen is locked, the Mac sleeps or another user's
+/// session is on screen. Nothing starts then, and a call that is still on is
+/// asked about when they are back. Auto's recording stops without a prompt when
+/// its call is over (`userLeft`).
 @MainActor
 final class MeetingPromptCoordinator: ObservableObject {
     /// A call in progress. It stays the same call while the detector loses and
@@ -222,8 +227,7 @@ final class MeetingPromptCoordinator: ObservableObject {
     private let now: () -> ContinuousClock.Instant
 
     private var running = false
-    private var screenLocked = false
-    private var asleep = false
+    private var away = false
     private var subscriptions: Set<AnyCancellable> = []
     /// In the order they began.
     private var meetings: [Meeting] = []
@@ -232,6 +236,9 @@ final class MeetingPromptCoordinator: ObservableObject {
     private var askUntil: [String: ContinuousClock.Instant] = [:]
     /// Per app: the language picked for its last call, in case that comes back.
     private var picksOfEndedCalls: [String: (language: RecordingLanguage, until: ContinuousClock.Instant)] = [:]
+    /// Apps that were in a call when detection was turned off. The call may
+    /// still be on when it is turned on again.
+    private var inCallWhenTurnedOff: Set<String> = []
     private var pendingStart: Start?
     /// The recording Auto started and may stop. No longer set once the user
     /// chose to keep it.
@@ -266,7 +273,6 @@ final class MeetingPromptCoordinator: ObservableObject {
     func start() {
         guard !running else { return }
         running = true
-        screenLocked = screenIsLocked()
         // Delivered on the spot, not a run-loop turn later: a call that ended or
         // a mode that was turned off must win over a countdown that is running
         // out. The detector and the settings are main-actor objects too.
@@ -293,22 +299,12 @@ final class MeetingPromptCoordinator: ObservableObject {
                 .sink { [weak self] _ in if let self { handler(self) } }
                 .store(in: &subscriptions)
         }
-        observe(Notification.Name("com.apple.screenIsLocked"), in: lockNotifications) {
-            $0.screenLocked = true
-            $0.cancelEverythingPending()
-        }
-        observe(Notification.Name("com.apple.screenIsUnlocked"), in: lockNotifications) {
-            $0.screenLocked = false
-            $0.offerNextMeeting()
-        }
-        observe(NSWorkspace.willSleepNotification, in: sleepNotifications) {
-            $0.asleep = true
-            $0.cancelEverythingPending()
-        }
-        observe(NSWorkspace.didWakeNotification, in: sleepNotifications) {
-            $0.asleep = false
-            $0.offerNextMeeting()
-        }
+        observe(Notification.Name("com.apple.screenIsLocked"), in: lockNotifications) { $0.userLeft() }
+        observe(Notification.Name("com.apple.screenIsUnlocked"), in: lockNotifications) { $0.userMayBeBack() }
+        observe(NSWorkspace.willSleepNotification, in: sleepNotifications) { $0.userLeft() }
+        observe(NSWorkspace.didWakeNotification, in: sleepNotifications) { $0.userMayBeBack() }
+        observe(NSWorkspace.sessionDidResignActiveNotification, in: sleepNotifications) { $0.userLeft() }
+        observe(NSWorkspace.sessionDidBecomeActiveNotification, in: sleepNotifications) { $0.userMayBeBack() }
 
         settingsChanged()
     }
@@ -316,7 +312,8 @@ final class MeetingPromptCoordinator: ObservableObject {
     func stop() {
         running = false
         subscriptions.removeAll()
-        cancelEverythingPending()
+        hidePanel()
+        cancelAutomaticStart()
         meetings.removeAll()
         automaticRecording = nil
         if !headless { detector.stop() }
@@ -330,13 +327,13 @@ final class MeetingPromptCoordinator: ObservableObject {
         } else {
             var meeting = Meeting(app: app)
             meeting.mustAsk = askUntil[app.bundleID].map { now() < $0 } == true || !userIsHere
+                || detector.readsWindowTitles
             if let pick = picksOfEndedCalls[app.bundleID], now() < pick.until { meeting.pickedLanguage = pick.language }
             meetings.append(meeting)
         }
-        // A call that begins while a recording is being saved isn't in it.
-        if !actions.isStoppingRecording { noteRecording() }
-        // A call is on again: keep recording it.
-        if settings.mode(forBundleID: app.bundleID) != .off,
+        noteRecording()
+        // A call for Auto is on again: keep recording.
+        if meetings.contains(where: { $0.app == app && isForAuto($0) }),
            let prompt = card?.prompt, prompt.kind == .stop, prompt.automatic { hidePanel() }
         offerNextMeeting()
     }
@@ -359,13 +356,14 @@ final class MeetingPromptCoordinator: ObservableObject {
         }
         if pendingStart?.appID == app.bundleID { cancelAutomaticStart() }
         guard let url = recordingURL else { return offerNextMeeting() }
-        // Another call is still on, and this recording may be the only one of it.
-        let inAnotherCall = meetings.contains { settings.mode(forBundleID: $0.app.bundleID) != .off }
-        if let recording = automaticRecording, recording.url == url, !inAnotherCall {
-            present(MeetingPrompt(app: recording.app, kind: .stop, automatic: true, recordingURL: url))
-        } else {
-            present(MeetingPrompt(app: app, kind: .stop, automatic: false, recordingURL: url))
+        guard userIsHere else { return stopIfTheCallIsOver() }
+        // Another call for Auto is still on, and this recording may be the only
+        // one of it.
+        guard let recording = automaticRecording, recording.url == url, !meetings.contains(where: isForAuto),
+              !detector.readsWindowTitles else {
+            return present(MeetingPrompt(app: app, kind: .stop, automatic: false, recordingURL: url))
         }
+        present(MeetingPrompt(app: recording.app, kind: .stop, automatic: true, recordingURL: url))
     }
 
     /// The one place that decides which call gets a prompt to start recording.
@@ -381,6 +379,7 @@ final class MeetingPromptCoordinator: ObservableObject {
             !meeting.mustAsk && settings.mode(forBundleID: meeting.app.bundleID) == .auto
         }
         guard let next = due.first(where: startsItself) ?? due.first else { return }
+        updateMeeting(next.app) { $0.offer = .due }
         present(MeetingPrompt(app: next.app, kind: .start, automatic: startsItself(next)))
     }
 
@@ -401,19 +400,32 @@ final class MeetingPromptCoordinator: ObservableObject {
         offerNextMeeting()
     }
 
+    /// A newer choice was made somewhere else.
     private func forgetPickedLanguages() {
         for index in meetings.indices { meetings[index].pickedLanguage = nil }
         picksOfEndedCalls.removeAll()
         pendingStart?.pickedLanguage = nil
     }
 
-    /// Every call that is on now is in the recording.
+    /// The user wants Auto to record this call.
+    private func isForAuto(_ meeting: Meeting) -> Bool {
+        meeting.offer != .declined && settings.mode(forBundleID: meeting.app.bundleID) == .auto
+    }
+
+    /// Every call that is on now is in the recording. One that begins while a
+    /// recording is being saved isn't in it. And Auto's recording doesn't settle
+    /// a call it wasn't meant for: that one is asked about when it is over.
+    /// While the user is away this waits (`userLeft`).
     private func noteRecording() {
-        guard actions.meetingRecordingURL != nil else { return }
-        forgetPickedLanguages()
+        guard actions.meetingRecordingURL != nil, !actions.isStoppingRecording, userIsHere else { return }
+        let automatic = automaticRecording != nil || pendingStart?.automatic == true
+        if !automatic { picksOfEndedCalls.removeAll() }
         for index in meetings.indices {
             meetings[index].mustAsk = true
-            if meetings[index].offer != .declined { meetings[index].offer = .made }
+            if automatic ? isForAuto(meetings[index]) : meetings[index].offer != .declined {
+                meetings[index].offer = .made
+                meetings[index].pickedLanguage = nil
+            }
         }
     }
 
@@ -423,7 +435,13 @@ final class MeetingPromptCoordinator: ObservableObject {
         func isAuto(_ appID: String) -> Bool { settings.enabled && settings.mode(forBundleID: appID) == .auto }
         if let recording = automaticRecording, !isAuto(recording.app.bundleID) { automaticRecording = nil }
         if let pendingStart, !isAuto(pendingStart.appID) { cancelAutomaticStart() }
-        if !settings.enabled { meetings.removeAll() }
+        if settings.enabled {
+            for appID in inCallWhenTurnedOff { askUntil[appID] = now() + Self.sameCallWindow }
+            inCallWhenTurnedOff.removeAll()
+        } else {
+            inCallWhenTurnedOff.formUnion(meetings.map(\.app.bundleID))
+            meetings.removeAll()
+        }
         if let prompt = card?.prompt,
            prompt.automatic ? !isAuto(prompt.app.bundleID) : !mayAct(for: prompt.app.bundleID) {
             hidePanel()
@@ -439,20 +457,41 @@ final class MeetingPromptCoordinator: ObservableObject {
         offerNextMeeting()
     }
 
-    /// The lock state is also asked for directly, because the notification for
-    /// it can arrive after the last tick of a countdown.
-    private var userIsHere: Bool { !asleep && !screenLocked && !screenIsLocked() }
-
     private func mayAct(for appID: String) -> Bool {
-        running && userIsHere && settings.enabled && settings.mode(forBundleID: appID) != .off
+        running && settings.enabled && settings.mode(forBundleID: appID) != .off
     }
 
-    /// The screen was locked or the Mac goes to sleep. Calls that are still due
-    /// are asked about when the user is back.
-    private func cancelEverythingPending() {
-        for index in meetings.indices { meetings[index].mustAsk = true }
+    // MARK: - While the user is away
+
+    /// The lock state is also asked for directly, because the notification for
+    /// it can arrive after the last tick of a countdown.
+    private var userIsHere: Bool { !away && !screenIsLocked() }
+
+    private func userLeft() {
+        away = true
+        for index in meetings.indices {
+            meetings[index].mustAsk = true
+            // Mila stops recording when the screen is locked or the Mac sleeps.
+            // The user counts on Auto for the rest of the call, so ask then.
+            if automaticRecording != nil, isForAuto(meetings[index]) { meetings[index].offer = .due }
+        }
         hidePanel()
         cancelAutomaticStart()
+        stopIfTheCallIsOver()
+    }
+
+    /// A Mac that wakes up can still be locked. `userIsHere` asks.
+    private func userMayBeBack() {
+        away = false
+        noteRecording()
+        offerNextMeeting()
+    }
+
+    /// Nobody would see a countdown or a question now, and the microphone would
+    /// stay on after the call.
+    private func stopIfTheCallIsOver() {
+        guard let recording = automaticRecording, !meetings.contains(where: isForAuto) else { return }
+        stopRecording(recording.url, automatic: true)
     }
 
     private func cancelAutomaticStart() {
@@ -490,12 +529,16 @@ final class MeetingPromptCoordinator: ObservableObject {
         guard mayAct(for: prompt.app.bundleID) else { return }
         switch prompt.kind {
         case .start:
-            startRecording(prompt)
+            guard userIsHere else { return }
+            startRecording(prompt, clicked: clicked)
             if card.recordNextTime { settings.setMode(.auto, forBundleID: prompt.app.bundleID) }
         case .stop:
-            guard let url = prompt.recordingURL else { return }
-            Task { await actions.stopMeetingRecording(expectedURL: url, automatic: !clicked) }
+            if let url = prompt.recordingURL { stopRecording(url, automatic: !clicked) }
         }
+    }
+
+    private func stopRecording(_ url: URL, automatic: Bool) {
+        Task { await actions.stopMeetingRecording(expectedURL: url, automatic: automatic) }
     }
 
     /// "Not now", "Cancel", "Keep recording" or Escape.
@@ -503,7 +546,9 @@ final class MeetingPromptCoordinator: ObservableObject {
         guard let prompt = card?.prompt, prompt.id == id else { return }
         switch prompt.kind {
         case .start: updateMeeting(prompt.app) { $0.offer = .declined }
-        case .stop: automaticRecording = nil
+        case .stop:
+            automaticRecording = nil
+            noteRecording()
         }
         hidePanel()
         offerNextMeeting()
@@ -516,7 +561,7 @@ final class MeetingPromptCoordinator: ObservableObject {
         settings.setMode(.off, forBundleID: prompt.app.bundleID)
     }
 
-    private func startRecording(_ prompt: MeetingPrompt) {
+    private func startRecording(_ prompt: MeetingPrompt, clicked: Bool) {
         // The user was faster, through the Record button or the menu bar.
         guard pendingStart == nil, actions.meetingRecordingURL == nil, !actions.isStartingRecording,
               let meeting = meetings.first(where: { $0.app == prompt.app }) else { return }
@@ -531,17 +576,17 @@ final class MeetingPromptCoordinator: ObservableObject {
                              pickedLanguage: meeting.pickedLanguage)
         Task {
             let url = await actions.startMeetingRecording(language: { pendingStart?.pickedLanguage },
-                                                          cancellation: cancellation)
+                                                          cancellation: cancellation, automatic: !clicked)
             pendingStart = nil
             // A recording the user asked for is theirs to stop as well, and
             // when it fails Mila says why in its window.
             if prompt.automatic {
-                if cancellation.isCancelled {
+                if let url {
+                    automaticRecording = (prompt.app, url)
+                } else if cancellation.isCancelled {
                     // Taken back, not refused by the user: ask, if there is
                     // still something to ask about.
                     if let index = meetings.firstIndex(where: { $0.id == meeting.id }) { meetings[index].offer = .due }
-                } else if let url {
-                    automaticRecording = (prompt.app, url)
                 } else {
                     present(failed)
                 }
@@ -561,7 +606,7 @@ final class MeetingPromptCoordinator: ObservableObject {
     /// replaces another, and only one that just asks: the user counts on it.
     /// That a start failed is said first.
     private func present(_ prompt: MeetingPrompt) {
-        guard mayAct(for: prompt.app.bundleID) else { return }
+        guard userIsHere, mayAct(for: prompt.app.bundleID) else { return }
         if let shown = card?.prompt {
             guard prompt.automatic, !shown.automatic, !shown.startFailed else { return }
             hidePanel()

@@ -164,6 +164,11 @@ final class QuickActionsController: ObservableObject {
     /// own, which its caller can trip too (`startMeetingRecording`).
     private var startCancellation: CaptureStartCancellation?
 
+    /// Whether the latest start followed a click. When Auto started it, nobody
+    /// did anything in Mila just now, and an alert about it must not take the
+    /// keyboard from the app the user is in (`MilaAppDelegate.blockingUIState`).
+    private(set) var startFollowsClick = true
+
     /// Silence-watch tunables — exposed on the type so tests can override
     /// (we don't want the test suite to sleep for 10 seconds).
     var silenceWatchSeconds: TimeInterval = 10
@@ -826,16 +831,19 @@ final class QuickActionsController: ObservableObject {
     /// `language` is asked when capture is up, which can be seconds later: what
     /// it returns becomes the current language then, and nil leaves that alone.
     ///
-    /// Returns the file being recorded, or nil when nothing was started.
+    /// `automatic`: the countdown started it, not a click. Returns the file
+    /// being recorded, or nil when nothing was started.
     func startMeetingRecording(language: () -> RecordingLanguage? = { nil },
-                               cancellation: CaptureStartCancellation) async -> URL? {
+                               cancellation: CaptureStartCancellation, automatic: Bool) async -> URL? {
         guard canStartMeetingRecording, !cancellation.isCancelled else { return nil }
-        await startRecording(withSystemAudio: true, language: language, cancellation: cancellation)
+        await startRecording(withSystemAudio: true, language: language, cancellation: cancellation,
+                             automatic: automatic)
         return isRecording ? session.fileURL : nil
     }
 
     private func startRecording(withSystemAudio: Bool, language: () -> RecordingLanguage? = { nil },
-                                cancellation: CaptureStartCancellation = CaptureStartCancellation()) async {
+                                cancellation: CaptureStartCancellation = CaptureStartCancellation(),
+                                automatic: Bool = false) async {
         // Controller-side counterpart to HomeView's
         // `.disabled(... transcription.isPreparingModel)`. The button
         // greys out during the first-time Neural Engine compile, but
@@ -859,7 +867,7 @@ final class QuickActionsController: ObservableObject {
         // From here on the click is accepted: publish `.starting` BEFORE the
         // first `await`, so the button flips the instant the user lets go of
         // it rather than whenever CoreAudio gets round to finishing (#293).
-        guard beginStarting(source: source, cancellation: cancellation) else { return }
+        guard beginStarting(source: source, cancellation: cancellation, automatic: automatic) else { return }
         // Every exit below that is not the success path must take `.starting`
         // back to `.none`, or the Record button and ⌘N stay on "Starting…"
         // for good. `endStartingWithoutRecording` is a no-op once `activeJob`
@@ -947,13 +955,15 @@ final class QuickActionsController: ObservableObject {
     /// published state so the UI can describe the wait (see
     /// `ActiveJob.starting`).
     private func beginStarting(source: RecordingSource,
-                               cancellation: CaptureStartCancellation = CaptureStartCancellation()) -> Bool {
+                               cancellation: CaptureStartCancellation = CaptureStartCancellation(),
+                               automatic: Bool = false) -> Bool {
         guard activeJob == .none else {
             quickActionsLog.log("record start ignored — another job already owns activeJob")
             return false
         }
         pendingStartAbandonReason = nil
         startCancellation = cancellation
+        startFollowsClick = !automatic
         // Provisional live decision for the recording being started.
         // `prepareLivePipeline` takes the real snapshot after the permission
         // check, which can wait on a system prompt; until then
@@ -993,8 +1003,8 @@ final class QuickActionsController: ObservableObject {
     /// (`abandonStartingRecording`), or did the caller of a meeting start
     /// cancel it? If not, nothing happens and this returns false. If so,
     /// whatever capture came up is torn down, the WAV the session opened is
-    /// deleted, the user is told why nothing is recording — unless they
-    /// cancelled it themselves — and the caller exits through its `defer`.
+    /// deleted, a user who clicked is told why nothing is recording — unless
+    /// they cancelled it themselves — and the caller exits through its `defer`.
     ///
     /// The WAV is deleted because nothing was recorded, yet it is not
     /// guaranteed to be empty: `RecordingSession.start` has the mic stream
@@ -1005,8 +1015,10 @@ final class QuickActionsController: ObservableObject {
     /// session is still `.idle` (the bring-up threw, or never began), so the
     /// same call serves every point this is checked from.
     private func abandonStartIfRequested(discarding outputURL: URL?) async -> Bool {
-        let reason = pendingStartAbandonReason
-        guard reason != nil || startCancellation?.isCancelled == true else { return false }
+        guard pendingStartAbandonReason != nil || startCancellation?.isCancelled == true else { return false }
+        // The token can see the lock before the notification for it arrives.
+        let foundLock = startCancellation?.foundScreenLocked == true
+        let reason = pendingStartAbandonReason ?? (foundLock ? .screenLock : nil)
         pendingStartAbandonReason = nil
         await session.cancelAll()
         // A bring-up that succeeded had already published `.recording`, so
@@ -1023,8 +1035,9 @@ final class QuickActionsController: ObservableObject {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
         if let outputURL { try? FileManager.default.removeItem(at: outputURL) }
-        guard let reason else {
-            quickActionsLog.log("record start cancelled by its caller while capture was being set up")
+        // Nobody waits for an automatic start. The meeting prompt asks again.
+        guard let reason, startFollowsClick else {
+            quickActionsLog.log("meeting record start taken back while capture was being set up")
             return true
         }
         let cause: String

@@ -28,7 +28,8 @@ final class MeetingAutoRecordingTests: XCTestCase {
         private(set) var startIsWaiting = false
         private var waiting: CheckedContinuation<Void, Never>?
 
-        func startMeetingRecording(language: () -> RecordingLanguage?, cancellation: CaptureStartCancellation) async -> URL? {
+        func startMeetingRecording(language: () -> RecordingLanguage?, cancellation: CaptureStartCancellation,
+                                   automatic: Bool) async -> URL? {
             starts += 1
             if delaysStart {
                 isStartingRecording = true
@@ -140,7 +141,9 @@ final class MeetingAutoRecordingTests: XCTestCase {
         detector.simulatePollForTesting(activeBundleIDs: Set(apps.map(\.bundleID)))
     }
 
-    private func endCalls(leaving apps: MeetingDetector.App...) {
+    private func endCalls(leaving apps: MeetingDetector.App...) { endCalls(leaving: apps) }
+
+    private func endCalls(leaving apps: [MeetingDetector.App]) {
         for _ in 0..<2 { detector.simulatePollForTesting(activeBundleIDs: Set(apps.map(\.bundleID))) }
     }
 
@@ -167,6 +170,31 @@ final class MeetingAutoRecordingTests: XCTestCase {
         screenIsLocked.withLock { $0 = locked }
         lockNotifications.post(name: .init(locked ? "com.apple.screenIsLocked" : "com.apple.screenIsUnlocked"),
                                object: nil)
+        await settle()
+    }
+
+    /// The ways a user stops seeing prompts, as macOS reports them.
+    private enum Away: CaseIterable { case locked, asleep, otherSession }
+
+    private func leave(_ way: Away) async {
+        switch way {
+        case .locked: await setScreenLocked(true)
+        case .asleep: sleepNotifications.post(name: NSWorkspace.willSleepNotification, object: nil)
+        case .otherSession:
+            screenIsLocked.withLock { $0 = true }
+            sleepNotifications.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        }
+        await settle()
+    }
+
+    private func comeBack(_ way: Away) async {
+        switch way {
+        case .locked: await setScreenLocked(false)
+        case .asleep: sleepNotifications.post(name: NSWorkspace.didWakeNotification, object: nil)
+        case .otherSession:
+            screenIsLocked.withLock { $0 = false }
+            sleepNotifications.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        }
         await settle()
     }
 
@@ -515,6 +543,59 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertEqual(recorder.starts, 1)
     }
 
+    /// The call goes on while detection is off, for a minute or an hour.
+    func test_turning_detection_off_and_on_never_records_a_call_the_user_refused() async throws {
+        for (name, stopped) in [("cancelled", false), ("recording stopped", true)] {
+            for pause in [Duration.seconds(1), .seconds(3600)] {
+                startOver()
+                setMode(.auto)
+                beginCall(zoom)
+                if stopped {
+                    runOut()
+                    await settle()
+                    recorder.endRecording()
+                } else {
+                    try click(coordinator.declinePrompt)
+                }
+                await settle()
+                let starts = recorder.starts
+
+                settings.enabled = false
+                // What the detector does when it is turned off: it forgets the call.
+                detector.stop()
+                now += pause
+                settings.enabled = true
+                beginCall(zoom)
+                XCTAssertEqual(shown?.kind, .start, name)
+                XCTAssertEqual(shown?.automatic, false, name)
+                runOut()
+                await settle()
+                XCTAssertEqual(recorder.starts, starts, name)
+            }
+        }
+    }
+
+    /// Window titles are all there is on older macOS versions. Minimizing the
+    /// Zoom window then looks like the end of the call.
+    func test_with_only_window_titles_to_go_by_auto_asks() async throws {
+        setMode(.auto)
+        detector.simulatePollForTesting(activeBundleIDs: [zoom.bundleID], readsWindowTitles: true)
+        XCTAssertEqual(shown?.kind, .start)
+        XCTAssertEqual(shown?.automatic, false)
+        runOut()
+        await settle()
+        XCTAssertEqual(recorder.starts, 0)
+
+        startOver()
+        let url = try await recordAutomatically()
+        for _ in 0..<2 { detector.simulatePollForTesting(activeBundleIDs: [], readsWindowTitles: true) }
+        XCTAssertEqual(shown?.kind, .stop)
+        XCTAssertEqual(shown?.automatic, false)
+        runOut()
+        await settle()
+        XCTAssertEqual(recorder.meetingRecordingURL, url)
+    }
+
     func test_when_mila_is_busy_the_countdown_ends_in_a_question() async throws {
         setMode(.auto)
         recorder.canStartMeetingRecording = false
@@ -531,6 +612,26 @@ final class MeetingAutoRecordingTests: XCTestCase {
     }
 
     /// A long import, for example.
+    /// Once Mila is free it asks once more, not every ten seconds.
+    func test_a_question_that_comes_back_after_mila_was_busy_can_be_ignored() async throws {
+        recorder.canStartMeetingRecording = false
+        beginCall(zoom)
+        try click(coordinator.performPrompt)
+        XCTAssertEqual(shown?.startFailed, true)
+        runOut()
+        recorder.canStartMeetingRecording = true
+        recorder.changes.send()
+        await settle()
+        XCTAssertEqual(shown?.kind, .start)
+        XCTAssertEqual(shown?.automatic, false)
+        runOut()
+        XCTAssertNil(shown)
+        recorder.changes.send()
+        await settle()
+        XCTAssertNil(shown)
+        XCTAssertEqual(recorder.starts, 0)
+    }
+
     func test_when_mila_is_free_again_the_call_gets_its_countdown() async throws {
         setMode(.auto)
         recorder.canStartMeetingRecording = false
@@ -807,6 +908,7 @@ final class MeetingAutoRecordingTests: XCTestCase {
     }
 
     func test_another_call_still_on_turns_the_stop_into_a_question() async throws {
+        setMode(.auto, teams)
         _ = try await recordAutomatically()
         beginCall(zoom, teams)
         endCalls(leaving: teams)
@@ -818,6 +920,7 @@ final class MeetingAutoRecordingTests: XCTestCase {
     func test_a_recording_auto_started_is_stopped_when_the_last_call_ends() async throws {
         for turnsTeamsOff in [false, true] {
             startOver()
+            setMode(.auto, teams)
             _ = try await recordAutomatically()
             beginCall(zoom, teams)
             endCalls(leaving: teams)
@@ -834,7 +937,71 @@ final class MeetingAutoRecordingTests: XCTestCase {
         }
     }
 
+    /// Teams is on Ask. Auto is recording Zoom, and must not go on with the
+    /// Teams call unless the user says so.
+    func test_a_call_in_an_app_on_ask_is_asked_about_after_the_automatic_recording() async throws {
+        for teamsBegins in ["during the start countdown", "during the call", "during the stop countdown"] {
+            startOver()
+            if teamsBegins == "during the start countdown" {
+                beginSecondCallDuringCountdown(.ask)
+                runOut()
+                await settle()
+            } else {
+                _ = try await recordAutomatically()
+            }
+            if teamsBegins == "during the call" { beginCall(zoom, teams) }
+            endCalls(leaving: teamsBegins == "during the stop countdown" ? [] : [teams])
+            let stop = try XCTUnwrap(shown, teamsBegins)
+            XCTAssertEqual(stop.kind, .stop, teamsBegins)
+            XCTAssertTrue(stop.automatic, teamsBegins)
+            beginCall(teams)
+            XCTAssertEqual(shown?.id, stop.id, teamsBegins)
+            runOut()
+            await settle()
+            XCTAssertNil(recorder.meetingRecordingURL, teamsBegins)
+
+            XCTAssertEqual(shown?.app, teams, teamsBegins)
+            XCTAssertEqual(shown?.kind, .start, teamsBegins)
+            XCTAssertEqual(shown?.automatic, false, teamsBegins)
+            runOut()
+            await settle()
+            XCTAssertEqual(recorder.starts, 1, teamsBegins)
+        }
+    }
+
+    /// Both apps are on Auto, and the user cancelled the Teams call.
+    func test_a_cancelled_call_doesnt_keep_the_recording_of_another_going() async throws {
+        setMode(.auto, teams)
+        setMode(.auto)
+        beginCall(teams)
+        try click(coordinator.declinePrompt)
+        beginCall(teams, zoom)
+        runOut()
+        await settle()
+        XCTAssertNotNil(recorder.meetingRecordingURL)
+        endCalls(leaving: teams)
+        XCTAssertEqual(shown?.automatic, true)
+        let id = shown?.id
+        dropMicrophoneBriefly(in: teams)
+        XCTAssertEqual(shown?.id, id)
+        runOut()
+        await settle()
+        XCTAssertNil(recorder.meetingRecordingURL)
+        XCTAssertNil(shown)
+    }
+
+    func test_a_call_in_a_recording_the_user_kept_isnt_asked_about_afterwards() async throws {
+        _ = try await recordAutomatically()
+        beginCall(zoom, teams)
+        endCalls(leaving: teams)
+        try click(coordinator.declinePrompt)
+        recorder.endRecording()
+        await settle()
+        XCTAssertNil(shown)
+    }
+
     func test_keeping_a_recording_during_another_call_keeps_it_after_that_one_too() async throws {
+        setMode(.auto, teams)
         _ = try await recordAutomatically()
         beginCall(zoom, teams)
         endCalls(leaving: teams)
@@ -864,6 +1031,246 @@ final class MeetingAutoRecordingTests: XCTestCase {
         // Then the call Mila is recording ends too: that one it handles itself.
         endCalls()
         XCTAssertEqual(shown?.app, zoom)
+        XCTAssertEqual(shown?.automatic, true)
+    }
+
+    // MARK: - While the user is away
+
+    /// A start that was due: counting down, under way, or not begun yet.
+    func test_a_start_due_while_the_user_is_away_is_asked_about_afterwards() async throws {
+        for way in Away.allCases {
+            for due in ["countdown", "under way", "call begins later"] {
+                startOver()
+                setMode(.auto)
+                recorder.delaysStart = true
+                if due != "call begins later" { beginCall(zoom) }
+                if due == "under way" {
+                    runOut()
+                    await settle()
+                    XCTAssertTrue(recorder.startIsWaiting)
+                }
+                let id = shown?.id
+                await leave(way)
+                if due == "call begins later" { beginCall(zoom) }
+                for _ in 0..<10 { coordinator.advanceCountdown(by: 1) }
+                if let id { coordinator.performPrompt(id: id) }
+                recorder.finishStart()
+                await settle()
+                XCTAssertNil(shown, "\(way), \(due)")
+                XCTAssertNil(recorder.meetingRecordingURL, "\(way), \(due)")
+
+                let starts = recorder.starts
+                await comeBack(way)
+                XCTAssertEqual(shown?.kind, .start, "\(way), \(due)")
+                XCTAssertEqual(shown?.automatic, false, "\(way), \(due)")
+                runOut()
+                await settle()
+                XCTAssertEqual(recorder.starts, starts, "\(way), \(due)")
+            }
+        }
+    }
+
+    /// A stop that was due: counting down, asked about, or the call ends while
+    /// nobody is there. The stub has no lock or sleep guard of its own, so this
+    /// is the coordinator's doing.
+    func test_auto_never_records_on_after_the_call_while_the_user_is_away() async throws {
+        for way in Away.allCases {
+            for due in ["countdown", "question", "call ends later", "call ends later, by window titles"] {
+                startOver()
+                _ = try await recordAutomatically()
+                func endCall(readsWindowTitles: Bool) {
+                    for _ in 0..<2 {
+                        detector.simulatePollForTesting(activeBundleIDs: [], readsWindowTitles: readsWindowTitles)
+                    }
+                }
+                switch due {
+                case "countdown", "question":
+                    endCall(readsWindowTitles: due == "question")
+                    XCTAssertEqual(shown?.automatic, due == "countdown")
+                    await leave(way)
+                default:
+                    await leave(way)
+                    XCTAssertNotNil(recorder.meetingRecordingURL, "\(way): the call is still on")
+                    endCall(readsWindowTitles: due != "call ends later")
+                }
+                await settle()
+                XCTAssertNil(shown, "\(way), \(due)")
+                XCTAssertNil(recorder.meetingRecordingURL, "\(way), \(due)")
+                XCTAssertEqual(recorder.stops, 1, "\(way), \(due)")
+                XCTAssertEqual(recorder.lastStopWasAutomatic, true, "\(way), \(due)")
+                await comeBack(way)
+                XCTAssertNil(shown, "\(way), \(due): nothing is left to stop")
+            }
+        }
+    }
+
+    /// Mila stops recording when the screen is locked or the Mac sleeps. The
+    /// call goes on, and the user counts on Auto for it.
+    func test_a_call_auto_was_recording_is_asked_about_when_the_user_is_back() async throws {
+        for way in [Away.locked, .asleep] {
+            for savedBeforeTheReturn in [true, false] {
+                startOver()
+                _ = try await recordAutomatically()
+                await leave(way)
+                if savedBeforeTheReturn {
+                    recorder.endRecording()
+                    await settle()
+                    XCTAssertNil(shown, "\(way)")
+                    await comeBack(way)
+                } else {
+                    recorder.isStoppingRecording = true
+                    await comeBack(way)
+                    XCTAssertNil(shown, "\(way)")
+                    recorder.isStoppingRecording = false
+                    recorder.endRecording()
+                    await settle()
+                }
+                XCTAssertEqual(shown?.kind, .start, "\(way), \(savedBeforeTheReturn)")
+                XCTAssertEqual(shown?.automatic, false, "\(way), \(savedBeforeTheReturn)")
+                runOut()
+                await settle()
+                XCTAssertEqual(recorder.starts, 1, "\(way), \(savedBeforeTheReturn)")
+            }
+        }
+
+        // Another user's session doesn't stop the recording, so there is
+        // nothing to ask about, not even after the user stops it by hand.
+        startOver()
+        let url = try await recordAutomatically()
+        await leave(.otherSession)
+        await comeBack(.otherSession)
+        XCTAssertEqual(recorder.meetingRecordingURL, url)
+        recorder.endRecording()
+        await settle()
+        XCTAssertNil(shown)
+
+        // On Ask, coming back changes nothing: it was the user's recording.
+        startOver()
+        setMode(.ask)
+        beginCall(zoom)
+        try click(coordinator.performPrompt)
+        await settle()
+        await leave(.locked)
+        recorder.endRecording()
+        await settle()
+        await comeBack(.locked)
+        XCTAssertNil(shown)
+    }
+
+    /// The Mac wakes up to the lock screen.
+    func test_waking_up_locked_is_not_being_back() async throws {
+        setMode(.auto)
+        beginCall(zoom)
+        await leave(.locked)
+        await leave(.asleep)
+        await comeBack(.asleep)
+        XCTAssertNil(shown)
+        await comeBack(.locked)
+        XCTAssertEqual(shown?.kind, .start)
+        XCTAssertEqual(shown?.automatic, false)
+    }
+
+    /// Nothing was due, so leaving and coming back changes nothing.
+    func test_with_nothing_due_leaving_and_coming_back_does_nothing() async throws {
+        for way in Away.allCases {
+            startOver()
+            setMode(.auto)
+            await leave(way)
+            await comeBack(way)
+            XCTAssertNil(shown, "\(way): no call")
+
+            let url = try await recordAutomatically()
+            await leave(way)
+            await comeBack(way)
+            XCTAssertNil(shown, "\(way): the call is being recorded")
+            XCTAssertEqual(recorder.meetingRecordingURL, url, "\(way)")
+            endCalls()
+            XCTAssertEqual(shown?.automatic, true, "\(way): and the end is handled as usual")
+
+            startOver()
+            let own = recorder.record("manual")
+            beginCall(zoom)
+            await leave(way)
+            endCalls()
+            await comeBack(way)
+            XCTAssertEqual(recorder.meetingRecordingURL, own, "\(way): a recording the user started")
+        }
+    }
+
+    /// Someone else is using the Mac under their own name, and macOS sends no
+    /// lock notification. The microphone must not stay on after the call.
+    func test_a_call_that_ends_in_another_users_session_is_stopped_without_a_prompt() async throws {
+        _ = try await recordAutomatically()
+        screenIsLocked.withLock { $0 = true }
+        endCalls()
+        XCTAssertNil(shown)
+        await settle()
+        XCTAssertNil(recorder.meetingRecordingURL)
+        XCTAssertEqual(recorder.lastStopWasAutomatic, true)
+
+        // The user leaves during the stop countdown.
+        startOver()
+        _ = try await recordAutomatically()
+        endCalls()
+        screenIsLocked.withLock { $0 = true }
+        runOut()
+        await settle()
+        XCTAssertNil(recorder.meetingRecordingURL)
+
+        // Not a recording the user started.
+        startOver()
+        let url = recorder.record("manual")
+        beginCall(zoom)
+        screenIsLocked.withLock { $0 = true }
+        endCalls()
+        await settle()
+        XCTAssertEqual(recorder.meetingRecordingURL, url)
+    }
+
+    func test_back_from_another_users_session_the_call_is_asked_about() async throws {
+        setMode(.auto)
+        screenIsLocked.withLock { $0 = true }
+        beginCall(zoom)
+        XCTAssertNil(shown)
+        screenIsLocked.withLock { $0 = false }
+        sleepNotifications.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        await settle()
+        XCTAssertEqual(shown?.kind, .start)
+        XCTAssertEqual(shown?.automatic, false)
+    }
+
+    /// Mila was opened while someone else's session was on screen.
+    func test_prompts_work_after_a_start_in_another_users_session() async {
+        screenIsLocked.withLock { $0 = true }
+        makeCoordinator()
+        screenIsLocked.withLock { $0 = false }
+        beginCall(zoom)
+        XCTAssertEqual(shown?.kind, .start)
+
+        // macOS said the screen is locked, and not that it is unlocked.
+        endCalls()
+        await setScreenLocked(true)
+        screenIsLocked.withLock { $0 = false }
+        sleepNotifications.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        await settle()
+        beginCall(teams)
+        XCTAssertEqual(shown?.app, teams)
+    }
+
+    /// The speech model finishes loading while the recording is saved, say. The
+    /// new call isn't in that recording.
+    func test_a_call_that_begins_while_a_recording_is_saved_keeps_its_turn() async throws {
+        setMode(.auto)
+        recorder.record("manual")
+        recorder.isStoppingRecording = true
+        beginCall(zoom)
+        recorder.changes.send()
+        await settle()
+        XCTAssertNil(shown)
+        recorder.isStoppingRecording = false
+        recorder.endRecording()
+        await settle()
+        XCTAssertEqual(shown?.kind, .start)
         XCTAssertEqual(shown?.automatic, true)
     }
 
@@ -1199,13 +1606,17 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         return await gate.isEntered()
     }
 
-    /// Zoom on Auto, in a call, and the countdown over.
-    private func startAutomatically() throws {
+    /// Zoom on Auto, in a call, and the countdown over or "Start now" clicked.
+    private func startAutomatically(clicked: Bool = false) throws {
         settings.setMode(.auto, forBundleID: zoom.bundleID)
         detector.meetingStarted.send(zoom)
         let prompt = try XCTUnwrap(coordinator.card?.prompt)
         XCTAssertTrue(prompt.automatic)
-        coordinator.performPrompt(id: prompt.id)
+        if clicked {
+            coordinator.performPrompt(id: prompt.id)
+        } else {
+            for _ in 0..<10 { coordinator.advanceCountdown(by: 1) }
+        }
     }
 
     /// Nothing recorded, nothing saved, nothing left behind, no error.
@@ -1244,16 +1655,22 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         await finishTails()
     }
 
-    /// The user is back in another app when the countdown runs out. The rename
-    /// sheet may show Mila's window, but not take the keyboard.
-    func test_the_rename_sheet_takes_the_keyboard_only_after_a_click() async throws {
+    /// What makes Mila show its window when it is hidden.
+    private func blockingState() -> MenuBarBlockingState {
         let configImporter = MilaConfigImporter(
             remote: TestSupport.isolatedRemoteSettings(label: "MeetingAutoRecordingControllerTests"),
             language: controller.languageSettings,
             liveAI: LiveAISettings(defaults: defaults),
             diarization: DiarizationSettings(defaults: defaults),
             meetingDetection: settings)
-        let shareImporter = RecordingShareImporter(store: store)
+        return MilaAppDelegate.blockingUIState(
+            actions: controller, transcription: service, postRecording: controller.postRecording,
+            shareImporter: RecordingShareImporter(store: store), configImporter: configImporter, store: store)
+    }
+
+    /// The user is back in another app when the countdown runs out. The rename
+    /// sheet may show Mila's window, but not take the keyboard.
+    func test_the_rename_sheet_takes_the_keyboard_only_after_a_click() async throws {
         for clicked in [false, true] {
             try startAutomatically()
             let recording = await waitUntil { self.controller.isRecording && self.coordinator.card == nil }
@@ -1268,14 +1685,67 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
             }
             let presented = await waitUntil { self.controller.postRecording.pending != nil }
             XCTAssertTrue(presented)
-            XCTAssertEqual(
-                MilaAppDelegate.blockingUIState(
-                    actions: controller, transcription: service, postRecording: controller.postRecording,
-                    shareImporter: shareImporter, configImporter: configImporter, store: store),
-                MenuBarBlockingState(userPrompt: clicked, backgroundAlert: !clicked))
+            XCTAssertEqual(blockingState(),
+                           MenuBarBlockingState(userPrompt: clicked, backgroundAlert: !clicked))
             controller.postRecording.pending = nil
             await finishTails()
         }
+    }
+
+    /// The same for a start that lacks a permission: Auto started it while the
+    /// user was typing in the call.
+    func test_a_missing_permission_takes_the_keyboard_only_after_a_click() async throws {
+        let problems: [(String, () -> Void, () -> Bool)] = [
+            ("microphone permission", { self.controller.microphonePermissionOverride = { false } },
+             { self.controller.microphonePermissionMissing }),
+            ("screen recording permission", {
+                self.session.system.bringUpOverride = { throw SystemAudioRecorder.CaptureError.permissionDenied }
+            }, { self.controller.screenRecordingPermissionMissing })
+        ]
+        for (name, cause, shown) in problems {
+            for click in [nil, "Start now", "Record"] {
+                let clicked = click != nil
+                controller.microphonePermissionOverride = { true }
+                session.system.bringUpOverride = { }
+                cause()
+                if click == "Record" {
+                    await controller.toggleRecord(withSystemAudio: true)
+                } else {
+                    try startAutomatically(clicked: clicked)
+                }
+                let happened = await waitUntil(shown)
+                XCTAssertTrue(happened, name)
+                XCTAssertEqual(blockingState(),
+                               MenuBarBlockingState(userPrompt: clicked, backgroundAlert: !clicked), name)
+
+                let settled = await waitUntil { !self.controller.isStartingRecording }
+                XCTAssertTrue(settled, name)
+                controller.microphonePermissionMissing = false
+                controller.screenRecordingPermissionMissing = false
+                settings.enabled = false
+                settings.enabled = true
+                now += .seconds(301)
+            }
+        }
+    }
+
+    /// The lock can be seen before macOS reports it. Someone who clicked still
+    /// has to hear that nothing was recorded.
+    func test_a_clicked_start_that_finds_the_screen_locked_says_so() async throws {
+        let gate = MeetingStartGate()
+        session.mic.bringUpOverride = { await gate.wait() }
+        session.mic.bringUpTimeout = 30
+        detector.meetingStarted.send(zoom)
+        coordinator.performPrompt(id: try XCTUnwrap(coordinator.card?.prompt).id)
+        let entered = await waitForGateEntry(gate)
+        XCTAssertTrue(entered)
+        screenLockState.withLock { $0 = true }
+        await gate.open()
+        let finished = await waitUntil { !self.controller.isStartingRecording }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(session.mic.captureStartCount, 0)
+        XCTAssertTrue(service.lastError?.contains("the screen was locked") == true)
+        await finishTails()
     }
 
     /// Everything that takes a start back, while the microphone is being opened.
@@ -1283,7 +1753,16 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         let takeBack: [(String, () -> Void)] = [
             ("Auto off", { self.settings.setMode(.off, forBundleID: self.zoom.bundleID) }),
             ("call over", { self.detector.meetingEnded.send(self.zoom) }),
-            ("screen locked", { self.screenLockState.withLock { $0 = true } })
+            ("screen locked", { self.screenLockState.withLock { $0 = true } }),
+            // The same, and the app's own guards were faster than the token.
+            ("lock guard", {
+                self.screenLockState.withLock { $0 = true }
+                self.controller.abandonStartingRecording(reason: .screenLock)
+            }),
+            ("sleep guard", {
+                self.screenLockState.withLock { $0 = true }
+                self.controller.abandonStartingRecording(reason: .systemSleep)
+            })
         ]
         for (name, action) in takeBack {
             screenLockState.withLock { $0 = false }
@@ -1380,7 +1859,7 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         XCTAssertTrue(dismissed)
         let url = session.fileURL
 
-        let second = await controller.startMeetingRecording(cancellation: CaptureStartCancellation())
+        let second = await controller.startMeetingRecording(cancellation: CaptureStartCancellation(), automatic: true)
         XCTAssertNil(second)
         XCTAssertEqual(session.fileURL, url)
         // A real recording lasts longer than one turn of the main queue.
@@ -1423,7 +1902,7 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
     func test_no_meeting_start_while_a_recording_is_being_stopped() async {
         controller.isStoppingRecording = true
         XCTAssertFalse(controller.canStartMeetingRecording)
-        let url = await controller.startMeetingRecording(cancellation: CaptureStartCancellation())
+        let url = await controller.startMeetingRecording(cancellation: CaptureStartCancellation(), automatic: true)
         XCTAssertNil(url)
         XCTAssertEqual(controller.activeJob, .none)
         controller.isStoppingRecording = false

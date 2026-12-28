@@ -701,6 +701,29 @@ final class PostRecordingCoordinatorSendTests: XCTestCase {
         XCTAssertEqual(captured, .inline)
     }
 
+    /// Auto can stop a second recording while the sheet for the first one is
+    /// still open. The second gets no sheet, but it does get its title.
+    func test_a_recording_gets_its_title_while_another_sheet_is_open() async throws {
+        let suite = "PostRecordingCoordinatorSendTests.secondTitle.\(#function)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let llm = LLMSettings(defaults: defaults, apiKeyKeychainKey: suite)
+        llm.tool = .claude
+        llm.nameGenerationEnabled = true
+        let coordinator = PostRecordingCoordinator(
+            store: store, transcription: service, llm: llm,
+            runLLM: { _, _, _, _, _, _, _, _, _, _, _, _, _, _ in "A Tidy Title" })
+        coordinator.transcriptWaitTimeout = Self.testTranscriptWait
+
+        let first = addCompletedRecording(text: "the first call")
+        let second = addCompletedRecording(text: "the second call")
+        coordinator.present(first)
+        coordinator.present(second, userIsActing: false)
+        XCTAssertEqual(coordinator.pending?.id, first.id)
+        XCTAssertTrue(coordinator.pendingFollowsClick)
+        try await waitFor(self.store.recordings.first { $0.id == second.id }?.title == "A Tidy Title")
+    }
+
     /// A summary whose prompt uses `{{TITLE}}` waits on `awaitAutoTitle`
     /// before building its call, so the title has to be on the row when it
     /// returns — and another recording's job is not waited for.
