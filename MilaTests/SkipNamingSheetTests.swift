@@ -618,10 +618,41 @@ final class SkipNamingSheetTests: XCTestCase {
         XCTAssertLessThanOrEqual(page.player.currentTime().seconds, 2.05)
     }
 
-    private func playerPage(speed: Double) throws -> PlayerPage {
+    /// Stop opens the page also when the recordings drive is gone. An
+    /// `AVPlayerItem` made then stays failed, even with the file back.
+    func test_play_works_once_the_recordings_drive_is_back() async throws {
+        let recording = try silentRecording()
+        let url = store.audioURL(for: recording)
+        let elsewhere = tempRoot.appendingPathComponent("unplugged.wav")
+        try FileManager.default.moveItem(at: url, to: elsewhere)
+        let page = try playerPage(speed: 1.5, showing: recording)
+        try await waitFor { page.player.currentItem?.status == .failed }
+        try await page.press("Play")
+        try await waitFor { page.player.currentItem?.status == .failed }
+
+        try FileManager.default.moveItem(at: elsewhere, to: url)
+        try await page.press("Play")
+        try await waitFor { page.player.currentTime().seconds > 0.2 }
+        XCTAssertEqual(page.playing.count, 1)
+        XCTAssertEqual(page.player.rate, 1.5)
+    }
+
+    func test_play_goes_on_after_a_pause_with_the_same_file() async throws {
+        let page = try playerPage(speed: 1)
+        try await page.play(from: 30)
+        let item = page.player.currentItem
+        try await page.press("Pause")
+        XCTAssertTrue(page.playing.isEmpty)
+        try await page.press("Play")
+        XCTAssertEqual(page.playing.count, 1)
+        XCTAssertIdentical(page.player.currentItem, item)
+        XCTAssertEqual(page.player.currentTime().seconds, 30, accuracy: 8)
+    }
+
+    private func playerPage(speed: Double, showing recording: Recording? = nil) throws -> PlayerPage {
         let defaults = isolatedDefaults()
         defaults.set(speed, forKey: "detail.playback.speed")
-        return PlayerPage(try silentRecording()) { [self] content in
+        return PlayerPage(try recording ?? silentRecording()) { [self] content in
             MainWindow(controller: controller, store: store,
                        home: AnyView(withPageObjects(content).defaultAppStorage(defaults)))
         }
@@ -784,6 +815,12 @@ private final class MainWindow {
     }
 }
 
+/// SwiftUI lists its buttons only while a screen reader is on.
+private func setScreenReader(_ on: Bool) {
+    _ = NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+                      with: on as NSNumber, with: "AXEnhancedUserInterface")
+}
+
 /// A recording's page and its real player. The page keeps the player to itself,
 /// but sets the speed on each one it makes, so that call is watched.
 @MainActor
@@ -840,6 +877,7 @@ private final class PlayerPage {
     }
 
     deinit {
+        setScreenReader(false)
         method_setImplementation(setSpeed, original)
         seen.players.forEach { $0.pause() }
     }
@@ -875,6 +913,23 @@ private final class PlayerPage {
         player.pause()
         try await wait("the page doesn't show it") { self.picture(of: .button) != button }
         try await Task.sleep(nanoseconds: 100_000_000)
+    }
+
+    /// Presses the page's own button, as VoiceOver does. A click doesn't reach
+    /// it in a window that is never shown.
+    func press(_ label: String) async throws {
+        setScreenReader(true)
+        var button: AnyObject?
+        try await wait("no \(label) button") {
+            button = self.button(label, in: self.main.window.contentView!)
+            return button != nil
+        }
+        _ = button?.accessibilityPerformPress?()
+    }
+
+    private func button(_ label: String, in element: AnyObject) -> AnyObject? {
+        if element.accessibilityRole?() == .button, element.accessibilityLabel?() == label { return element }
+        return element.accessibilityChildren?()?.lazy.compactMap { self.button(label, in: $0 as AnyObject) }.first
     }
 
     private func wait(_ problem: String, for condition: () -> Bool) async throws {

@@ -1131,7 +1131,7 @@ struct RecordingDetailView: View {
     private var playbackBar: some View {
         if let player {
             HStack {
-                PlayPauseButton(player: player)
+                PlayPauseButton(player: player, reopenFile: continuePlayingFromNewFile)
                 Slider(value: Binding(get: { currentTime },
                                       set: { seek(to: $0) }),
                        in: 0...max(recording.duration, 0.1))
@@ -1359,6 +1359,8 @@ struct RecordingDetailView: View {
 
 private struct PlayPauseButton: View {
     let player: AVPlayer
+    /// Gives the player a new item for the recording's file.
+    let reopenFile: () -> Void
     /// Stable local state. The previous design wrapped the player in a
     /// `PlayerBridge` ObservableObject and used `@ObservedObject`,
     /// which RE-INSTANTIATED the bridge (and a fresh KVO observer)
@@ -1378,6 +1380,9 @@ private struct PlayPauseButton: View {
             if player.timeControlStatus == .playing {
                 player.pause()
             } else {
+                // An item whose file couldn't be read, such as on a drive
+                // that was unplugged, stays failed when the file is back.
+                if player.currentItem?.status == .failed { reopenFile() }
                 // AVPlayer parks at end-of-item when playback finishes and
                 // a bare play() there is a no-op — the button looked dead
                 // after a memo played to the end until the user dragged the
