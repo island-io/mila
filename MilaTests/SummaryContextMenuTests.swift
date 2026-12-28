@@ -127,6 +127,36 @@ final class SummaryContextMenuTests: XCTestCase {
         XCTAssertEqual(menuTitles(in: window, at: summaryPoint, .rightMouseDown), ["Copy summary"])
     }
 
+    /// The summary sits in a short scroll view under the recording's title.
+    /// Scrolled down, its hidden part lies behind the title, and a selection
+    /// in the title must not count as one in the summary.
+    func test_a_selection_in_the_title_adds_nothing_to_a_scrolled_summary() throws {
+        let long = (1...30).map { "Point number \($0) was agreed." }.joined(separator: "\n")
+        let window = host(VStack(spacing: 0) {
+            TextField("Title", text: .constant("Weekly sync"))
+            ScrollView {
+                AIOverviewSection(summary: long, items: [], recordingLanguage: "en",
+                                  showsBlockCopyButtons: false)
+            }
+            .frame(height: 100)
+        })
+        let content = try XCTUnwrap(window.contentView)
+        let title = try XCTUnwrap(descendant(of: content, as: NSTextField.self))
+        let scroll = try XCTUnwrap(descendant(of: content, as: NSScrollView.self))
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 150))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertTrue(window.makeFirstResponder(title))
+        XCTAssertEqual((window.firstResponder as? NSView)?.accessibilitySelectedText(), "Weekly sync")
+
+        let inSummary = NSPoint(x: 60, y: 200 - 80)
+        XCTAssertEqual(menuTitles(in: window, at: inSummary, .rightMouseDown), ["Copy summary"])
+
+        try select(NSRange(location: 0, length: 5), in: window, at: inSummary)
+        XCTAssertEqual(menuTitles(in: window, at: inSummary, .rightMouseDown),
+                       ["Copy selected text", "Copy summary"])
+    }
+
     // MARK: - What must not change
 
     /// Taking over right-clicks must not cost anything else the text does:
@@ -223,6 +253,13 @@ final class SummaryContextMenuTests: XCTestCase {
         // The text's own AppKit view is attached a turn after layout.
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         return window
+    }
+
+    private func descendant<T: NSView>(of view: NSView, as type: T.Type) -> T? {
+        for subview in view.subviews {
+            if let match = subview as? T ?? descendant(of: subview, as: type) { return match }
+        }
+        return nil
     }
 
     /// Focuses the selectable text at `point` and selects `range` in it.

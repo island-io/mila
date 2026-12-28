@@ -71,12 +71,19 @@ private struct SecondaryClickLayer: NSViewRepresentable {
         }
 
         /// The text view under this layer, if it is focused and has words
-        /// selected. A selection in another block doesn't count.
+        /// selected. A selection in another view doesn't count, so only the
+        /// parts on screen are compared: scrolled, this layer's hidden part
+        /// lies behind whatever is above the scroll view.
         private var textWithSelection: NSView? {
             guard let text = window?.firstResponder as? NSView,
                   text.accessibilitySelectedText()?.isEmpty == false,
-                  bounds.intersects(convert(text.bounds, from: text)) else { return nil }
+                  shownPart(of: self).intersects(convert(shownPart(of: text), from: text)) else { return nil }
             return text
+        }
+
+        /// `visibleRect` alone can reach past the view's own edges.
+        private func shownPart(of view: NSView) -> NSRect {
+            view.bounds.intersection(view.visibleRect)
         }
     }
 }
