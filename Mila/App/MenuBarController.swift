@@ -68,8 +68,14 @@ final class MenuBarController: ObservableObject {
     /// Wire the live dependencies and start observing only low-frequency
     /// state publishers. High-frequency transcription progress and the
     /// session meters are deliberately absent.
+    ///
+    /// `opened` fires when a recording is saved and opened without the naming
+    /// sheet (#288). A hidden window comes back for it, as it does for the
+    /// sheet. Nothing waits for an answer, though, so it takes focus only when
+    /// the Stop was the menu's own.
     func configure(runtime: Runtime,
-                   changes: [AnyPublisher<Void, Never>] = []) {
+                   changes: [AnyPublisher<Void, Never>] = [],
+                   opened: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher()) {
         self.runtime = runtime
         isConfigured = true
 
@@ -80,6 +86,15 @@ final class MenuBarController: ObservableObject {
                 .sink { [weak self] in self?.refresh() }
                 .store(in: &observations)
         }
+        opened
+            // Read before the hop: the hand-back that comes with this event
+            // releases the menu's Stop.
+            .map { [weak self] in
+                self?.actionInFlight == true ? MenuBarRevealMode.activating : .withoutFocus
+            }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.runtime?.revealIfHidden($0) }
+            .store(in: &observations)
         if defaultsObserver == nil {
             defaultsObserver = NotificationCenter.default.addObserver(
                 forName: UserDefaults.didChangeNotification,

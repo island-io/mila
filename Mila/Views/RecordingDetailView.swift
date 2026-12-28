@@ -40,8 +40,9 @@ struct RecordingDetailView: View {
     /// both write here on every scrolled frame; holding this in `@State` would
     /// re-lay out the whole transcript each time.
     @State private var follow = FollowCoordinator()
-    @State private var isEditingTitle = false
-    @State private var titleDraft = ""
+    /// Not private, so a test can start with the title editor open.
+    @State var isEditingTitle = false
+    @State var titleDraft = ""
     /// Set when the user picks a merge target in the speaker popover; drives
     /// the confirmation alert, which is what actually performs the merge.
     @State private var pendingMerge: PendingSpeakerMerge?
@@ -123,7 +124,12 @@ struct RecordingDetailView: View {
         // between recordings rebuilds this view and `onAppear` configures
         // the player for the new one.
         .onAppear { configurePlayer() }
-        .onDisappear { teardownPlayer() }
+        .onDisappear {
+            // The page can change by itself while a title is being typed
+            // (`OpenSavedRecording`), and then the field never loses focus.
+            commitTitle()
+            teardownPlayer()
+        }
         // Closing the main window only hides it (the menu-bar design), so
         // `onDisappear` does not run and playback would carry on with no
         // window and no pause control. Pause, don't tear down: reopening

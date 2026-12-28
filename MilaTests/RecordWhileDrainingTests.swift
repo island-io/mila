@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 import TranscriptionCore
 import MilaKit
@@ -195,6 +196,51 @@ final class RecordWhileDrainingTests: XCTestCase {
         await stub.setDefaultDelay(0)
         await controller.awaitFinalizeTails()
         await service.waitForIdle()
+        XCTAssertEqual(store.recordings.count, 2)
+    }
+
+    /// With "Save without asking for a name" on (#288), a recording stopped
+    /// while the previous one is still finishing: each is saved once and
+    /// opened once, and nothing asks for a name.
+    func test_without_the_naming_sheet_both_recordings_are_saved_and_opened_once() async throws {
+        let suite = "\(suitePrefix).storage"
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let settings = RecordingStorageSettings(defaults: UserDefaults(suiteName: suite)!)
+        settings.skipsNamingSheet = true
+        controller.storageSettings = settings
+        var opened: [UUID] = []
+        let window = controller.$savedRecordingToOpen.compactMap { $0 }
+            .receive(on: DispatchQueue.main)
+            .sink { [controller] _ in controller!.takeSavedRecordingToOpen().map { opened.append($0) } }
+        defer { window.cancel() }
+
+        let url1 = try freshWAV("First")
+        await controller.startFakeRecordingForTesting(outputURL: url1)
+        transcriber.start(language: "en")
+        await stub.setDefaultDelay(1.0)
+        transcriber.ingest(ArraySlice(Array(repeating: Float(0.3), count: 32_000)))
+        let stop1 = Task { await controller.stopRecording() }
+        let draining = await waitUntil {
+            controller.activeJob == .none && controller.isFinalizingRecording
+        }
+        XCTAssertTrue(draining, "precondition: the first recording is still finishing")
+
+        let url2 = try freshWAV("Second")
+        await controller.startFakeRecordingForTesting(outputURL: url2)
+        await controller.stopRecording()
+        await stop1.value
+        await stub.setDefaultDelay(0)
+        await controller.awaitFinalizeTails()
+        await service.waitForIdle()
+
+        let ids = [url1, url2].compactMap { url in
+            store.recordings.first { $0.audioFileName.hasPrefix(url.deletingPathExtension().lastPathComponent) }?.id
+        }
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertEqual(opened, ids)
+        XCTAssertNil(postRecording.pending)
+        store.waitForPendingWrites()
+        XCTAssertEqual(Set(RecordingStore(rootDirectory: tempRoot).recordings.map(\.id)), Set(ids))
         XCTAssertEqual(store.recordings.count, 2)
     }
 

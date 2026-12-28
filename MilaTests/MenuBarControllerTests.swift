@@ -307,6 +307,31 @@ final class MenuBarControllerTests: XCTestCase {
         XCTAssertEqual(state.reveals, [.withoutFocus])
     }
 
+    /// A recording saved without the naming sheet (#288).
+    func test_an_opened_recording_takes_focus_only_for_the_menus_own_stop() async {
+        let opened = PassthroughSubject<Void, Never>()
+        controller.configure(runtime: state.runtime, opened: opened.eraseToAnyPublisher())
+        opened.send()
+        await waitForReveals(1)
+        XCTAssertEqual(state.reveals, [.withoutFocus])
+
+        state.input.activeJob = .recording(withSystemAudio: true)
+        state.input.sessionState = .recording
+        controller.refresh()
+        // As in `stopRecording`: the job is handed back and the recording
+        // opened in the same turn, before the menu hears of either.
+        state.stopDrain = {
+            self.state.input.activeJob = .none
+            self.state.input.sessionState = .idle
+            opened.send()
+            for _ in 0..<5 { await Task.yield() }
+        }
+        controller.performRecord(stopRequested: true)
+        await waitForReveals(2)
+        await waitForActionToFinish()
+        XCTAssertEqual(state.reveals, [.withoutFocus, .activating])
+    }
+
     func test_both_sources_off_is_explained_and_blocks_start() {
         defaults.set(false, forKey: MenuBarSourceSettings.microphoneKey)
         defaults.set(false, forKey: MenuBarSourceSettings.appAudioKey)
@@ -336,6 +361,12 @@ final class MenuBarControllerTests: XCTestCase {
         state.restoreSucceeds = true
         XCTAssertTrue(controller.openMainWindow())
         XCTAssertEqual(state.restoreCalls, 2)
+    }
+
+    private func waitForReveals(_ count: Int) async {
+        for _ in 0..<100 where state.revealCalls < count {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
     }
 
     private func waitForActionToFinish() async {
