@@ -652,6 +652,26 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertNotNil(recorder.meetingRecordingURL)
     }
 
+    /// The message can open under a pointer the user left in that corner. It must
+    /// not keep this call, or another one, from being recorded.
+    func test_a_resting_pointer_doesnt_hold_the_message_that_a_start_failed() async throws {
+        setMode(.auto)
+        setMode(.auto, teams)
+        recorder.canStartMeetingRecording = false
+        beginCall(zoom)
+        runOut()
+        let failed = try XCTUnwrap(coordinator.card)
+        XCTAssertTrue(failed.prompt.startFailed)
+        failed.hovering = true
+        beginCall(zoom, teams)
+        recorder.canStartMeetingRecording = true
+        for _ in 0..<45 where coordinator.card === failed { coordinator.advanceCountdown(by: 1) }
+        XCTAssertEqual(shown?.automatic, true)
+        runOut()
+        await settle()
+        XCTAssertNotNil(recorder.meetingRecordingURL)
+    }
+
     func test_a_start_that_fails_says_so_and_is_not_retried() async throws {
         setMode(.auto)
         recorder.failsToStart = true
@@ -1888,6 +1908,32 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         XCTAssertEqual(session.mic.captureStartCount, 1)
     }
 
+    /// Settings → Storage has its folder panel open when Auto starts, and the user
+    /// picks a folder while capture is coming up.
+    func test_the_recordings_folder_stays_while_auto_starts_a_recording() async throws {
+        let gate = MeetingStartGate()
+        session.mic.bringUpOverride = { await gate.wait() }
+        try startAutomatically()
+        let entered = await waitForGateEntry(gate)
+        XCTAssertTrue(entered)
+        XCTAssertTrue(controller.isStartingRecording)
+
+        if !StorageSettingsTab.recordingUsesFolder(controller) {
+            store.relocateRecordings(to: tempRoot.appendingPathComponent("Chosen"))
+        }
+        await gate.open()
+        let recording = await waitUntil { self.controller.isRecording }
+        XCTAssertTrue(recording)
+        XCTAssertTrue(StorageSettingsTab.recordingUsesFolder(controller))
+        await controller.stopRecording()
+        await finishTails()
+
+        let row = try XCTUnwrap(store.recordings.first)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.audioURL(for: row).path),
+                      "the recording's audio is where Mila looks for it")
+        XCTAssertFalse(StorageSettingsTab.recordingUsesFolder(controller))
+    }
+
     /// #484 again: with no room on the disk the start is refused.
     func test_no_room_to_record_is_reported_in_the_prompt() async throws {
         session.freeSpaceReader = { _ in 0 }
@@ -2007,6 +2053,15 @@ final class MeetingPromptViewTests: XCTestCase {
         let box = try XCTUnwrap(elements(in: panel).first { $0.identifier == "meetingPrompt.recordNextTime" })
         XCTAssertTrue(box.help.contains("your next Google Meet meeting"), box.help)
         XCTAssertTrue(box.help.contains("other calls in your browser"), box.help)
+    }
+
+    /// Nor a huddle from a voice message recorded in Slack.
+    func test_for_slack_the_box_mentions_voice_and_video_messages() throws {
+        let slack = try XCTUnwrap(MeetingDetector.supportedApps.first { $0.bundleID == "com.tinyspeck.slackmacgap" })
+        let (_, panel) = makePanel(.start, automatic: false, app: slack)
+        let box = try XCTUnwrap(elements(in: panel).first { $0.identifier == "meetingPrompt.recordNextTime" })
+        XCTAssertTrue(box.help.contains("your next Slack Huddle meeting"), box.help)
+        XCTAssertTrue(box.help.contains("voice and video messages"), box.help)
     }
 
     func test_the_other_prompts_have_their_buttons_and_no_box() {

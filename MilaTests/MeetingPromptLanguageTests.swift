@@ -471,6 +471,20 @@ final class MeetingPromptLanguageTests: XCTestCase {
         XCTAssertTrue(menu.closed)
     }
 
+    /// The message that a start failed is in the way of the next automatic one.
+    func test_a_menu_left_open_doesnt_keep_the_message_that_a_start_failed() throws {
+        settings.setMode(.auto, forBundleID: zoom.bundleID)
+        recorder.canStartMeetingRecording = false
+        _ = try beginCall()
+        wait(seconds: 10)
+        let menu = setMenuOpen(true)
+        wait(seconds: 38)
+        XCTAssertEqual(coordinator.card?.prompt.startFailed, true)
+        wait(seconds: 1)
+        XCTAssertNil(coordinator.card)
+        XCTAssertTrue(menu.closed)
+    }
+
     func test_another_menu_of_milas_stays_open_when_the_prompt_goes() throws {
         _ = try beginCall()
         let menu = setMenuOpen(true, titles: ["Record", "Quit Mila"])

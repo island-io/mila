@@ -58,9 +58,9 @@ struct MeetingPrompt: Identifiable {
 final class MeetingPromptCard: ObservableObject {
     /// How long the prompt stays up if the user doesn't interact.
     static let countdownSeconds: TimeInterval = 10
-    /// How long the pointer, the keyboard or an open menu can hold a countdown
-    /// that does something when nothing happens on the card. The user may have
-    /// left.
+    /// How long the pointer, the keyboard or an open menu can hold a card when
+    /// nothing happens on it, if an automatic start or stop waits for it. The
+    /// user may have left.
     static let untouchedSeconds: TimeInterval = 30
 
     let prompt: MeetingPrompt
@@ -139,8 +139,9 @@ final class MeetingPromptCard: ObservableObject {
 
     /// The countdown waits while the user is on the card.
     var isPaused: Bool {
-        (hovering || hasKeyboardFocus || openMenu != nil)
-            && !(prompt.automatic && untouched >= Self.untouchedSeconds)
+        let holdsUpAuto = prompt.automatic || prompt.startFailed
+        return (hovering || hasKeyboardFocus || openMenu != nil)
+            && !(holdsUpAuto && untouched >= Self.untouchedSeconds)
     }
     /// The pointer moved or a key was pressed.
     func touched() { untouched = 0 }
@@ -926,7 +927,7 @@ struct MeetingPromptView: View {
     var recordNextTimeHelp: String {
         var text = "Mila will start recording your next \(app.displayName) meeting by itself, "
             + "after a \(Int(MeetingPromptCard.countdownSeconds))-second countdown you can cancel."
-        if app.isBrowserHosted { text += " This includes other calls in your browser." }
+        if let more = app.alsoCovers { text += " This includes \(more)." }
         return text + " To change it back, go to Settings → Meetings."
     }
 

@@ -112,6 +112,13 @@ final class MeetingDetector: ObservableObject {
         /// meeting window is its own, so the narrower on-screen-only search
         /// stays for those (unchanged behaviour for Zoom).
         var isBrowserHosted: Bool { captureBundlePrefixes.isEmpty }
+
+        /// What else Mila takes for a meeting in this app, because it uses the
+        /// microphone too. Said wherever the user can choose Auto.
+        var alsoCovers: String? {
+            if isBrowserHosted { return "other calls in your browser" }
+            return bundleID == "com.tinyspeck.slackmacgap" ? "voice and video messages" : nil
+        }
     }
 
     /// Supported meeting apps. Adding a new app (e.g. Google Meet) is just
