@@ -31,6 +31,10 @@ run it locally any time: `scripts/check-release-notes.sh 1.8.14`.
   way in 1.9.3, 1.9.5-beta.2 and 1.9.5 — e.g. `the headset being the *output*`
   renders with the asterisks visible. Use bold, quotes, or plain wording
   instead.
+- **Don't use Markdown links — they are NOT converted either.** `[text](https://…)`
+  reaches the popup as that raw code. Write contributor names as plain
+  `@name`. Shipped this way in 2.0.0-beta.3, 2.0.0-beta.4 and 2.0.0 (corrected
+  in the feed afterwards for 2.0.0).
 - Cover only the user-visible changes in this version.
 
 Example (`v1.8.14.md`):
