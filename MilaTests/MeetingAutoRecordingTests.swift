@@ -170,6 +170,31 @@ final class MeetingAutoRecordingTests: XCTestCase {
         await settle()
     }
 
+    /// The ways a user stops seeing prompts, as macOS reports them.
+    private enum Away: CaseIterable { case locked, asleep, otherSession }
+
+    private func leave(_ way: Away) async {
+        switch way {
+        case .locked: await setScreenLocked(true)
+        case .asleep: sleepNotifications.post(name: NSWorkspace.willSleepNotification, object: nil)
+        case .otherSession:
+            screenIsLocked.withLock { $0 = true }
+            sleepNotifications.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        }
+        await settle()
+    }
+
+    private func comeBack(_ way: Away) async {
+        switch way {
+        case .locked: await setScreenLocked(false)
+        case .asleep: sleepNotifications.post(name: NSWorkspace.didWakeNotification, object: nil)
+        case .otherSession:
+            screenIsLocked.withLock { $0 = false }
+            sleepNotifications.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        }
+        await settle()
+    }
+
     /// A Zoom call that Auto is recording.
     private func recordAutomatically() async throws -> URL {
         setMode(.auto)
@@ -984,6 +1009,103 @@ final class MeetingAutoRecordingTests: XCTestCase {
         endCalls()
         XCTAssertEqual(shown?.app, zoom)
         XCTAssertEqual(shown?.automatic, true)
+    }
+
+    // MARK: - While the user is away
+
+    /// A start that was due: counting down, under way, or not begun yet.
+    func test_a_start_due_while_the_user_is_away_is_asked_about_afterwards() async throws {
+        for way in Away.allCases {
+            for due in ["countdown", "under way", "call begins later"] {
+                startOver()
+                setMode(.auto)
+                recorder.delaysStart = true
+                if due != "call begins later" { beginCall(zoom) }
+                if due == "under way" {
+                    runOut()
+                    await settle()
+                    XCTAssertTrue(recorder.startIsWaiting)
+                }
+                let id = shown?.id
+                await leave(way)
+                if due == "call begins later" { beginCall(zoom) }
+                for _ in 0..<10 { coordinator.advanceCountdown(by: 1) }
+                if let id { coordinator.performPrompt(id: id) }
+                recorder.finishStart()
+                await settle()
+                XCTAssertNil(shown, "\(way), \(due)")
+                XCTAssertNil(recorder.meetingRecordingURL, "\(way), \(due)")
+
+                let starts = recorder.starts
+                await comeBack(way)
+                XCTAssertEqual(shown?.kind, .start, "\(way), \(due)")
+                XCTAssertEqual(shown?.automatic, false, "\(way), \(due)")
+                runOut()
+                await settle()
+                XCTAssertEqual(recorder.starts, starts, "\(way), \(due)")
+            }
+        }
+    }
+
+    /// A stop that was due: counting down, asked about, or the call ends while
+    /// nobody is there. The stub has no lock or sleep guard of its own, so this
+    /// is the coordinator's doing.
+    func test_auto_never_records_on_after_the_call_while_the_user_is_away() async throws {
+        for way in Away.allCases {
+            for due in ["countdown", "question", "call ends later", "call ends later, by window titles"] {
+                startOver()
+                _ = try await recordAutomatically()
+                func endCall(readsWindowTitles: Bool) {
+                    for _ in 0..<2 {
+                        detector.simulatePollForTesting(activeBundleIDs: [], readsWindowTitles: readsWindowTitles)
+                    }
+                }
+                switch due {
+                case "countdown", "question":
+                    endCall(readsWindowTitles: due == "question")
+                    XCTAssertEqual(shown?.automatic, due == "countdown")
+                    await leave(way)
+                default:
+                    await leave(way)
+                    XCTAssertNotNil(recorder.meetingRecordingURL, "\(way): the call is still on")
+                    endCall(readsWindowTitles: due != "call ends later")
+                }
+                await settle()
+                XCTAssertNil(shown, "\(way), \(due)")
+                XCTAssertNil(recorder.meetingRecordingURL, "\(way), \(due)")
+                XCTAssertEqual(recorder.stops, 1, "\(way), \(due)")
+                XCTAssertEqual(recorder.lastStopWasAutomatic, true, "\(way), \(due)")
+                await comeBack(way)
+                XCTAssertNil(shown, "\(way), \(due): nothing is left to stop")
+            }
+        }
+    }
+
+    /// Nothing was due, so leaving and coming back changes nothing.
+    func test_with_nothing_due_leaving_and_coming_back_does_nothing() async throws {
+        for way in Away.allCases {
+            startOver()
+            setMode(.auto)
+            await leave(way)
+            await comeBack(way)
+            XCTAssertNil(shown, "\(way): no call")
+
+            let url = try await recordAutomatically()
+            await leave(way)
+            await comeBack(way)
+            XCTAssertNil(shown, "\(way): the call is being recorded")
+            XCTAssertEqual(recorder.meetingRecordingURL, url, "\(way)")
+            endCalls()
+            XCTAssertEqual(shown?.automatic, true, "\(way): and the end is handled as usual")
+
+            startOver()
+            let own = recorder.record("manual")
+            beginCall(zoom)
+            await leave(way)
+            endCalls()
+            await comeBack(way)
+            XCTAssertEqual(recorder.meetingRecordingURL, own, "\(way): a recording the user started")
+        }
     }
 
     /// Someone else is using the Mac under their own name, and macOS sends no
