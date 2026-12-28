@@ -13,6 +13,7 @@ final class MeetingAutoRecordingTests: XCTestCase {
     private final class Recorder: MeetingRecordingActions {
         var meetingRecordingURL: URL?
         var isStartingRecording = false
+        var isStoppingRecording = false
         var canStartMeetingRecording = true
         let changes = PassthroughSubject<Void, Never>()
         var meetingRecordingChanges: AnyPublisher<Void, Never> { changes.eraseToAnyPublisher() }
@@ -73,6 +74,7 @@ final class MeetingAutoRecordingTests: XCTestCase {
     private let screenIsLocked = OSAllocatedUnfairLock(initialState: false)
     private var recorder: Recorder!
     private var coordinator: MeetingPromptCoordinator!
+    private var now = ContinuousClock.now
     private var zoom: MeetingDetector.App { MeetingDetector.supportedApps[0] }
     private var teams: MeetingDetector.App { MeetingDetector.supportedApps[1] }
 
@@ -97,8 +99,18 @@ final class MeetingAutoRecordingTests: XCTestCase {
         coordinator = MeetingPromptCoordinator(
             detector: detector, settings: settings, actions: recorder, headless: true,
             lockNotifications: lockNotifications, sleepNotifications: sleepNotifications,
-            screenIsLocked: { screenIsLocked.withLock { $0 } })
+            screenIsLocked: { screenIsLocked.withLock { $0 } },
+            now: { [unowned self] in now })
         coordinator.start()
+    }
+
+    /// Nothing recorded, nothing in progress, the settings as they are.
+    private func startOver() {
+        recorder = Recorder()
+        detector = MeetingDetector(endConfirmationPolls: 2)
+        screenIsLocked.withLock { $0 = false }
+        makeCoordinator()
+        settings.enabled = true
     }
 
     // MARK: Helpers
@@ -249,8 +261,27 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertEqual(recorder.starts, 0)
 
         endCalls()
+        now += .seconds(301)
         beginCall(zoom)
         XCTAssertEqual(shown?.automatic, true, "the next call counts down again")
+    }
+
+    /// An app can let go of the microphone for longer than the detector waits,
+    /// for example while the user listens by phone. That looks like a new call.
+    func test_a_cancelled_call_that_comes_back_after_a_longer_gap_is_asked_about() async throws {
+        setMode(.auto)
+        beginCall(zoom)
+        try click(coordinator.declinePrompt)
+        for _ in 0..<2 {
+            endCalls()
+            now += .seconds(200)
+            beginCall(zoom)
+            XCTAssertEqual(shown?.kind, .start)
+            XCTAssertEqual(shown?.automatic, false)
+            try click(coordinator.declinePrompt)
+        }
+        await settle()
+        XCTAssertEqual(recorder.starts, 0)
     }
 
     func test_not_now_is_remembered_for_the_rest_of_the_call_too() throws {
@@ -282,8 +313,20 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertNil(shown, "nothing comes up behind a locked screen")
 
         await setScreenLocked(false)
-        XCTAssertNil(shown, "unlocking alone starts nothing")
+        XCTAssertEqual(shown?.automatic, false, "back again, the user is asked")
+        runOut()
+        await settle()
         XCTAssertEqual(recorder.starts, 0)
+    }
+
+    func test_after_unlocking_only_calls_without_an_answer_are_asked_about() async throws {
+        beginCall(zoom)
+        try click(coordinator.declinePrompt)
+        beginCall(zoom, teams)
+        runOut()
+        await setScreenLocked(true)
+        await setScreenLocked(false)
+        XCTAssertNil(shown)
     }
 
     /// macOS can deliver the lock notification after the last tick.
@@ -296,12 +339,14 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertEqual(recorder.starts, 0)
     }
 
-    func test_a_call_that_starts_behind_a_locked_screen_shows_nothing() {
+    func test_a_call_that_starts_behind_a_locked_screen_shows_nothing_until_it_is_unlocked() async {
         screenIsLocked.withLock { $0 = true }
         makeCoordinator()
         setMode(.auto)
         beginCall(zoom)
         XCTAssertNil(shown)
+        await setScreenLocked(false)
+        XCTAssertEqual(shown?.automatic, false)
     }
 
     func test_sleep_ends_the_countdown_and_nothing_starts_before_waking() async throws {
@@ -316,16 +361,15 @@ final class MeetingAutoRecordingTests: XCTestCase {
 
         sleepNotifications.post(name: NSWorkspace.didWakeNotification, object: nil)
         await settle()
+        XCTAssertEqual(shown?.automatic, false, "awake again, the user is asked")
         dropMicrophoneBriefly(in: zoom)
-        XCTAssertEqual(shown?.automatic, true, "after waking, the call gets a fresh countdown")
+        XCTAssertEqual(shown?.automatic, false)
     }
 
-    func test_turning_auto_off_ends_the_countdown() throws {
-        let turnOff: [() -> Void] = [
-            { self.setMode(.ask) }, { self.setMode(.off) }, { self.settings.enabled = false }
-        ]
+    func test_turning_auto_off_ends_the_countdown() async throws {
+        let turnOff: [() -> Void] = [{ self.setMode(.off) }, { self.settings.enabled = false }]
         for action in turnOff {
-            settings.enabled = true
+            startOver()
             setMode(.auto)
             beginCall(zoom)
             let id = try XCTUnwrap(shown).id
@@ -335,9 +379,33 @@ final class MeetingAutoRecordingTests: XCTestCase {
             settings.enabled = true
             setMode(.auto)
             coordinator.performPrompt(id: id)
+            await settle()
             XCTAssertEqual(recorder.starts, 0)
-            endCalls()
         }
+    }
+
+    func test_switching_to_ask_turns_a_countdown_into_a_question() async throws {
+        setMode(.auto)
+        beginCall(zoom)
+        let id = try XCTUnwrap(shown).id
+        setMode(.ask)
+        XCTAssertEqual(shown?.kind, .start)
+        XCTAssertEqual(shown?.automatic, false)
+        coordinator.performPrompt(id: id)
+        runOut()
+        await settle()
+        XCTAssertEqual(recorder.starts, 0)
+
+        startOver()
+        let url = try await recordAutomatically()
+        endCalls()
+        XCTAssertEqual(shown?.automatic, true)
+        setMode(.ask)
+        XCTAssertEqual(shown?.kind, .stop)
+        XCTAssertEqual(shown?.automatic, false)
+        runOut()
+        await settle()
+        XCTAssertEqual(recorder.meetingRecordingURL, url)
     }
 
     func test_the_call_ending_ends_the_countdown() async throws {
@@ -367,12 +435,8 @@ final class MeetingAutoRecordingTests: XCTestCase {
             })
         ]
         for (name, action) in cancel {
-            recorder = Recorder()
+            startOver()
             recorder.delaysStart = true
-            detector = MeetingDetector(endConfirmationPolls: 2)
-            screenIsLocked.withLock { $0 = false }
-            makeCoordinator()
-            settings.enabled = true
             setMode(.auto)
             beginCall(zoom)
             runOut()
@@ -382,7 +446,9 @@ final class MeetingAutoRecordingTests: XCTestCase {
             recorder.finishStart()
             await settle()
             XCTAssertNil(recorder.meetingRecordingURL, name)
-            XCTAssertNil(shown, "\(name): a cancelled start is not a failed one")
+            XCTAssertNotEqual(shown?.startFailed, true, "\(name): a cancelled start is not a failed one")
+            XCTAssertEqual(shown?.automatic, name == "Ask" ? false : nil, name)
+            XCTAssertEqual(recorder.starts, 1, name)
         }
     }
 
@@ -442,6 +508,27 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertNotNil(recorder.meetingRecordingURL)
     }
 
+    /// A long import, for example.
+    func test_when_mila_is_free_again_the_call_gets_its_countdown() async throws {
+        setMode(.auto)
+        recorder.canStartMeetingRecording = false
+        beginCall(zoom)
+        runOut()
+        XCTAssertEqual(shown?.startFailed, true)
+        runOut()
+        recorder.changes.send()
+        await settle()
+        XCTAssertNil(shown, "still busy")
+
+        recorder.canStartMeetingRecording = true
+        recorder.changes.send()
+        await settle()
+        XCTAssertEqual(shown?.automatic, true)
+        runOut()
+        await settle()
+        XCTAssertNotNil(recorder.meetingRecordingURL)
+    }
+
     func test_a_start_that_fails_says_so_and_is_not_retried() async throws {
         setMode(.auto)
         recorder.failsToStart = true
@@ -482,39 +569,38 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertEqual(shown?.id, id)
     }
 
-    // MARK: - Auto: two calls at once
+    // MARK: - Two calls at once
 
-    /// A Teams call that begins during Zoom's countdown, both on Auto.
-    private func beginSecondCallDuringCountdown() {
+    /// A Teams call that begins during Zoom's countdown.
+    private func beginSecondCallDuringCountdown(_ second: MeetingDetectionSettings.AppMode = .auto) {
         setMode(.auto)
-        setMode(.auto, teams)
+        setMode(second, teams)
         beginCall(zoom)
         beginCall(zoom, teams)
-        XCTAssertEqual(shown?.app, zoom, "one countdown at a time")
+        XCTAssertEqual(shown?.app, zoom, "one prompt at a time")
+        XCTAssertEqual(shown?.automatic, true)
     }
 
     /// Bugbot on #497: the detector reports a call once, so a second call that
     /// began during the first one's countdown was never recorded.
-    func test_a_second_call_gets_its_countdown_when_the_first_one_goes_away() async throws {
+    func test_a_second_call_gets_its_turn_when_the_first_one_goes_away() async throws {
         let ways: [(String, () throws -> Void)] = [
             ("Cancel", { try self.click(self.coordinator.declinePrompt) }),
             ("Don't show this", { try self.click(self.coordinator.silenceApp) }),
-            ("Ask", { self.setMode(.ask) }),
             ("call over", { self.endCalls(leaving: self.teams) })
         ]
         for (name, goAway) in ways {
-            recorder = Recorder()
-            detector = MeetingDetector(endConfirmationPolls: 2)
-            makeCoordinator()
-            beginSecondCallDuringCountdown()
-            try goAway()
-            XCTAssertEqual(shown?.app, teams, name)
-            XCTAssertEqual(shown?.automatic, true, name)
-            XCTAssertEqual(coordinator.card?.remaining, 10, "\(name): the full countdown")
-            runOut()
-            await settle()
-            XCTAssertEqual(recorder.starts, 1, name)
-            XCTAssertNotNil(recorder.meetingRecordingURL, name)
+            for second in [MeetingDetectionSettings.AppMode.auto, .ask] {
+                startOver()
+                beginSecondCallDuringCountdown(second)
+                try goAway()
+                XCTAssertEqual(shown?.app, teams, name)
+                XCTAssertEqual(shown?.automatic, second == .auto, name)
+                XCTAssertEqual(coordinator.card?.remaining, 10, "\(name): the full countdown")
+                runOut()
+                await settle()
+                XCTAssertEqual(recorder.starts, second == .auto ? 1 : 0, name)
+            }
         }
     }
 
@@ -546,10 +632,8 @@ final class MeetingAutoRecordingTests: XCTestCase {
 
     func test_a_second_call_waits_for_a_start_under_way() async throws {
         for beganDuringCountdown in [true, false] {
-            recorder = Recorder()
+            startOver()
             recorder.delaysStart = true
-            detector = MeetingDetector(endConfirmationPolls: 2)
-            makeCoordinator()
             setMode(.auto)
             setMode(.auto, teams)
             beginCall(zoom)
@@ -558,7 +642,7 @@ final class MeetingAutoRecordingTests: XCTestCase {
             await settle()
             XCTAssertTrue(recorder.startIsWaiting)
             beginCall(zoom, teams)
-            setMode(.ask)
+            setMode(.off)
             await settle()
             XCTAssertNil(shown, "the first start is still being taken back")
 
@@ -570,43 +654,65 @@ final class MeetingAutoRecordingTests: XCTestCase {
         }
     }
 
+    /// Bugbot on #497: trying the first call again, in vain, lost the second.
     func test_a_second_call_gets_its_countdown_after_the_first_failed_to_start() async throws {
-        beginSecondCallDuringCountdown()
-        recorder.failsToStart = true
-        runOut()
-        await settle()
-        XCTAssertEqual(shown?.app, zoom)
-        XCTAssertEqual(shown?.startFailed, true, "the failure is shown first")
-        runOut()
-        XCTAssertEqual(shown?.app, teams)
-        XCTAssertEqual(shown?.automatic, true)
+        for (retry, setsUp) in [(false, false), (true, false), (true, true)] {
+            startOver()
+            beginSecondCallDuringCountdown()
+            recorder.failsToStart = true
+            runOut()
+            await settle()
+            XCTAssertEqual(shown?.app, zoom)
+            XCTAssertEqual(shown?.startFailed, true, "the failure is shown first")
+            if retry {
+                recorder.delaysStart = setsUp
+                try click(coordinator.performPrompt)
+                await settle()
+                recorder.finishStart()
+                await settle()
+                XCTAssertEqual(recorder.starts, 2)
+            } else {
+                runOut()
+            }
+            XCTAssertEqual(shown?.app, teams)
+            XCTAssertEqual(shown?.automatic, true)
+        }
     }
 
-    /// What ends a countdown ends the wait for one as well.
-    func test_a_waiting_call_is_forgotten_with_everything_that_ends_a_countdown() async throws {
-        let ends: [(String, () async -> Void)] = [
-            ("Ask", { self.setMode(.ask, self.teams); self.setMode(.auto, self.teams) }),
-            ("detection off", { self.settings.enabled = false; self.settings.enabled = true }),
-            ("call over", { self.endCalls(leaving: self.zoom) }),
-            ("screen locked", { await self.setScreenLocked(true); await self.setScreenLocked(false) }),
-            ("the user records", {
-                self.recorder.record("manual")
-                await self.settle()
-                self.recorder.endRecording()
-                await self.settle()
-            })
-        ]
-        for (name, end) in ends {
-            recorder = Recorder()
-            detector = MeetingDetector(endConfirmationPolls: 2)
-            makeCoordinator()
+    /// The user clicked Record during the countdown and it didn't work out.
+    func test_a_record_click_that_fails_brings_the_countdown_back() async {
+        setMode(.auto)
+        beginCall(zoom)
+        recorder.isStartingRecording = true
+        recorder.changes.send()
+        await settle()
+        XCTAssertNil(shown)
+        recorder.isStartingRecording = false
+        recorder.changes.send()
+        await settle()
+        XCTAssertEqual(shown?.automatic, true)
+        XCTAssertEqual(coordinator.card?.remaining, 10)
+    }
+
+    func test_a_second_call_that_ended_or_is_off_gets_no_turn() throws {
+        for end in [{ self.setMode(.off, self.teams) }, { self.endCalls(leaving: self.zoom) }] {
+            startOver()
             beginSecondCallDuringCountdown()
-            await end()
-            if let id = shown?.id { coordinator.declinePrompt(id: id) }
-            await settle()
-            XCTAssertNil(shown, name)
-            XCTAssertEqual(recorder.starts, 0, name)
+            end()
+            XCTAssertEqual(shown?.app, zoom)
+            try click(coordinator.declinePrompt)
+            XCTAssertNil(shown)
         }
+    }
+
+    func test_two_calls_that_only_ask_are_asked_about_one_after_the_other() throws {
+        beginCall(zoom)
+        beginCall(zoom, teams)
+        XCTAssertEqual(shown?.app, zoom)
+        runOut()
+        XCTAssertEqual(shown?.app, teams)
+        runOut()
+        XCTAssertNil(shown)
     }
 
     // MARK: - The end of a call
@@ -634,6 +740,10 @@ final class MeetingAutoRecordingTests: XCTestCase {
         coordinator.performPrompt(id: stop.id)
         await settle()
         XCTAssertEqual(recorder.meetingRecordingURL, url)
+        // From here on it is the user's.
+        beginCall(zoom)
+        endCalls()
+        XCTAssertEqual(shown?.automatic, false)
     }
 
     func test_a_recording_the_user_started_is_only_asked_about() async throws {
@@ -677,6 +787,35 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertEqual(shown?.automatic, false)
     }
 
+    /// Otherwise the recording would go on for hours after everyone left.
+    func test_a_recording_auto_started_is_stopped_when_the_last_call_ends() async throws {
+        for turnsTeamsOff in [false, true] {
+            startOver()
+            _ = try await recordAutomatically()
+            beginCall(zoom, teams)
+            endCalls(leaving: teams)
+            XCTAssertEqual(shown?.automatic, false)
+            runOut()
+            if turnsTeamsOff { setMode(.off, teams) }
+            endCalls()
+            XCTAssertEqual(shown?.kind, .stop)
+            XCTAssertEqual(shown?.app, zoom)
+            XCTAssertEqual(shown?.automatic, true)
+            runOut()
+            await settle()
+            XCTAssertNil(recorder.meetingRecordingURL)
+        }
+    }
+
+    func test_keeping_a_recording_during_another_call_keeps_it_after_that_one_too() async throws {
+        _ = try await recordAutomatically()
+        beginCall(zoom, teams)
+        endCalls(leaving: teams)
+        try click(coordinator.declinePrompt)
+        endCalls()
+        XCTAssertEqual(shown?.automatic, false)
+    }
+
     func test_an_app_that_is_off_doesnt_count_as_another_call() async throws {
         setMode(.off, teams)
         _ = try await recordAutomatically()
@@ -701,7 +840,7 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertEqual(shown?.automatic, true)
     }
 
-    func test_joining_again_keeps_recording_and_the_next_end_asks() async throws {
+    func test_joining_again_keeps_recording_and_the_next_end_stops_it() async throws {
         let url = try await recordAutomatically()
         endCalls()
         let id = try XCTUnwrap(shown).id
@@ -711,7 +850,8 @@ final class MeetingAutoRecordingTests: XCTestCase {
         await settle()
         XCTAssertEqual(recorder.meetingRecordingURL, url)
         endCalls()
-        XCTAssertEqual(shown?.automatic, false)
+        XCTAssertEqual(shown?.kind, .stop)
+        XCTAssertEqual(shown?.automatic, true)
     }
 
     func test_turning_auto_off_keeps_the_recording_and_gives_up_stopping_it() async throws {
@@ -764,6 +904,31 @@ final class MeetingAutoRecordingTests: XCTestCase {
         await settle()
         XCTAssertNil(shown)
         XCTAssertEqual(recorder.starts, 0)
+    }
+
+    /// Quitting takes a moment, and a countdown must not run out in it.
+    func test_quitting_ends_a_countdown_and_a_start_under_way() async throws {
+        for underWay in [false, true] {
+            startOver()
+            recorder.delaysStart = true
+            setMode(.auto)
+            beginCall(zoom)
+            let id = try XCTUnwrap(shown).id
+            if underWay {
+                runOut()
+                await settle()
+                XCTAssertTrue(recorder.startIsWaiting)
+            }
+            let delegate = MilaAppDelegate()
+            delegate.meetingPrompt = coordinator
+            delegate.beginShutdown()
+            XCTAssertNil(shown)
+            coordinator.performPrompt(id: id)
+            recorder.finishStart()
+            await settle()
+            XCTAssertNil(recorder.meetingRecordingURL)
+            XCTAssertEqual(recorder.starts, underWay ? 1 : 0)
+        }
     }
 
     // MARK: - "Record next time by default"
@@ -876,6 +1041,24 @@ final class MeetingAutoRecordingTests: XCTestCase {
         card.hasKeyboardFocus = false
         coordinator.advanceCountdown(by: 1)
         XCTAssertNil(shown)
+    }
+
+    /// The prompt can open right under a pointer the user left in that corner.
+    func test_a_pointer_left_on_the_card_holds_an_automatic_countdown_only_for_a_while() async throws {
+        _ = try await recordAutomatically()
+        endCalls()
+        let card = try XCTUnwrap(coordinator.card)
+        card.hovering = true
+        for _ in 0..<29 { coordinator.advanceCountdown(by: 1) }
+        card.pointerMoved()
+        for _ in 0..<29 { coordinator.advanceCountdown(by: 1) }
+        XCTAssertEqual(card.remaining, 10, "a pointer that moves is someone reading")
+        XCTAssertTrue(card.isPaused)
+        coordinator.advanceCountdown(by: 1)
+        XCTAssertFalse(card.isPaused)
+        for _ in 0..<10 { coordinator.advanceCountdown(by: 1) }
+        await settle()
+        XCTAssertNil(recorder.meetingRecordingURL)
     }
 }
 
@@ -1121,6 +1304,8 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         let second = await controller.startMeetingRecording(cancellation: CaptureStartCancellation())
         XCTAssertNil(second)
         XCTAssertEqual(session.fileURL, url)
+        // A real recording lasts longer than one turn of the main queue.
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
 
         await controller.toggleRecord(withSystemAudio: true)
         let stopped = await waitUntil { !self.controller.isRecording }
@@ -1163,6 +1348,25 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         XCTAssertNil(url)
         XCTAssertEqual(controller.activeJob, .none)
         controller.isStoppingRecording = false
+    }
+
+    /// The previous recording is still being saved, so this call isn't in it.
+    func test_a_call_that_begins_while_a_recording_is_saved_gets_its_countdown() async throws {
+        await controller.toggleRecord(withSystemAudio: true)
+        XCTAssertTrue(controller.isRecording)
+        settings.setMode(.auto, forBundleID: zoom.bundleID)
+        var began = false
+        let observation = session.$state.sink { [self] in
+            guard !began, $0 != .recording, controller.isStoppingRecording else { return }
+            began = true
+            detector.meetingStarted.send(zoom)
+        }
+        defer { observation.cancel() }
+        await controller.stopRecording()
+        XCTAssertTrue(began, "setup: the call begins during the stop")
+        let offered = await waitUntil { self.coordinator.card?.prompt.automatic == true }
+        XCTAssertTrue(offered)
+        await finishTails()
     }
 
     /// The previous recording's transcript can still be finishing (#356).
