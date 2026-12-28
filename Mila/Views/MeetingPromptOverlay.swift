@@ -110,7 +110,7 @@ final class MeetingPromptCard: ObservableObject {
 ///   * **Ask** — a prompt offers to record when a call starts, and to stop when
 ///     it ends. Ignoring it changes nothing: it closes after ten seconds.
 ///   * **Auto** — the same prompts, but the countdown does the action. It stops
-///     only a recording it started itself, once no call is on any more.
+///     only a recording it started itself, once no call on Auto is on any more.
 ///   * **Off** — nothing.
 ///
 /// An automatic start can be cancelled until the microphone opens: by the user,
@@ -207,7 +207,6 @@ final class MeetingPromptCoordinator: ObservableObject {
     func start() {
         guard !running else { return }
         running = true
-        screenLocked = screenIsLocked()
         // Delivered on the spot, not a run-loop turn later: a call that ended or
         // a mode that was turned off must win over a countdown that is running
         // out. The detector and the settings are main-actor objects too.
@@ -246,8 +245,12 @@ final class MeetingPromptCoordinator: ObservableObject {
             $0.asleep = false
             $0.offerNextMeeting()
         }
-        // Back from another user's session.
-        observe(NSWorkspace.sessionDidBecomeActiveNotification, in: sleepNotifications) { $0.offerNextMeeting() }
+        // Back from another user's session. macOS may not say that the screen
+        // is unlocked then.
+        observe(NSWorkspace.sessionDidBecomeActiveNotification, in: sleepNotifications) {
+            $0.screenLocked = false
+            $0.offerNextMeeting()
+        }
 
         settingsChanged()
     }
@@ -273,8 +276,8 @@ final class MeetingPromptCoordinator: ObservableObject {
             meetings.append(meeting)
         }
         noteRecording()
-        // A call is on again: keep recording it.
-        if settings.mode(forBundleID: app.bundleID) != .off,
+        // A call for Auto is on again: keep recording.
+        if meetings.contains(where: { $0.app == app && isForAuto($0) }),
            let prompt = card?.prompt, prompt.kind == .stop, prompt.automatic { hidePanel() }
         offerNextMeeting()
     }
@@ -295,9 +298,9 @@ final class MeetingPromptCoordinator: ObservableObject {
         if let prompt = card?.prompt, prompt.kind == .start, prompt.app == app { hidePanel() }
         if pendingStart?.appID == app.bundleID { cancelAutomaticStart() }
         guard let url = recordingURL else { return offerNextMeeting() }
-        // Another call is still on, and this recording may be the only one of it.
-        let inAnotherCall = meetings.contains { settings.mode(forBundleID: $0.app.bundleID) != .off }
-        guard let recording = automaticRecording, recording.url == url, !inAnotherCall,
+        // Another call for Auto is still on, and this recording may be the only
+        // one of it.
+        guard let recording = automaticRecording, recording.url == url, !meetings.contains(where: isForAuto),
               !detector.readsWindowTitles else {
             return present(MeetingPrompt(app: app, kind: .stop, automatic: false, recordingURL: url))
         }
@@ -329,9 +332,9 @@ final class MeetingPromptCoordinator: ObservableObject {
     /// A recording started or stopped, through any path. A prompt whose button
     /// would no longer do anything goes away.
     private func recordingChanged() {
-        noteRecording()
         let url = actions.meetingRecordingURL
         if automaticRecording?.url != url { automaticRecording = nil }
+        noteRecording()
         if let prompt = card?.prompt {
             switch prompt.kind {
             // A Record click that is still bringing capture up counts here: the
@@ -343,13 +346,22 @@ final class MeetingPromptCoordinator: ObservableObject {
         offerNextMeeting()
     }
 
+    /// The user wants Auto to record this call.
+    private func isForAuto(_ meeting: Meeting) -> Bool {
+        meeting.offer != .declined && settings.mode(forBundleID: meeting.app.bundleID) == .auto
+    }
+
     /// Every call that is on now is in the recording. One that begins while a
-    /// recording is being saved isn't in it.
+    /// recording is being saved isn't in it. And Auto's recording doesn't settle
+    /// a call it wasn't meant for: that one is asked about when it is over.
     private func noteRecording() {
         guard actions.meetingRecordingURL != nil, !actions.isStoppingRecording else { return }
+        let automatic = automaticRecording != nil || pendingStart?.automatic == true
         for index in meetings.indices {
             meetings[index].mustAsk = true
-            if meetings[index].offer != .declined { meetings[index].offer = .made }
+            if automatic ? isForAuto(meetings[index]) : meetings[index].offer != .declined {
+                meetings[index].offer = .made
+            }
         }
     }
 
@@ -433,7 +445,7 @@ final class MeetingPromptCoordinator: ObservableObject {
         switch prompt.kind {
         case .start:
             guard userIsHere else { return }
-            startRecording(prompt)
+            startRecording(prompt, clicked: clicked)
             if card.recordNextTime { settings.setMode(.auto, forBundleID: prompt.app.bundleID) }
         case .stop:
             if let url = prompt.recordingURL { stopRecording(url, automatic: !clicked) }
@@ -449,7 +461,9 @@ final class MeetingPromptCoordinator: ObservableObject {
         guard let prompt = card?.prompt, prompt.id == id else { return }
         switch prompt.kind {
         case .start: updateMeeting(prompt.app) { $0.offer = .declined }
-        case .stop: automaticRecording = nil
+        case .stop:
+            automaticRecording = nil
+            noteRecording()
         }
         hidePanel()
         offerNextMeeting()
@@ -462,7 +476,7 @@ final class MeetingPromptCoordinator: ObservableObject {
         settings.setMode(.off, forBundleID: prompt.app.bundleID)
     }
 
-    private func startRecording(_ prompt: MeetingPrompt) {
+    private func startRecording(_ prompt: MeetingPrompt, clicked: Bool) {
         // The user was faster, through the Record button or the menu bar.
         guard pendingStart == nil, actions.meetingRecordingURL == nil, !actions.isStartingRecording,
               let meeting = meetings.first(where: { $0.app == prompt.app }) else { return }
@@ -475,7 +489,7 @@ final class MeetingPromptCoordinator: ObservableObject {
         let cancellation = CaptureStartCancellation(screenIsLocked: screenIsLocked)
         pendingStart = Start(appID: prompt.app.bundleID, automatic: prompt.automatic, cancellation: cancellation)
         Task {
-            let url = await actions.startMeetingRecording(cancellation: cancellation, automatic: prompt.automatic)
+            let url = await actions.startMeetingRecording(cancellation: cancellation, automatic: !clicked)
             pendingStart = nil
             // A recording the user asked for is theirs to stop as well, and
             // when it fails Mila says why in its window.
