@@ -1451,15 +1451,25 @@ final class TranscriptionService: ObservableObject {
     ///
     /// `timeout` bounds the pass, in seconds; past it the live speakers are
     /// kept, as for any other failure.
-    func rediarizeSegments(wavURL: URL, segments: [TranscriptSegment], recordingID: UUID? = nil,
-                           timeout: TimeInterval? = nil) async -> [TranscriptSegment]? {
+    ///
+    /// `diarize` is replaced in tests, which can't run pyannote.
+    func rediarizeSegments(
+        wavURL: URL, segments: [TranscriptSegment], recordingID: UUID? = nil,
+        timeout: TimeInterval? = nil,
+        diarize: @escaping @Sendable (URL, String, TimeInterval?) async throws -> [SpeakerTurn]
+            = { try await SpeakerDiarizer.diarize(wavURL: $0, pythonPath: $1, timeout: $2) }
+    ) async -> [TranscriptSegment]? {
         guard !cancellation.isStopped, diarizationSettings.isConfigured, !segments.isEmpty else { return nil }
         diarizingRecordingID = recordingID
         defer { diarizingRecordingID = nil }
         do {
-            let turns = try await SpeakerDiarizer.diarize(wavURL: wavURL,
-                                                          pythonPath: diarizationSettings.pythonPath,
-                                                          timeout: timeout)
+            // Quitting ends the process: a stuck one left behind would still
+            // hold the GPU at the next launch.
+            let turns = try await Self.withPolledCancellation(
+                isCancelled: { [cancellation] in cancellation.isStopped }
+            ) { [pythonPath = diarizationSettings.pythonPath] in
+                try await diarize(wavURL, pythonPath, timeout)
+            }
             guard !cancellation.isStopped, !turns.isEmpty else { return nil }
             var enriched = segments
             for i in enriched.indices {
@@ -2266,6 +2276,7 @@ final class TranscriptionService: ObservableObject {
                 if !enrichedSegments.isEmpty {
                     clearedSpeakerNames = $0.speakerNames
                     $0.speakerNames = working.speakerNames
+                    $0.awaitsSpeakerPass = false
                     // Pending name suggestions are keyed by the same old IDs
                     // and would now point at a different voice. Unlike the
                     // names they fold nothing into a profile, so they are

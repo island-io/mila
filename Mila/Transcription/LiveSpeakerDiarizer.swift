@@ -192,9 +192,12 @@ final class LiveSpeakerDiarizer: ObservableObject {
     /// its replacement was still loading, so some utterances have no label and
     /// the offline speaker pass must run. Cleared by `reset()`.
     private(set) var didTimeOut = false
-    /// True from giving up on a daemon until another one is ready. The next
-    /// recording may have started meanwhile, and its audio so far is replayed
-    /// at once: without a daemon ready, its opening would stay unlabelled.
+    /// The daemon was given up on since the last `reset()`.
+    private var daemonWasAbandoned = false
+    /// This recording follows one whose daemon was given up on, and its own is
+    /// not ready yet. It may have started while the other one was stopping, and
+    /// then its audio so far is replayed at once: with no daemon ready, its
+    /// opening would stay unlabelled.
     private var isReplacingDaemon = false
     /// Tail of the chained background-diarize tasks. Each `submit(...)`
     /// chains a new Task that awaits the previous one before running
@@ -367,7 +370,7 @@ final class LiveSpeakerDiarizer: ObservableObject {
     /// recording still happens.
     private func abandonDaemon(reason: String) {
         didTimeOut = true
-        isReplacingDaemon = true
+        daemonWasAbandoned = true
         lastError = "Diar daemon: \(reason)"
         diarLog.error("abandoning the daemon: \(reason, privacy: .public)")
         shutDownDaemon()
@@ -421,6 +424,8 @@ final class LiveSpeakerDiarizer: ObservableObject {
         pool.removeAll()
         intervals.removeAll()
         didTimeOut = false
+        isReplacingDaemon = daemonWasAbandoned
+        daemonWasAbandoned = false
     }
 
     /// Pre-populate the pool with known speaker voice profiles so

@@ -71,45 +71,40 @@ enum SpeakerNameRemapper {
         }
     }
 
-    /// Take back what the pass must not undo: the speaker of every line in
-    /// `corrected` (indices the user changed by hand), and every name. A line
-    /// keeps its old speaker under the ID that speaker was carried to. One that
-    /// was not carried gets an ID nothing else uses, added to `newToOld` so
-    /// that its name and voice observation move with it like any other pair.
+    /// `current` with a speaker on the lines that have none, taken from
+    /// `labelled`, what the offline pass made of the same recording. For a
+    /// timed-out live diarizer.
     ///
-    /// For a timed-out live diarizer only. The pass then runs for every
-    /// recording and can take minutes, so the user is likely to be working on
-    /// the speakers meanwhile. A name that was not carried stays on the lines
-    /// it was on and is not spread over the rest of the new speaker's, for the
-    /// reason above.
-    static func keepingUserEdits(names: [String: String],
-                                 corrected: Set<Int>,
-                                 from old: [TranscriptSegment],
-                                 to new: [TranscriptSegment],
-                                 newToOld: [String: String]) -> (segments: [TranscriptSegment], newToOld: [String: String]) {
-        var segments = new
-        var mapping = newToOld
-        func newID(for oldID: String) -> String {
-            if let id = mapping.first(where: { $0.value == oldID })?.key { return id }
-            let used = Set(segments.compactMap(\.speaker)).union(mapping.keys)
-            var next = 0
-            while used.contains(String(format: "SPEAKER_%02d", next)) { next += 1 }
-            let id = String(format: "SPEAKER_%02d", next)
-            mapping[id] = oldID
-            return id
+    /// A line that has a speaker keeps it, whatever the pass says. The pass
+    /// can take many minutes, and meanwhile the user may correct, merge and
+    /// name speakers: with no ID ever changing, nothing of that can be undone,
+    /// and no name or voice observation has to move.
+    ///
+    /// Lines are matched by ID, because "Retry missing parts" can add some
+    /// meanwhile. A speaker the pass can't match to one that is there gets an
+    /// ID used neither by a line nor in `reserved`.
+    static func fillingIn(_ current: [TranscriptSegment],
+                          from labelled: [TranscriptSegment],
+                          reserved: Set<String>) -> [TranscriptSegment] {
+        let found = Dictionary(labelled.map { ($0.id, $0.speaker) }, uniquingKeysWith: { first, _ in first })
+        var passLines = current
+        for i in passLines.indices { passLines[i].speaker = found[passLines[i].id] ?? nil }
+
+        var ids = dominantOldIDsFromPartialLabels(from: current, to: passLines)
+        var used = reserved.union(current.compactMap(\.speaker))
+        var filled = current
+        for i in filled.indices where filled[i].speaker == nil {
+            guard let passID = passLines[i].speaker else { continue }
+            if ids[passID] == nil {
+                var next = 0
+                while used.contains(String(format: "SPEAKER_%02d", next)) { next += 1 }
+                let id = String(format: "SPEAKER_%02d", next)
+                used.insert(id)
+                ids[passID] = id
+            }
+            filled[i].speaker = ids[passID]
         }
-        let carried = remap(names: names, dominantOldIDs: newToOld)
-        for (oldID, name) in names.sorted(by: { $0.key < $1.key }) where !newToOld.values.contains(oldID) {
-            let lines = old.indices.filter { old[$0].speaker == oldID }
-            // Merged into a speaker of the same name: nothing is lost.
-            guard lines.contains(where: { new[$0].speaker.flatMap { carried[$0] } != name }) else { continue }
-            let id = newID(for: oldID)
-            for i in lines { segments[i].speaker = id }
-        }
-        for i in corrected.sorted() {
-            if let oldID = old[i].speaker { segments[i].speaker = newID(for: oldID) }
-        }
-        return (segments, mapping)
+        return filled
     }
 
     /// Carry each new speaker ID's name over from the old ID that dominates

@@ -81,16 +81,19 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         try? FileManager.default.removeItem(at: tempRoot)
     }
 
-    private func addRecording(lines: Int = 3) throws -> Recording {
+    /// One line per entry: its live speaker and how many seconds it lasts.
+    private func addRecording(_ lines: [(speaker: String?, seconds: Double)]
+                                  = [("SPEAKER_00", 2), ("SPEAKER_01", 2), (nil, 2)]) throws -> Recording {
         let url = store.recordingsDirectory.appendingPathComponent("call.wav")
         try TestSupport.writeStereo48kSineWav(at: url, durationSeconds: 0.6)
-        let segments = [TranscriptSegment(start: 0, end: 2, text: "one", speaker: "SPEAKER_00"),
-                        TranscriptSegment(start: 2, end: 4, text: "two", speaker: "SPEAKER_01"),
-                        TranscriptSegment(start: 4, end: 6, text: "three", speaker: nil),
-                        TranscriptSegment(start: 6, end: 8, text: "four", speaker: nil)].prefix(lines)
-        let recording = Recording(title: "call", duration: 6, source: .microphone,
+        var end = 0.0
+        let segments = lines.map { line in
+            defer { end += line.seconds }
+            return TranscriptSegment(start: end, end: end + line.seconds, text: "line", speaker: line.speaker)
+        }
+        let recording = Recording(title: "call", duration: end, source: .microphone,
                                   audioFileName: url.lastPathComponent, status: .completed,
-                                  segments: Array(segments), fullText: "one two three")
+                                  segments: segments, fullText: "one two three")
         store.add(recording)
         return recording
     }
@@ -149,7 +152,7 @@ final class FinalizeSpeakerPassTests: XCTestCase {
 
     /// One corrected line must not cost all the others their label.
     func test_the_pass_still_labels_the_lines_nobody_corrected() async throws {
-        let recording = try addRecording(lines: 4)
+        let recording = try addRecording([("SPEAKER_00", 2), ("SPEAKER_01", 3), (nil, 1), (nil, 2)])
         controller.speakerPassForTesting = { [self] in
             store.reassignSegmentSpeaker(segmentID: $0.segments[2].id, toSpeaker: "SPEAKER_00",
                                          recordingID: $0.id)
@@ -160,6 +163,39 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         await controller.awaitFinalizeTails()
 
         XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", "SPEAKER_01", "SPEAKER_00", "SPEAKER_01"])
+    }
+
+    /// The pass hears two people where the user has just said there is one.
+    func test_speakers_merged_during_the_pass_stay_merged() async throws {
+        let recording = try addRecording([("SPEAKER_00", 2), ("SPEAKER_01", 4), (nil, 2)])
+        store.setSpeakerName("Alice", forSpeaker: "SPEAKER_00", recordingID: recording.id)
+        controller.speakerPassForTesting = { [self] in
+            store.mergeSpeakers(from: "SPEAKER_01", into: "SPEAKER_00", recordingID: $0.id)
+            return labelled($0, ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
+        }
+
+        controller.finalizeTail(for: recording, liveTranscriptIsAuthoritative: true, liveDiarizerTimedOut: true)
+        await controller.awaitFinalizeTails()
+
+        let row = try XCTUnwrap(store.recordings.first { $0.id == recording.id })
+        XCTAssertEqual(row.segments.prefix(2).map { $0.speaker.flatMap { row.speakerNames[$0] } }, ["Alice", "Alice"])
+        XCTAssertNotNil(row.segments[2].speaker, "the missing label came in")
+    }
+
+    /// "Retry missing parts" adds lines to the transcript, also during the pass.
+    func test_lines_added_during_the_pass_do_not_cost_the_others_their_labels() async throws {
+        let recording = try addRecording()
+        controller.speakerPassForTesting = { [self] in
+            var row = $0
+            row.segments.insert(TranscriptSegment(start: 1.9, end: 2, text: "recovered"), at: 1)
+            store.update(row)
+            return labelled($0, ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
+        }
+
+        controller.finalizeTail(for: recording, liveTranscriptIsAuthoritative: true, liveDiarizerTimedOut: true)
+        await controller.awaitFinalizeTails()
+
+        XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", nil, "SPEAKER_01", "SPEAKER_01"])
     }
 
     /// Nothing in Recently Deleted goes to an LLM, including one deleted while
@@ -400,18 +436,16 @@ final class FinalizeSpeakerPassTests: XCTestCase {
             passes += 1
             return labelled($0, ["SPEAKER_01", "SPEAKER_00", "SPEAKER_00"])
         }
-        await controller.resumeSpeakerPasses()
-        XCTAssertEqual(speakers(id), ["SPEAKER_01", "SPEAKER_00", "SPEAKER_00"])
-        XCTAssertEqual(store.recordings.first?.speakerNames, ["SPEAKER_01": "Alice"])
+        await controller.resumeSpeakerPasses(after: .init(ok: true))
+        XCTAssertEqual(speakers(id), ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"], "whatever the pass numbers them")
+        XCTAssertEqual(store.recordings.first?.speakerNames, ["SPEAKER_00": "Alice"])
 
         try launchApp()
         controller.speakerPassForTesting = { _ in passes += 1; return nil }
-        await controller.resumeSpeakerPasses()
+        await controller.resumeSpeakerPasses(after: .init(ok: true))
         XCTAssertEqual(passes, 1, "done once is done")
     }
 
-    /// What the user corrected before quitting isn't known any more, so the
-    /// labels there are must all be kept.
     func test_a_pass_run_after_a_relaunch_changes_no_label_and_a_failed_one_is_not_repeated() async throws {
         for passSucceeds in [true, false] {
             var recording = try addRecording()
@@ -421,12 +455,78 @@ final class FinalizeSpeakerPassTests: XCTestCase {
                 passSucceeds ? labelled($0, ["SPEAKER_00", "SPEAKER_00", "SPEAKER_00"]) : nil
             }
 
-            await controller.resumeSpeakerPasses()
+            await controller.resumeSpeakerPasses(after: .init(ok: true))
 
             let row = try XCTUnwrap(store.recordings.first { $0.id == recording.id })
             XCTAssertEqual(row.segments.map(\.speaker),
                            ["SPEAKER_00", "SPEAKER_01", passSucceeds ? "SPEAKER_00" : nil])
             XCTAssertFalse(row.awaitsSpeakerPass)
         }
+    }
+
+    /// A pass started on a broken speaker runtime fails, and a failed one is
+    /// not repeated: it has to wait until the launch check has repaired it.
+    func test_an_owed_pass_waits_until_speaker_detection_works() async throws {
+        var recording = try addRecording()
+        recording.awaitsSpeakerPass = true
+        store.update(recording)
+        var works = false
+        controller.speakerPassForTesting = { [self] in
+            works ? labelled($0, ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"]) : nil
+        }
+
+        await controller.resumeSpeakerPasses(after: .init(ok: false, error: "no torch"))
+        works = true
+        await controller.resumeSpeakerPasses(after: .init(ok: true))
+
+        XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
+    }
+
+    /// A failed re-transcription puts the old transcript back, and that one
+    /// still has lines without a speaker.
+    func test_a_failed_retranscription_leaves_the_pass_owed() async throws {
+        var recording = try addRecording()
+        recording.awaitsSpeakerPass = true
+        store.update(recording)
+
+        var rerun = try XCTUnwrap(store.prepareForRetranscription(id: recording.id))
+        rerun.settleFailedPass(reason: "server unreachable")
+        store.update(rerun)
+
+        let row = try XCTUnwrap(store.recordings.first { $0.id == recording.id })
+        XCTAssertEqual(row.status, .completed)
+        XCTAssertTrue(row.awaitsSpeakerPass)
+    }
+
+    /// Only a recording that will get its pass at the next launch may go
+    /// without subtitles until then.
+    func test_quitting_during_an_ordinary_pass_still_writes_the_subtitles() async throws {
+        let recording = try addRecording((0..<4).map { ("SPEAKER_0\($0)", 2) })
+        controller.speakerPassForTesting = { [self] _ in
+            await transcription.shutdown()
+            return nil
+        }
+
+        controller.finalizeTail(for: recording, liveTranscriptIsAuthoritative: true)
+        await controller.awaitFinalizeTails()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: srtURL.path))
+    }
+
+    /// Left running, a stuck one would still hold the GPU when the next launch
+    /// starts another.
+    func test_quitting_ends_the_speaker_process() async throws {
+        let recording = try addRecording()
+        let pass = Task {
+            await transcription.rediarizeSegments(
+                wavURL: store.audioURL(for: recording), segments: recording.segments, recordingID: recording.id,
+                diarize: { _, _, _ in try await Task.sleep(for: .seconds(8)); return [] })
+        }
+        try await waitUntil("the pass runs") { transcription.diarizingRecordingID == recording.id }
+
+        let quit = Date()
+        await transcription.shutdown()
+        _ = await pass.value
+        XCTAssertLessThan(Date().timeIntervalSince(quit), 4)
     }
 }

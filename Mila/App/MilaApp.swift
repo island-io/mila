@@ -1113,7 +1113,10 @@ struct MilaApp: App {
                 .onChange(of: needsWarmLocalModel, initial: true) { _, _ in
                     syncLocalModelRetention()
                 }
-                .task { await diarizationSettings.runHealthCheck() }
+                .task {
+                    await diarizationSettings.runHealthCheck()
+                    await actions.resumeSpeakerPasses(after: diarizationSettings.healthCheckResult)
+                }
                 .task { await diarizationSettings.runStartupCheckDepsIfNeeded() }
                 .task { await diarizationSettings.startAutoBootstrapIfNeeded() }
                 .onAppear { wireDelegate() }
@@ -2368,7 +2371,6 @@ struct MilaApp: App {
     ///      `.pending` are enqueued for transcription so the user
     ///      gets a usable transcript on the next launch without
     ///      having to do anything.
-    /// It also restarts the speaker passes that quitting cut short (#491).
     /// The silent-/short-audio rejection inside TranscriptionService
     /// no longer pops a modal alert; the recording is just marked
     /// `.failed` in the list so empty orphans don't nag the user at
@@ -2446,7 +2448,6 @@ struct MilaApp: App {
         // one (e.g. a mid-retranscribe of an empty-transcript recording that
         // crashed) just because the recovered rerun comes back short + empty.
         toEnqueue.forEach { transcription.enqueue($0, isRetranscription: true) }
-        Task { await actions.resumeSpeakerPasses() }
 
         // 2. Auto-enqueue recovered orphans.
         let ids = store.consumePendingRecoveryIDs()

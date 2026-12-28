@@ -556,20 +556,21 @@ final class SpeakerCorrectionActionsTests: XCTestCase {
                                      segment("SPEAKER_00", 4, "mm-hm"),
                                      segment(nil, 6, "four"),
                                      segment(nil, 8, "five")],
-                          snapshotEntries: [("SPEAKER_00", voice, 1)])
+                          snapshotEntries: [("SPEAKER_00", voice, 1), ("SPEAKER_01", [0, 1, 0, 0], 1)])
         w.store.setSpeakerName("Alice", forSpeaker: "SPEAKER_00", recordingID: w.recordingID)
 
         let controller = makeController(for: w)
-        let before = row(w).segments
-        controller.applyRediarizedSpeakers(
-            rekeyed(before, to: ["SPEAKER_01", "SPEAKER_01", "SPEAKER_00", "SPEAKER_00", "SPEAKER_00"]),
-            replacing: before,
-            recordingID: w.recordingID,
-            liveLabelsArePartial: true)
+        controller.fillInSpeakers(
+            from: rekeyed(row(w).segments,
+                          to: ["SPEAKER_01", "SPEAKER_01", "SPEAKER_00", "SPEAKER_00", "SPEAKER_00"]),
+            recordingID: w.recordingID)
 
-        XCTAssertEqual(row(w).speakerNames, ["SPEAKER_01": "Alice"])
-        XCTAssertNotNil(w.snapshots.observation(forSpeaker: "SPEAKER_01", in: w.recordingID))
-        XCTAssertNil(w.snapshots.observation(forSpeaker: "SPEAKER_00", in: w.recordingID))
+        XCTAssertEqual(row(w).segments.map(\.speaker),
+                       ["SPEAKER_00", "SPEAKER_00", "SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
+        XCTAssertEqual(row(w).speakerNames, ["SPEAKER_00": "Alice"])
+        XCTAssertNotNil(w.snapshots.observation(forSpeaker: "SPEAKER_00", in: w.recordingID))
+        XCTAssertNil(w.snapshots.observation(forSpeaker: "SPEAKER_01", in: w.recordingID),
+                     "that voice was somebody without a line, not Bob")
         XCTAssertEqual(w.profiles.profile(named: "Alice")?.sampleCount, 1)
     }
 

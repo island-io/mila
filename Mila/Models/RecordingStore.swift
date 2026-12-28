@@ -791,8 +791,6 @@ final class RecordingStore: ObservableObject {
         // …or retrying the one that failed: its reason no longer describes
         // the row (#376).
         recordings[idx].transcriptionFailureReason = nil
-        // This run labels every line itself.
-        recordings[idx].awaitsSpeakerPass = false
         persist()
         return recordings[idx]
     }
