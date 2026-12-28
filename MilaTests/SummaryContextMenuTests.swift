@@ -255,8 +255,13 @@ final class SummaryContextMenuTests: XCTestCase {
     @discardableResult
     private func select(_ range: NSRange, in window: NSWindow, at point: NSPoint) throws -> NSView {
         let hit = try XCTUnwrap(hitView(in: window, at: point, .leftMouseDown).view)
-        XCTAssertTrue(window.makeFirstResponder(hit))
-        // Not always the hit view: a text field hands over to the field editor.
+        // Up to macOS 26 the text is a text field, and the window's field
+        // editor holds the selection for it.
+        if let field = hit as? NSTextField {
+            field.selectText(nil)
+        } else {
+            XCTAssertTrue(window.makeFirstResponder(hit))
+        }
         let text = try XCTUnwrap(window.firstResponder as? NSView)
         text.setAccessibilitySelectedTextRange(range)
         return text

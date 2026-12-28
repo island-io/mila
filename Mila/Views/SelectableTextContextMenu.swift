@@ -50,19 +50,30 @@ private struct SecondaryClickLayer: NSViewRepresentable {
             }
         }
 
-        /// AppKit asks this view for a menu first and then the views above it,
-        /// where SwiftUI's menu is. SwiftUI doesn't know what is selected, so
-        /// the entry for the selection is added here, to the menu SwiftUI
-        /// builds anew for each click.
+        override func rightMouseDown(with event: NSEvent) { openMenu(for: event) }
+        /// Only a control-click gets here, see `hitTest`.
+        override func mouseDown(with event: NSEvent) { openMenu(for: event) }
+
+        /// Opens SwiftUI's menu from here rather than passing the click on to
+        /// SwiftUI: up to macOS 26 SwiftUI hands it to the text after all.
+        private func openMenu(for event: NSEvent) {
+            guard let menu = menu(for: event) else { return }
+            NSMenu.popUpContextMenu(menu, with: event, for: self)
+        }
+
+        /// SwiftUI's menu, which belongs to a view above this one. SwiftUI
+        /// doesn't know what is selected, so the entry for the selection is
+        /// added here. The menu is built anew for each click.
         override func menu(for event: NSEvent) -> NSMenu? {
-            guard let text = textWithSelection else { return super.menu(for: event) }
             var ancestor = superview
             while let view = ancestor {
                 if let menu = view.menu(for: event) {
-                    let copy = NSMenuItem(title: "Copy selected text",
-                                          action: #selector(NSText.copy(_:)), keyEquivalent: "")
-                    copy.target = text
-                    menu.insertItem(copy, at: 0)
+                    if let text = textWithSelection {
+                        let copy = NSMenuItem(title: "Copy selected text",
+                                              action: #selector(NSText.copy(_:)), keyEquivalent: "")
+                        copy.target = text
+                        menu.insertItem(copy, at: 0)
+                    }
                     return menu
                 }
                 ancestor = view.superview
