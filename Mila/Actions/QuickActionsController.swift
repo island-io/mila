@@ -894,7 +894,7 @@ final class QuickActionsController: ObservableObject {
             try await session.start(source: source, outputURL: url,
                                     cancellation: startCancellation) {
                 // The live transcription reads it when it sees `.recording`.
-                if let language = language() { languageSettings.current = language }
+                if let language = language(), startCancellation?.isCancelled != true { languageSettings.current = language }
             }
             // Sleep or lock arrived during the bring-up, too late for the
             // `startCancellation` check before capture opened: capture is up

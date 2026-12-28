@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Combine
+import os
 import XCTest
 import TranscriptionCore
 @testable import Mila
@@ -718,6 +719,21 @@ final class MeetingPromptLanguageTranscriptionTests: XCTestCase {
             XCTAssertEqual(language.current, fails ? .hebrew : .english)
             if !fails { await controller.stopRecording(); await controller.awaitFinalizeTails() }
         }
+    }
+
+    /// The screen locks when capture is already up, so the recording is thrown
+    /// away. The language is asked for at exactly that point.
+    func test_a_lock_when_capture_is_up_changes_no_language() async throws {
+        let (controller, _) = makeController()
+        let locked = OSAllocatedUnfairLock(initialState: false)
+        let url = await controller.startMeetingRecording(
+            language: { locked.withLock { $0 = true }; return .english },
+            cancellation: CaptureStartCancellation(screenIsLocked: { locked.withLock { $0 } }),
+            automatic: false)
+        XCTAssertTrue(locked.withLock { $0 }, "capture never came up")
+        XCTAssertNil(url)
+        XCTAssertFalse(controller.isRecording)
+        XCTAssertEqual(controller.languageSettings.current, .hebrew)
     }
 
     /// The user picks English in the prompt, changes their mind while the
