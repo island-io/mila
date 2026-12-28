@@ -52,6 +52,82 @@ enum SpeakerNameRemapper {
         return dominant
     }
 
+    /// `dominantOldIDs` for a transcript whose live labels stop part-way (the
+    /// live diarizer timed out): a pair is kept only if it is the best match
+    /// both ways, i.e. the new ID also holds most of the old ID's labelled
+    /// time.
+    ///
+    /// With labels on every line, someone who spoke for an hour is outvoted by
+    /// their own old ID. With labels on the first minutes only, one stray
+    /// short line attached to the wrong live speaker can be the sole vote for
+    /// an offline speaker, and would put that name on all of their lines. A
+    /// missing name can be typed in; a wrong one goes unnoticed.
+    static func dominantOldIDsFromPartialLabels(from old: [TranscriptSegment],
+                                                to new: [TranscriptSegment]) -> [String: String] {
+        // The same vote with the sides swapped: each old ID's best new ID.
+        let bestNewID = dominantOldIDs(from: new, to: old)
+        return dominantOldIDs(from: old, to: new).filter { newID, oldID in
+            bestNewID[oldID] == newID
+        }
+    }
+
+    /// `current` with a speaker on the lines that have none, taken from
+    /// `labelled`, what the offline pass made of the same recording. For a
+    /// timed-out live diarizer.
+    ///
+    /// A line that has a speaker keeps it, whatever the pass says. The pass
+    /// can take many minutes, and meanwhile the user may correct, merge and
+    /// name speakers: with no ID ever changing, nothing of that can be undone,
+    /// and no name or voice observation has to move.
+    ///
+    /// A speaker the pass can't match to one that is there gets an ID used
+    /// neither by a line nor in `reserved`.
+    static func fillingIn(_ current: [TranscriptSegment],
+                          from labelled: [TranscriptSegment],
+                          reserved: Set<String>) -> [TranscriptSegment] {
+        let passLines = relabelled(current, from: labelled)
+        var ids = dominantOldIDsFromPartialLabels(from: current, to: passLines)
+        var used = reserved.union(current.compactMap(\.speaker))
+        var filled = current
+        for i in filled.indices where filled[i].speaker == nil {
+            guard let passID = passLines[i].speaker else { continue }
+            if ids[passID] == nil {
+                var next = 0
+                while used.contains(String(format: "SPEAKER_%02d", next)) { next += 1 }
+                let id = String(format: "SPEAKER_%02d", next)
+                used.insert(id)
+                ids[passID] = id
+            }
+            filled[i].speaker = ids[passID]
+        }
+        return filled
+    }
+
+    /// `current` with the speakers `labelled` has for the same lines. Matched
+    /// by ID, because "Retry missing parts" can add lines during the pass.
+    /// Those have no speaker.
+    static func relabelled(_ current: [TranscriptSegment],
+                           from labelled: [TranscriptSegment]) -> [TranscriptSegment] {
+        let found = Dictionary(labelled.map { ($0.id, $0.speaker) }, uniquingKeysWith: { first, _ in first })
+        var lines = current
+        for i in lines.indices { lines[i].speaker = found[lines[i].id] ?? nil }
+        return lines
+    }
+
+    /// `relabelled`, what the pass made of `current`, with a speaker on every
+    /// line that had one. The pass can hear nobody in a short line the live
+    /// diarizer did label. Such a line goes with its live speaker's other
+    /// lines, or, when there are none, keeps a speaker of its own.
+    static func keepingLabels(of current: [TranscriptSegment],
+                              in relabelled: [TranscriptSegment]) -> [TranscriptSegment] {
+        let passIDs = dominantOldIDs(from: relabelled, to: current)
+        var lines = relabelled
+        for i in lines.indices where lines[i].speaker == nil {
+            lines[i].speaker = current[i].speaker.flatMap { passIDs[$0] }
+        }
+        return fillingIn(lines, from: current, reserved: [])
+    }
+
     /// Carry each new speaker ID's name over from the old ID that dominates
     /// it.
     static func remap(names: [String: String],

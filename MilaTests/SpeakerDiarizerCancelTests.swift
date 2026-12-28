@@ -54,5 +54,19 @@ final class SpeakerDiarizerCancelTests: XCTestCase {
         XCTAssertEqual(String(data: result.stdout, encoding: .utf8), "OUT")
         XCTAssertEqual(String(data: result.stderr, encoding: .utf8), "ERR")
         XCTAssertEqual(result.exitCode, 3)
+        XCTAssertFalse(result.timedOut)
+    }
+
+    /// The offline pass after a live-diarizer hang runs with a limit, because
+    /// nothing cancels the finalize tail that waits for it.
+    func test_runPython_stops_a_child_that_outlives_the_timeout() async throws {
+        let start = Date()
+        let result = try await SpeakerDiarizer.runPython(
+            path: "/bin/sh",
+            arguments: ["-c", "sleep 30"],
+            timeout: 0.5
+        )
+        XCTAssertTrue(result.timedOut)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10.0)
     }
 }

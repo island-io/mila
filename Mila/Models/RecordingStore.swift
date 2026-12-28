@@ -379,7 +379,9 @@ final class RecordingStore: ObservableObject {
         // is still being read by the transcription queue (whisper +
         // diarizer subprocess) — transcoding + deleting its WAV mid-flight
         // would break those reads.
-        guard rec.status == .completed else { return }
+        // The speaker pass after Stop also reads the WAV. It compresses the
+        // recording itself once it is done.
+        guard rec.status == .completed, !(isTranscriptEditBlocked?(id) ?? false) else { return }
         let src = audioURL(for: rec)
         guard src.pathExtension.lowercased() == "wav",
               FileManager.default.fileExists(atPath: src.path) else { return }
