@@ -1445,13 +1445,18 @@ final class TranscriptionService: ObservableObject {
     /// speakers…" status (via `diarizingRecordingID`) for exactly the
     /// recording being re-diarized — the transcript text is already final
     /// here, so calling this "Transcribing" would mislead.
-    func rediarizeSegments(wavURL: URL, segments: [TranscriptSegment], recordingID: UUID? = nil) async -> [TranscriptSegment]? {
+    ///
+    /// `timeout` bounds the pass, in seconds; past it the live speakers are
+    /// kept, as for any other failure.
+    func rediarizeSegments(wavURL: URL, segments: [TranscriptSegment], recordingID: UUID? = nil,
+                           timeout: TimeInterval? = nil) async -> [TranscriptSegment]? {
         guard !cancellation.isStopped, diarizationSettings.isConfigured, !segments.isEmpty else { return nil }
         diarizingRecordingID = recordingID
         defer { diarizingRecordingID = nil }
         do {
             let turns = try await SpeakerDiarizer.diarize(wavURL: wavURL,
-                                                          pythonPath: diarizationSettings.pythonPath)
+                                                          pythonPath: diarizationSettings.pythonPath,
+                                                          timeout: timeout)
             guard !cancellation.isStopped, !turns.isEmpty else { return nil }
             var enriched = segments
             for i in enriched.indices {

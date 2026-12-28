@@ -39,6 +39,8 @@ enum SpeakerDiarizer {
         /// ran, so it is not a "diarization failed", and the message is built
         /// from version numbers alone, so it is safe to log as is.
         case unsupportedPython(String)
+        /// The pass ran past the caller's time limit and was terminated.
+        case diarizationTimedOut(seconds: Int)
 
         var errorDescription: String? {
             switch self {
@@ -48,6 +50,8 @@ enum SpeakerDiarizer {
                 return "Speaker diarization failed: \(msg)"
             case .unsupportedPython(let msg):
                 return msg
+            case .diarizationTimedOut(let seconds):
+                return "Speaker diarization did not finish within \(seconds) seconds."
             }
         }
 
@@ -69,7 +73,7 @@ enum SpeakerDiarizer {
         /// it is the entire diagnostic.
         var logDescription: String {
             switch self {
-            case .pythonNotFound, .unsupportedPython:
+            case .pythonNotFound, .unsupportedPython, .diarizationTimedOut:
                 return errorDescription ?? "\(self)"
             case .diarizationFailed(let msg):
                 return "Speaker diarization failed (\(msg.utf8.count)B of subprocess output withheld)"
@@ -108,6 +112,8 @@ enum SpeakerDiarizer {
         let stdout: Data
         let stderr: Data
         let exitCode: Int32
+        /// The child outlived `timeout` and was terminated.
+        let timedOut: Bool
     }
 
     /// Internal (not private) so tests can exercise the cancellation path
@@ -115,7 +121,8 @@ enum SpeakerDiarizer {
     static func runPython(
         path: String,
         arguments: [String],
-        environment: [String: String]? = nil
+        environment: [String: String]? = nil,
+        timeout: TimeInterval? = nil
     ) async throws -> PythonResult {
         guard FileManager.default.fileExists(atPath: path) else {
             throw Error.pythonNotFound(path)
@@ -124,15 +131,17 @@ enum SpeakerDiarizer {
         // Waited on without parking cooperative-pool threads, and a Task
         // cancel terminates the child (a cancelled transcription must not
         // leave a pyannote pass burning CPU for minutes on a recording that
-        // may already be deleted) — see `SubprocessRunner`. No timeout: a
-        // diarization pass over a long recording is legitimately long.
+        // may already be deleted) — see `SubprocessRunner`. No timeout by
+        // default: a diarization pass over a long recording is legitimately
+        // long. A caller nothing can cancel passes one.
         do {
             let result = try await SubprocessRunner.run(
                 executable: URL(fileURLWithPath: path),
                 arguments: arguments,
-                environment: environment)
+                environment: environment,
+                timeout: timeout)
             return PythonResult(stdout: result.stdout, stderr: result.stderr,
-                                exitCode: result.exitCode)
+                                exitCode: result.exitCode, timedOut: result.timedOut)
         } catch SubprocessRunner.Failure.launchFailed(let underlying) {
             throw underlying
         }
@@ -247,7 +256,8 @@ enum SpeakerDiarizer {
         return output
     }
 
-    static func diarize(wavURL: URL, pythonPath: String) async throws -> [SpeakerTurn] {
+    static func diarize(wavURL: URL, pythonPath: String,
+                        timeout: TimeInterval? = nil) async throws -> [SpeakerTurn] {
         guard let modelsPath = bundledModelsPath else {
             throw Error.diarizationFailed("Bundled diarization models not found in app")
         }
@@ -330,8 +340,10 @@ enum SpeakerDiarizer {
         let result = try await runPython(
             path: resolvedPython,
             arguments: ["-c", script, pythonInputURL.path, modelsPath],
-            environment: extraEnv
+            environment: extraEnv,
+            timeout: timeout
         )
+        if result.timedOut { throw Error.diarizationTimedOut(seconds: Int(timeout ?? 0)) }
         guard result.exitCode == 0 else {
             let errMsg = String(data: result.stderr, encoding: .utf8) ?? "exit code \(result.exitCode)"
             throw Error.diarizationFailed(errMsg)

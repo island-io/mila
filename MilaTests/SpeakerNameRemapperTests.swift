@@ -175,4 +175,38 @@ final class SpeakerNameRemapperTests: XCTestCase {
                                              from: old, to: new).isEmpty,
             "nothing changed hands, so nothing may be subtracted")
     }
+
+    // MARK: - Partial live labels (the live diarizer timed out)
+
+    /// The live pass split Alice in two and gave Bob's one short line to the
+    /// half that carries her name. The other half wins Alice's new id, which
+    /// must not leave her name free to land on Bob.
+    func test_partial_labels_do_not_hand_a_split_speakers_name_to_someone_else() {
+        let old = [seg(0, 5, "SPEAKER_00"), seg(5, 11, "SPEAKER_02"), seg(11, 12, "SPEAKER_00"),
+                   seg(12, 40, nil)]
+        let new = rekeyed(old, to: ["SPEAKER_00", "SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
+
+        XCTAssertEqual(SpeakerNameRemapper.dominantOldIDsFromPartialLabels(from: old, to: new),
+                       ["SPEAKER_00": "SPEAKER_02"])
+    }
+
+    func test_partial_labels_still_carry_names_that_match_both_ways() {
+        let old = [seg(0, 5, "SPEAKER_00"), seg(5, 9, "SPEAKER_01"), seg(9, 40, nil)]
+        let new = rekeyed(old, to: ["SPEAKER_01", "SPEAKER_00", "SPEAKER_00"])
+
+        XCTAssertEqual(SpeakerNameRemapper.dominantOldIDsFromPartialLabels(from: old, to: new),
+                       ["SPEAKER_01": "SPEAKER_00", "SPEAKER_00": "SPEAKER_01"])
+    }
+
+    /// The same recording as above: every label there is stays, and Bob's
+    /// missing ones get a number nobody has.
+    func test_filling_in_keeps_every_label_and_gives_an_unmatched_speaker_a_new_id() {
+        let old = [seg(0, 5, "SPEAKER_00"), seg(5, 11, "SPEAKER_02"), seg(11, 12, "SPEAKER_00"),
+                   seg(12, 20, nil), seg(20, 40, nil), seg(40, 41, nil)]
+        var new = rekeyed(old, to: ["SPEAKER_00", "SPEAKER_00", "SPEAKER_01", "SPEAKER_01", "SPEAKER_00", "SPEAKER_01"])
+        new[5].speaker = nil
+
+        XCTAssertEqual(SpeakerNameRemapper.fillingIn(old, from: new, reserved: ["SPEAKER_01"]).map(\.speaker),
+                       ["SPEAKER_00", "SPEAKER_02", "SPEAKER_00", "SPEAKER_03", "SPEAKER_02", nil])
+    }
 }
