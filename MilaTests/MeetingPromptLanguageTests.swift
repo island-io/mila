@@ -527,7 +527,7 @@ final class MeetingPromptLanguageTranscriptionTests: XCTestCase {
         coordinator.start()
         detector.meetingStarted.send(MeetingDetector.supportedApps[0])
         let card = try XCTUnwrap(coordinator.card)
-        XCTAssertEqual(card.language, .hebrew)
+        XCTAssertEqual(card.language, controller.languageSettings.current)
         card.language = .english
         coordinator.performPrompt(id: card.prompt.id)
         return coordinator
@@ -596,6 +596,22 @@ final class MeetingPromptLanguageTranscriptionTests: XCTestCase {
             XCTAssertEqual(language.current, fails ? .hebrew : .english)
             if !fails { await controller.stopRecording(); await controller.awaitFinalizeTails() }
         }
+    }
+
+    /// The user picks English in the prompt, changes their mind while the
+    /// microphone is opened, and uses the main window for it.
+    func test_a_change_in_the_main_window_during_the_start_wins() async throws {
+        let (controller, _) = makeController()
+        let language = controller.languageSettings
+        language.current = .english
+        controller.session.mic.bringUpOverride = { await MainActor.run { language.current = .hebrew } }
+        let coordinator = try startInEnglish(controller)
+        defer { coordinator.stop() }
+        let recording = await waitUntil { controller.isRecording }
+        XCTAssertTrue(recording)
+        XCTAssertEqual(language.current, .hebrew)
+        await controller.stopRecording()
+        await controller.awaitFinalizeTails()
     }
 
     func test_the_call_is_transcribed_in_the_picked_language_with_its_model() async throws {

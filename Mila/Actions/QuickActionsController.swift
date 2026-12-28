@@ -856,6 +856,7 @@ final class QuickActionsController: ObservableObject {
         // button always captures the mic so the user can talk on top
         // of whatever's playing.
         let source: RecordingSource = withSystemAudio ? .meeting : .microphone
+        let languageAtClick = languageSettings.current
         // From here on the click is accepted: publish `.starting` BEFORE the
         // first `await`, so the button flips the instant the user lets go of
         // it rather than whenever CoreAudio gets round to finishing (#293).
@@ -886,7 +887,8 @@ final class QuickActionsController: ObservableObject {
             try await session.start(source: source, outputURL: url,
                                     cancellation: startCancellation) {
                 // The live transcription reads it when it sees `.recording`.
-                if let language { languageSettings.current = language }
+                // A change in the main window since the click is newer.
+                if let language, languageSettings.current == languageAtClick { languageSettings.current = language }
             }
             // Sleep or lock arrived during the bring-up, too late for the
             // `startCancellation` check before capture opened: capture is up
