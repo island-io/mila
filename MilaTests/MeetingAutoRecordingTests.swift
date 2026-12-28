@@ -482,6 +482,133 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertEqual(shown?.id, id)
     }
 
+    // MARK: - Auto: two calls at once
+
+    /// A Teams call that begins during Zoom's countdown, both on Auto.
+    private func beginSecondCallDuringCountdown() {
+        setMode(.auto)
+        setMode(.auto, teams)
+        beginCall(zoom)
+        beginCall(zoom, teams)
+        XCTAssertEqual(shown?.app, zoom, "one countdown at a time")
+    }
+
+    /// Bugbot on #497: the detector reports a call once, so a second call that
+    /// began during the first one's countdown was never recorded.
+    func test_a_second_call_gets_its_countdown_when_the_first_one_goes_away() async throws {
+        let ways: [(String, () throws -> Void)] = [
+            ("Cancel", { try self.click(self.coordinator.declinePrompt) }),
+            ("Don't show this", { try self.click(self.coordinator.silenceApp) }),
+            ("Ask", { self.setMode(.ask) }),
+            ("call over", { self.endCalls(leaving: self.teams) })
+        ]
+        for (name, goAway) in ways {
+            recorder = Recorder()
+            detector = MeetingDetector(endConfirmationPolls: 2)
+            makeCoordinator()
+            beginSecondCallDuringCountdown()
+            try goAway()
+            XCTAssertEqual(shown?.app, teams, name)
+            XCTAssertEqual(shown?.automatic, true, name)
+            XCTAssertEqual(coordinator.card?.remaining, 10, "\(name): the full countdown")
+            runOut()
+            await settle()
+            XCTAssertEqual(recorder.starts, 1, name)
+            XCTAssertNotNil(recorder.meetingRecordingURL, name)
+        }
+    }
+
+    func test_cancelling_both_calls_leaves_both_alone() async throws {
+        beginSecondCallDuringCountdown()
+        try click(coordinator.declinePrompt)
+        XCTAssertEqual(shown?.app, teams)
+        try click(coordinator.declinePrompt)
+        XCTAssertNil(shown)
+        beginCall()
+        beginCall(zoom, teams)
+        await settle()
+        XCTAssertNil(shown)
+        XCTAssertEqual(recorder.starts, 0)
+    }
+
+    func test_a_second_call_never_counts_down_while_the_first_is_recorded() async throws {
+        beginSecondCallDuringCountdown()
+        runOut()
+        await settle()
+        XCTAssertNotNil(recorder.meetingRecordingURL)
+        XCTAssertNil(shown)
+        // The recording had both calls in it. Stopping it was a decision.
+        recorder.endRecording()
+        await settle()
+        XCTAssertNil(shown)
+        XCTAssertEqual(recorder.starts, 1)
+    }
+
+    func test_a_second_call_waits_for_a_start_under_way() async throws {
+        for beganDuringCountdown in [true, false] {
+            recorder = Recorder()
+            recorder.delaysStart = true
+            detector = MeetingDetector(endConfirmationPolls: 2)
+            makeCoordinator()
+            setMode(.auto)
+            setMode(.auto, teams)
+            beginCall(zoom)
+            if beganDuringCountdown { beginCall(zoom, teams) }
+            runOut()
+            await settle()
+            XCTAssertTrue(recorder.startIsWaiting)
+            beginCall(zoom, teams)
+            setMode(.ask)
+            await settle()
+            XCTAssertNil(shown, "the first start is still being taken back")
+
+            recorder.finishStart()
+            await settle()
+            XCTAssertEqual(shown?.app, teams)
+            XCTAssertEqual(shown?.automatic, true)
+            XCTAssertNil(recorder.meetingRecordingURL)
+        }
+    }
+
+    func test_a_second_call_gets_its_countdown_after_the_first_failed_to_start() async throws {
+        beginSecondCallDuringCountdown()
+        recorder.failsToStart = true
+        runOut()
+        await settle()
+        XCTAssertEqual(shown?.app, zoom)
+        XCTAssertEqual(shown?.startFailed, true, "the failure is shown first")
+        runOut()
+        XCTAssertEqual(shown?.app, teams)
+        XCTAssertEqual(shown?.automatic, true)
+    }
+
+    /// What ends a countdown ends the wait for one as well.
+    func test_a_waiting_call_is_forgotten_with_everything_that_ends_a_countdown() async throws {
+        let ends: [(String, () async -> Void)] = [
+            ("Ask", { self.setMode(.ask, self.teams); self.setMode(.auto, self.teams) }),
+            ("detection off", { self.settings.enabled = false; self.settings.enabled = true }),
+            ("call over", { self.endCalls(leaving: self.zoom) }),
+            ("screen locked", { await self.setScreenLocked(true); await self.setScreenLocked(false) }),
+            ("the user records", {
+                self.recorder.record("manual")
+                await self.settle()
+                self.recorder.endRecording()
+                await self.settle()
+            })
+        ]
+        for (name, end) in ends {
+            recorder = Recorder()
+            detector = MeetingDetector(endConfirmationPolls: 2)
+            makeCoordinator()
+            beginSecondCallDuringCountdown()
+            await end()
+            if let id = shown?.id { coordinator.declinePrompt(id: id) }
+            await settle()
+            XCTAssertNil(shown, name)
+            XCTAssertEqual(recorder.starts, 0, name)
+        }
+    }
+
     // MARK: - The end of a call
 
     func test_auto_stops_its_own_recording_after_a_countdown() async throws {
