@@ -817,7 +817,7 @@ struct MeetingPromptView: View {
     var recordNextTimeHelp: String {
         var text = "Mila will start recording your next \(app.displayName) meeting by itself, "
             + "after a \(Int(MeetingPromptCard.countdownSeconds))-second countdown you can cancel."
-        if app.isBrowserHosted { text += " This includes other calls in your browser." }
+        if let more = app.alsoCovers { text += " This includes \(more)." }
         return text + " To change it back, go to Settings → Meetings."
     }
 

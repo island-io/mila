@@ -3353,7 +3353,9 @@ struct MeetingsSettingsTab: View {
                     Text("Auto needs macOS 14.4 or later. On this Mac, Mila may ask instead.")
                 }
                 Text("**Off:** Mila ignores this app.")
-                Text("Google Meet also covers other calls in your browser.")
+                ForEach(MeetingDetector.supportedApps, id: \.bundleID) { app in
+                    if let more = app.alsoCovers { Text("\(app.displayName) also covers \(more).") }
+                }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
