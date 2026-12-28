@@ -681,6 +681,34 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
     }
 
+    /// The launch also catches up on missing summaries. One written before the
+    /// speakers are in would stay, so this recording gets it after its pass, or
+    /// right away when there will be none: speaker detection is off or broken.
+    func test_an_owed_pass_comes_before_the_summary() async throws {
+        var asked: [String] = []
+        for works in [true, false] {
+            var recording = try addRecording()
+            recording.awaitsSpeakerPass = true
+            store.update(recording)
+            let summarizer = try summarizeEveryRecording()
+            try XCTUnwrap(controller.liveAISettings).enabled = false
+            controller.speakerPassForTesting = { [self] in
+                asked.append("speakers")
+                return labelled($0, ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
+            }
+
+            summarizer.backfillIfNeeded()
+            await summarizer.awaitInFlight(recording.id)
+            XCTAssertNil(store.recordings.first { $0.id == recording.id }?.summary, "works: \(works)")
+
+            await controller.resumeSpeakerPasses(after: .init(ok: works, error: nil))
+            await summarizer.awaitInFlight(recording.id)
+            XCTAssertEqual(store.recordings.first { $0.id == recording.id }?.summary, "summary", "works: \(works)")
+            store.permanentlyDelete(recording)
+        }
+        XCTAssertEqual(asked, ["speakers"])
+    }
+
     /// "End Conversation Here" replaces the audio file. Asked for just after a
     /// relaunch, it can still be writing when the owed pass is due.
     func test_an_owed_pass_does_not_read_audio_that_is_being_cut() async throws {

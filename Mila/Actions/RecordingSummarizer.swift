@@ -498,6 +498,9 @@ final class RecordingSummarizer: ObservableObject {
         let candidates: [Recording] = store.recordings.filter { rec in
             guard rec.status == .completed else { return false }
             guard !rec.isTrashed else { return false }
+            // Summarized once its speakers are in, see
+            // `QuickActionsController.resumeSpeakerPasses`.
+            guard !rec.awaitsSpeakerPass else { return false }
             let transcript = rec.fullText
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !transcript.isEmpty else { return false }

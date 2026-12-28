@@ -2297,11 +2297,18 @@ final class QuickActionsController: ObservableObject {
     /// speaker detection works: a pass on a runtime still to be repaired would
     /// fail, and a failed pass is not repeated.
     func resumeSpeakerPasses(after health: SpeakerDiarizer.HealthCheckResult?) async {
-        guard health?.ok == true, transcription.isDiarizationConfigured,
-              !isResumingSpeakerPasses else { return }
+        guard !isResumingSpeakerPasses else { return }
         isResumingSpeakerPasses = true
         defer { isResumingSpeakerPasses = false }
-        for id in store.recordings.filter(\.awaitsSpeakerPass).map(\.id) {
+        let owed = store.recordings.filter { $0.awaitsSpeakerPass && !$0.isTrashed }
+        guard health?.ok == true, transcription.isDiarizationConfigured else {
+            // No speakers this time, so don't hold back the summary for them.
+            for recording in owed where finalizeTasks[recording.id] == nil {
+                summarizer?.summarizeIfNeeded(recording)
+            }
+            return
+        }
+        for id in owed.map(\.id) {
             guard finalizeTasks[id] == nil,
                   let recording = store.recordings.first(where: { $0.id == id }),
                   recording.awaitsSpeakerPass, recording.status == .completed, !recording.isTrashed,
