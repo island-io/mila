@@ -510,6 +510,7 @@ struct RecordingDetailView: View {
                     let id = recording.id
                     Task { await transcription.retryUntranscribedSpans(of: id) }
                 }
+                .disabled(isPreparingTranscript)
                 .controlSize(.small)
                 .help("Transcribe just the missing parts of the audio and add them to the transcript in place.")
                 .accessibilityIdentifier("recording.retryMissingParts")
@@ -692,6 +693,7 @@ struct RecordingDetailView: View {
                             // once per segment.
                             let distinctSpeakers = distinctSpeakerIDs
                             let lineCounts = lineCountsBySpeaker
+                            let isPreparing = isPreparingTranscript
                             // One active id per render drives BOTH the highlight and
                             // the scroll target, so they can never disagree.
                             let activeID = activeSegmentID
@@ -721,18 +723,20 @@ struct RecordingDetailView: View {
                                            },
                                            // Only when the speaker has another
                                            // line to keep — see `lineCountsBySpeaker`.
-                                           onSplit: (seg.speaker.map { lineCounts[$0] ?? 0 } ?? 0) > 1
+                                           // None of these three while a pass that
+                                           // would undo them is still running.
+                                           onSplit: !isPreparing && (seg.speaker.map { lineCounts[$0] ?? 0 } ?? 0) > 1
                                                ? {
                                                    store.splitSegmentSpeaker(segmentID: seg.id,
                                                                              recordingID: recording.id)
                                                }
                                                : nil,
-                                           onMoveLine: { target in
+                                           onMoveLine: isPreparing ? nil : { target in
                                                store.reassignSegmentSpeaker(segmentID: seg.id,
                                                                             toSpeaker: target,
                                                                             recordingID: recording.id)
                                            },
-                                           onRequestMerge: { source, target in
+                                           onRequestMerge: isPreparing ? nil : { source, target in
                                                pendingMerge = PendingSpeakerMerge(
                                                    source: source,
                                                    target: target,

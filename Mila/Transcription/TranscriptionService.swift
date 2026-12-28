@@ -91,8 +91,8 @@ final class TranscriptionService: ObservableObject {
     @Published private(set) var speakerFinalizationPendingIDs: Set<UUID> = []
     /// Recordings opened by a Stop that is still working on their transcript
     /// (#288). Transcribing one now would transcribe it twice, and a change
-    /// to its transcript would be overwritten. Cleared once the transcript is
-    /// final or the recording is queued.
+    /// to its transcript would be overwritten. Cleared once the transcript and
+    /// its speakers are final, or the recording is queued.
     @Published private(set) var preparingTranscriptIDs: Set<UUID> = []
     @Published private(set) var progress: Double = 0
     @Published var lastError: String?

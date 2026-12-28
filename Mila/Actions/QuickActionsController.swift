@@ -2097,7 +2097,6 @@ final class QuickActionsController: ObservableObject {
             liveSpeakerCount: liveSpeakerCount,
             diarizationConfigured: transcription.isDiarizationConfigured)
         if willRediarize { transcription.beginSpeakerFinalization(id) }
-        if liveTranscriptIsAuthoritative { transcription.endPreparingTranscript(id) }
         // Replace (and cancel) any previous tail for the same id —
         // defensive; ids are unique per recording so this shouldn't
         // collide in practice.
@@ -2113,6 +2112,7 @@ final class QuickActionsController: ObservableObject {
                 // never be parked on a pass that will not finish. `remove`
                 // is idempotent.
                 transcription.endSpeakerFinalization(id)
+                transcription.endPreparingTranscript(id)
             }
             guard let self else { return }
             var updated = recording
@@ -2179,6 +2179,7 @@ final class QuickActionsController: ObservableObject {
                 // and the m4a transcode below, neither of which touches the
                 // transcript's speakers. (Issue #211.)
                 self.transcription.endSpeakerFinalization(id)
+                self.transcription.endPreparingTranscript(id)
                 // Mark this fresh completion pending for Obsidian export (if
                 // enabled) BEFORE kicking the summarizer, since a skip fires
                 // the completion hook synchronously.
@@ -2213,7 +2214,6 @@ final class QuickActionsController: ObservableObject {
                 // segments + fullText with diarized output; for the
                 // empty-segments case it's the first transcription pass.
                 self.transcription.enqueue(updated)
-                self.transcription.endPreparingTranscript(id)
             }
         }
     }
