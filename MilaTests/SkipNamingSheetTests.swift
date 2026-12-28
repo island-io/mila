@@ -434,20 +434,43 @@ final class SkipNamingSheetTests: XCTestCase {
         }
     }
 
-    /// Home shows the recording that is running now. One that waited for a
-    /// dialog doesn't take its place.
+    /// Home shows the recording that is running now, or about to: a microphone
+    /// can take seconds to start. One that waited for a dialog doesn't take its
+    /// place.
     func test_a_recording_that_waited_does_not_open_over_a_newer_one() async throws {
         storage.skipsNamingSheet = true
         let main = MainWindow(controller: controller, store: store)
-        main.window.openSheet = NSWindow()
-        _ = try await startRecording()
-        await controller.stopRecording()
-        let newer = try await startRecording()
+        func stopBehindADialog() async throws {
+            main.window.openSheet = NSWindow()
+            _ = try await startRecording()
+            await controller.stopRecording()
+        }
+        func closeTheDialog() async throws {
+            main.window.openSheet = nil
+            NotificationCenter.default.post(name: NSWindow.didEndSheetNotification, object: main.window)
+            try await waitFor { [self] in controller.savedRecordingToOpen == nil }
+        }
 
-        main.window.openSheet = nil
-        NotificationCenter.default.post(name: NSWindow.didEndSheetNotification, object: main.window)
-        try await waitFor { [self] in controller.savedRecordingToOpen == nil }
-        XCTAssertEqual(main.page.selection, .home)
+        // Held while starting, and then failing.
+        try await stopBehindADialog()
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        controller.microphonePermissionOverride = { true }
+        session.mic.bringUpOverride = {
+            for await _ in gate {}
+            throw MicrophoneError.noInputDevice
+        }
+        let start = Task { await controller.toggleRecord(microphone: true, appAudio: false) }
+        try await waitFor { [self] in controller.isStartingRecording }
+        try await closeTheDialog()
+        XCTAssertEqual(main.page.selection, .home, "starting")
+        release.finish()
+        await start.value
+
+        main.page.selection = .home
+        try await stopBehindADialog()
+        let newer = try await startRecording()
+        try await closeTheDialog()
+        XCTAssertEqual(main.page.selection, .home, "running")
 
         await controller.stopRecording()
         let id = try XCTUnwrap(row(for: newer)?.id)
