@@ -98,7 +98,7 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         return recording
     }
 
-    private func labelled(_ recording: Recording, _ speakers: [String]) -> [TranscriptSegment] {
+    private func labelled(_ recording: Recording, _ speakers: [String?]) -> [TranscriptSegment] {
         var out = recording.segments
         for i in out.indices { out[i].speaker = speakers[i] }
         return out
@@ -184,22 +184,26 @@ final class FinalizeSpeakerPassTests: XCTestCase {
 
     /// With this many live speakers the pass normally replaces all labels,
     /// because some of them are one person heard as two. A helper that was only
-    /// slow at the end must not cost the recording that.
+    /// slow at the end must not cost the recording that. The pass hears nobody
+    /// in the two short lines at the end: they keep a speaker all the same.
+    /// Voice recognition has given both halves of Bob his name.
     func test_after_a_timeout_too_many_live_speakers_are_still_joined() async throws {
         let recording = try addRecording([("SPEAKER_00", 2), ("SPEAKER_01", 3), ("SPEAKER_02", 2),
-                                          ("SPEAKER_03", 2), (nil, 2)])
-        store.setSpeakerName("Alice", forSpeaker: "SPEAKER_01", recordingID: recording.id)
+                                          ("SPEAKER_03", 2), (nil, 2), ("SPEAKER_02", 0.5), ("SPEAKER_04", 0.5)])
+        for (id, name) in [("SPEAKER_01", "Alice"), ("SPEAKER_00", "Bob"), ("SPEAKER_02", "Bob")] {
+            store.setSpeakerName(name, forSpeaker: id, recordingID: recording.id)
+        }
         let named = try XCTUnwrap(store.recordings.first)
         controller.speakerPassForTesting = { [self] in
-            labelled($0, ["SPEAKER_01", "SPEAKER_00", "SPEAKER_01", "SPEAKER_01", "SPEAKER_00"])
+            labelled($0, ["SPEAKER_01", "SPEAKER_00", "SPEAKER_01", "SPEAKER_01", "SPEAKER_00", nil, nil])
         }
 
         controller.finalizeTail(for: named, liveTranscriptIsAuthoritative: true, liveDiarizerTimedOut: true)
         await controller.awaitFinalizeTails()
 
-        XCTAssertEqual(speakers(recording.id),
-                       ["SPEAKER_01", "SPEAKER_00", "SPEAKER_01", "SPEAKER_01", "SPEAKER_00"])
-        XCTAssertEqual(store.recordings.first?.speakerNames, ["SPEAKER_00": "Alice"])
+        XCTAssertEqual(speakers(recording.id), ["SPEAKER_01", "SPEAKER_00", "SPEAKER_01", "SPEAKER_01",
+                                                "SPEAKER_00", "SPEAKER_01", "SPEAKER_02"])
+        XCTAssertEqual(store.recordings.first?.speakerNames, ["SPEAKER_00": "Alice", "SPEAKER_01": "Bob"])
     }
 
     /// Joining them must not undo anything: a name that would disappear, a
@@ -293,7 +297,9 @@ final class FinalizeSpeakerPassTests: XCTestCase {
 
         XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"], "ready for a restore")
         await summarizer.awaitInFlight(recording.id)
-        XCTAssertNil(store.recordings.first { $0.id == recording.id }?.summary)
+        let row = try XCTUnwrap(store.recordings.first { $0.id == recording.id })
+        XCTAssertNil(row.summary)
+        XCTAssertEqual(row.audioFileName, "call.m4a", "compressed all the same")
     }
 
     func test_a_name_given_during_a_pass_that_fails_stays_in_the_subtitles() async throws {

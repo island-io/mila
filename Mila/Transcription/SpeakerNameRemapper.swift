@@ -114,6 +114,20 @@ enum SpeakerNameRemapper {
         return lines
     }
 
+    /// `relabelled`, what the pass made of `current`, with a speaker on every
+    /// line that had one. The pass can hear nobody in a short line the live
+    /// diarizer did label. Such a line goes with its live speaker's other
+    /// lines, or, when there are none, keeps a speaker of its own.
+    static func keepingLabels(of current: [TranscriptSegment],
+                              in relabelled: [TranscriptSegment]) -> [TranscriptSegment] {
+        let passIDs = dominantOldIDs(from: relabelled, to: current)
+        var lines = relabelled
+        for i in lines.indices where lines[i].speaker == nil {
+            lines[i].speaker = current[i].speaker.flatMap { passIDs[$0] }
+        }
+        return fillingIn(lines, from: current, reserved: [])
+    }
+
     /// Carry each new speaker ID's name over from the old ID that dominates
     /// it.
     static func remap(names: [String: String],

@@ -2177,16 +2177,19 @@ final class QuickActionsController: ObservableObject {
                     let relabelled = rediarized.map {
                         SpeakerNameRemapper.relabelled(current.segments, from: $0)
                     }
-                    if let relabelled,
+                    let replacement = !liveDiarizerTimedOut ? relabelled : relabelled.map {
+                        SpeakerNameRemapper.keepingLabels(of: current.segments, in: $0)
+                    }
+                    if let replacement,
                        Self.speakersAreUntouched(in: current.segments, since: updated.segments),
                        !liveDiarizerTimedOut || !speakersWereCorrected && Self.canReplacePartialLabels(
-                        of: current, with: relabelled, liveSpeakerCount: liveSpeakerCount) {
+                        of: current, with: replacement, liveSpeakerCount: liveSpeakerCount) {
                         // Names, retired names and observations all move
                         // together — see `applyRediarizedSpeakers`. Not when
                         // speakers were corrected by hand meanwhile: that wins
                         // over the pass, which knows nothing about it.
                         updated = self.applyRediarizedSpeakers(
-                            relabelled, replacing: current.segments, recordingID: id,
+                            replacement, replacing: current.segments, recordingID: id,
                             liveLabelsArePartial: liveDiarizerTimedOut) ?? current
                     } else if let relabelled, liveDiarizerTimedOut {
                         updated = self.fillInSpeakers(from: relabelled, recordingID: id) ?? current
@@ -2219,11 +2222,15 @@ final class QuickActionsController: ObservableObject {
                 // and the m4a transcode below, neither of which touches the
                 // transcript's speakers. (Issue #211.)
                 self.transcription.endSpeakerFinalization(id)
-                // From here on the text goes to an LLM: not when it was moved
-                // to Recently Deleted during the pass, nor when Mila is
-                // quitting, which would leave the LLM's process running.
-                if transcription.isShuttingDown
-                    || self.store.recordings.first(where: { $0.id == id })?.isTrashed == true { return }
+                // From here on the text goes to an LLM: not when Mila is
+                // quitting, which would leave the LLM's process running, nor
+                // when the recording was moved to Recently Deleted during the
+                // pass.
+                if transcription.isShuttingDown { return }
+                if self.store.recordings.first(where: { $0.id == id })?.isTrashed == true {
+                    await self.store.compressRecordingAudio(id: id)
+                    return
+                }
                 // Mark this fresh completion pending for Obsidian export (if
                 // enabled) BEFORE kicking the summarizer, since a skip fires
                 // the completion hook synchronously.
@@ -2273,15 +2280,16 @@ final class QuickActionsController: ObservableObject {
     /// Whether the pass may replace the labels of a recording whose live
     /// diarizer timed out, instead of only adding the missing ones. It then does
     /// what it does for every recording with this many live speakers: join the
-    /// ones that are the same person. Only if that costs no speaker their name.
+    /// ones that are the same person. Only if every name is still there after.
     private static func canReplacePartialLabels(of recording: Recording,
-                                                with relabelled: [TranscriptSegment],
+                                                with replacement: [TranscriptSegment],
                                                 liveSpeakerCount: Int) -> Bool {
-        shouldRediarize(liveSpeakerCount: liveSpeakerCount)
-            && SpeakerNameRemapper.retiredNames(
-                names: recording.speakerNames,
-                dominantOldIDs: SpeakerNameRemapper.dominantOldIDsFromPartialLabels(
-                    from: recording.segments, to: relabelled)).isEmpty
+        let kept = SpeakerNameRemapper.remap(
+            names: recording.speakerNames,
+            dominantOldIDs: SpeakerNameRemapper.dominantOldIDsFromPartialLabels(
+                from: recording.segments, to: replacement))
+        return shouldRediarize(liveSpeakerCount: liveSpeakerCount)
+            && Set(recording.speakerNames.values).isSubset(of: kept.values)
     }
 
     /// Run the speaker passes that quitting Mila cut short, one at a time: each
