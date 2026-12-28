@@ -223,7 +223,8 @@ private struct RecordingContextMenu: ViewModifier {
                 Button("Send to \(llm.tool.displayName)…") {
                     showingSendSheet = true
                 }
-                .disabled(recording.fullText.isEmpty && recording.segments.isEmpty)
+                .disabled((recording.fullText.isEmpty && recording.segments.isEmpty)
+                          || transcription.hasUnfinishedTranscript(recording))
                 // Per-recording summary language. Picking one persists it on
                 // the live row and regenerates right away, so the user sees
                 // the summary + action items come back in that language
@@ -247,7 +248,7 @@ private struct RecordingContextMenu: ViewModifier {
             Button("Export Subtitles (.srt)…") {
                 exportSRT()
             }
-            .disabled(recording.segments.isEmpty)
+            .disabled(recording.segments.isEmpty || transcription.hasUnfinishedTranscript(recording))
             Button("Reveal in Finder") {
                 NSWorkspace.shared.activateFileViewerSelecting([store.audioURL(for: recording)])
             }

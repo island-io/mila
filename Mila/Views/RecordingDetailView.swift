@@ -323,7 +323,7 @@ struct RecordingDetailView: View {
             } label: {
                 Image(systemName: "captions.bubble")
             }
-            .disabled(recording.segments.isEmpty)
+            .disabled(recording.segments.isEmpty || transcription.hasUnfinishedTranscript(recording))
             .help("Export subtitles (.srt) for the original video/audio")
         }
     }
@@ -560,10 +560,9 @@ struct RecordingDetailView: View {
                 Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if recording.segments.isEmpty || (isPreparingTranscript && recording.status == .running) {
-            // `.running`: Stop is about to replace the live transcript and
-            // fill in its speaker names. Hide it until then, as the naming
-            // sheet does, so nothing is changed here only to be overwritten.
+        } else if recording.segments.isEmpty || transcription.hasUnfinishedTranscript(recording) {
+            // Unfinished: hidden, as in the naming sheet, so nothing is
+            // changed here only to be overwritten.
             let placeholder = Self.emptyTranscriptPlaceholder(
                 isActive: transcription.activeRecordingID == recording.id && !queuedAgain,
                 isQueued: queuedAgain,

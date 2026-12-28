@@ -1437,6 +1437,13 @@ final class TranscriptionService: ObservableObject {
         preparingTranscriptIDs.remove(recordingID)
     }
 
+    /// True while the recording still holds the live transcript that Stop is
+    /// about to replace. It can miss the last words and the speaker names, so
+    /// it is not shown, exported or sent.
+    func hasUnfinishedTranscript(_ recording: Recording) -> Bool {
+        recording.status == .running && preparingTranscriptIDs.contains(recording.id)
+    }
+
     /// True while `recordingID`'s speaker labels may still be re-keyed by the
     /// offline pass. Callers that feed a transcript to an LLM wait on this.
     func isAwaitingSpeakerFinalization(_ recordingID: UUID) -> Bool {

@@ -229,12 +229,13 @@ final class SkipNamingSheetTests: XCTestCase {
     /// names yet, and merging or naming them would be overwritten.
     func test_the_page_hides_the_live_transcript_until_stop_has_finished_with_it() throws {
         func looksTheSame(_ status: TranscriptionStatus) throws -> Bool {
-            let pictures = try ["hello", "goodbye"].map { text in
+            // As if there were no text at all: it can't be exported either.
+            let pictures = try ["hello", "goodbye", ""].map { text in
                 let recording = liveRecording(text, status: status)
                 service.beginPreparingTranscript(recording.id)
                 return try picture(of: recording)
             }
-            return pictures[0] == pictures[1]
+            return Set(pictures).count == 1
         }
         XCTAssertTrue(try looksTheSame(.running), "the text is not shown")
         // Finished, but waiting for the drive with the audio.
@@ -242,9 +243,9 @@ final class SkipNamingSheetTests: XCTestCase {
     }
 
     /// Builds the right-click menu of a recording in a list, without showing it.
-    func test_the_right_click_menu_offers_no_second_transcription_either() throws {
+    func test_the_right_click_menu_offers_nothing_that_needs_the_finished_transcript() throws {
         let recording = liveRecording("hello", status: .running)
-        func retranscribeItems() throws -> [Bool] {
+        func enabledItems() throws -> [String] {
             let row = Text("row").frame(width: 200, height: 200)
                 .recordingContextMenu(recording: recording, selection: .constant(.home))
                 .environmentObject(RecordingMultiSelection())
@@ -255,17 +256,20 @@ final class SkipNamingSheetTests: XCTestCase {
                 windowNumber: main.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
             let menu = try XCTUnwrap(view.hitTest(NSPoint(x: 100, y: 100))?.menu(for: click))
             menu.update()
-            return menu.items.filter { $0.title.hasPrefix("Re-transcribe") }.map(\.isEnabled)
+            return ["Re-transcribe (", "Re-transcribe in", "Send to", "Export Subtitles"].filter { title in
+                menu.items.contains { $0.title.hasPrefix(title) && $0.isEnabled }
+            }
         }
-        XCTAssertEqual(try retranscribeItems(), [true, true])
+        XCTAssertEqual(try enabledItems(), ["Re-transcribe (", "Re-transcribe in", "Send to", "Export Subtitles"])
         service.beginPreparingTranscript(recording.id)
-        XCTAssertEqual(try retranscribeItems(), [false, false])
+        XCTAssertEqual(try enabledItems(), [])
     }
 
     private func liveRecording(_ text: String, status: TranscriptionStatus) -> Recording {
         let recording = Recording(title: "New", createdAt: Date(timeIntervalSince1970: 0), source: .microphone,
                                   audioFileName: "new.wav", status: status,
-                                  segments: [TranscriptSegment(start: 0, end: 1, text: text)], fullText: text)
+                                  segments: text.isEmpty ? [] : [TranscriptSegment(start: 0, end: 1, text: text)],
+                                  fullText: text)
         store.add(recording)
         return recording
     }
@@ -274,6 +278,9 @@ final class SkipNamingSheetTests: XCTestCase {
         let main = MainWindow(controller: controller, store: store,
                               home: detailPage(RecordingDetailView(recording: recording)))
         let page = try XCTUnwrap(main.window.contentView)
+        // Wide enough for every button in the header.
+        main.window.setContentSize(NSSize(width: 800, height: 300))
+        page.layoutSubtreeIfNeeded()
         let bitmap = try XCTUnwrap(page.bitmapImageRepForCachingDisplay(in: page.bounds))
         page.cacheDisplay(in: page.bounds, to: bitmap)
         return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
