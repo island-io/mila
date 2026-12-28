@@ -215,7 +215,9 @@ final class ManagedSettingsParsingTests: XCTestCase {
 
         XCTAssertEqual(Set(ManagedField.allCases.map(\.rawValue)), Set(expected),
                        "ManagedField must list exactly the .milaconfig fields, by their paths")
-        XCTAssertEqual(fields(ManagedSettings.empty).filter { $0 != "lockedWithoutValue" }.count,
+        // These two say what is locked, and hold no value.
+        let locks: Set = ["lockedWithoutValue", "meetingAppModesLocked"]
+        XCTAssertEqual(fields(ManagedSettings.empty).filter { !locks.contains($0) }.count,
                        ManagedField.allCases.count,
                        "ManagedSettings needs one stored value field per ManagedField")
 
