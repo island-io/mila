@@ -74,6 +74,7 @@ final class MeetingPromptCard: ObservableObject {
     }
     @Published var hovering = false
     @Published var hasKeyboardFocus = false
+    @Published private(set) var menuIsOpen = false
     @Published private(set) var elapsed: TimeInterval = 0
 
     private let languageSettings: RecordingLanguageSettings
@@ -90,6 +91,15 @@ final class MeetingPromptCard: ObservableObject {
         guard offersLanguage else { return }
         languageSettings.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
             .store(in: &subscriptions)
+        // The open menu is a window of its own, so the pointer leaves the card
+        // to use it. AppKit doesn't say which control a menu belongs to; any
+        // other menu of Mila's holds the prompt just as harmlessly.
+        for (name, isOpen) in [(NSMenu.didBeginTrackingNotification, true),
+                               (NSMenu.didEndTrackingNotification, false)] {
+            NotificationCenter.default.publisher(for: name)
+                .sink { [weak self] _ in self?.menuIsOpen = isOpen }
+                .store(in: &subscriptions)
+        }
     }
 
     var offersLanguage: Bool { prompt.kind == .start }
@@ -106,7 +116,7 @@ final class MeetingPromptCard: ObservableObject {
     }
 
     /// The countdown waits while the user is on the card.
-    var isPaused: Bool { hovering || hasKeyboardFocus }
+    var isPaused: Bool { hovering || hasKeyboardFocus || menuIsOpen }
     var remaining: TimeInterval { max(0, Self.countdownSeconds - elapsed) }
 
     /// Move the countdown on. Returns true once the time is up.
