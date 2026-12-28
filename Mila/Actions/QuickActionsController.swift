@@ -107,8 +107,8 @@ final class QuickActionsController: ObservableObject {
 
     /// A recording just saved without the naming sheet
     /// (`RecordingStorageSettings.skipsNamingSheet`), for the main window to
-    /// open. Stays set until a window takes it, so one that wasn't up at Stop
-    /// still opens it.
+    /// open. Stays set until it does: the window may not be up yet, or have a
+    /// dialog open.
     @Published private(set) var savedRecordingToOpen: UUID?
 
     /// Hands the recording to one window, once. Nil if it was deleted or
@@ -450,6 +450,11 @@ final class QuickActionsController: ObservableObject {
     /// it back.
     private var deletedWhileWaiting: Set<UUID> = []
     private var deletionObserver: AnyCancellable?
+
+    /// Recordings opened by a Stop that is still working on their transcript.
+    /// Their page must not offer Transcribe yet, or they are transcribed
+    /// twice. Cleared once the transcript is final or the recording is queued.
+    @Published private(set) var preparingTranscriptIDs: Set<UUID> = []
 
     /// True while a recording exists only in memory until its drive returns.
     /// Changing the storage folder would drop it.
@@ -1518,6 +1523,7 @@ final class QuickActionsController: ObservableObject {
         if sleepReason == nil {
             if storageSettings?.skipsNamingSheet == true {
                 postRecording.autoSuggestOnly(recording, titleWasUserProvided: titleWasUserProvided)
+                preparingTranscriptIDs.insert(recording.id)
                 savedRecordingToOpen = recording.id
             } else {
                 postRecording.present(recording, titleWasUserProvided: titleWasUserProvided)
@@ -1937,7 +1943,10 @@ final class QuickActionsController: ObservableObject {
             defer {
                 self?.waitingForAudio.remove(id)
                 self?.deletedWhileWaiting.remove(id)
-                if !handedOver { transcription.endSpeakerFinalization(id) }
+                if !handedOver {
+                    transcription.endSpeakerFinalization(id)
+                    self?.preparingTranscriptIDs.remove(id)
+                }
             }
             while !Task.isCancelled {
                 guard let self else { return }
@@ -2093,6 +2102,7 @@ final class QuickActionsController: ObservableObject {
             liveSpeakerCount: liveSpeakerCount,
             diarizationConfigured: transcription.isDiarizationConfigured)
         if willRediarize { transcription.beginSpeakerFinalization(id) }
+        if liveTranscriptIsAuthoritative { preparingTranscriptIDs.remove(id) }
         // Replace (and cancel) any previous tail for the same id —
         // defensive; ids are unique per recording so this shouldn't
         // collide in practice.
@@ -2208,6 +2218,7 @@ final class QuickActionsController: ObservableObject {
                 // segments + fullText with diarized output; for the
                 // empty-segments case it's the first transcription pass.
                 self.transcription.enqueue(updated)
+                self.preparingTranscriptIDs.remove(id)
             }
         }
     }

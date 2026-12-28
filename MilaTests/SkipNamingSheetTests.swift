@@ -140,6 +140,56 @@ final class SkipNamingSheetTests: XCTestCase {
         }
     }
 
+    /// The page is up while Stop is still working on the transcript. Clicking
+    /// Transcribe then would transcribe the recording twice.
+    func test_transcribe_waits_until_the_transcript_is_final_or_queued() async throws {
+        storage.skipsNamingSheet = true
+        for liveOn in [false, true] {
+            live.transcribeWhileRecording = liveOn
+            let url = try await startRecording()
+            if liveOn {
+                transcriber.start(language: "en")
+                transcriber.ingest(ArraySlice(Array(repeating: Float(0.3), count: 32_000)))
+            }
+            var log: [String] = []
+            let opened = controller.$savedRecordingToOpen.compactMap { $0 }.sink { [controller = controller!] id in
+                log.append(controller.preparingTranscriptIDs == [id] ? "opened, preparing" : "opened")
+            }
+            let ready = controller.$preparingTranscriptIDs.dropFirst().filter(\.isEmpty).sink { [unowned self] _ in
+                let row = row(for: url)
+                let isQueued = row.map { service.pendingIDs.contains($0.id) || service.activeRecordingID == $0.id }
+                log.append(row?.status == .completed ? "final" : isQueued == true ? "queued" : "neither")
+            }
+            await controller.stopRecording()
+            await controller.awaitFinalizeTails()
+            XCTAssertEqual(log, ["opened, preparing", liveOn ? "final" : "queued"])
+            opened.cancel()
+            ready.cancel()
+            _ = controller.takeSavedRecordingToOpen()
+            await service.waitForIdle()
+        }
+    }
+
+    /// Compares pictures: the two pages differ only in what Transcribe being
+    /// off changes.
+    func test_the_page_turns_transcribe_off_while_the_transcript_is_prepared() async throws {
+        let segment = TranscriptSegment(start: 0, end: 1, text: "hello")
+        let recording = Recording(title: "New", source: .microphone, audioFileName: "new.wav",
+                                  status: .running, segments: [segment], fullText: "hello")
+        store.add(recording)
+        func picture(isPreparing: Bool) throws -> Data {
+            let main = MainWindow(controller: controller, store: store, home: detailPage(
+                RecordingDetailView(recording: recording, isPreparingTranscript: isPreparing)))
+            let page = try XCTUnwrap(main.window.contentView)
+            let bitmap = try XCTUnwrap(page.bitmapImageRepForCachingDisplay(in: page.bounds))
+            page.cacheDisplay(in: page.bounds, to: bitmap)
+            return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        }
+        let ready = try picture(isPreparing: false)
+        XCTAssertEqual(ready, try picture(isPreparing: false))
+        XCTAssertNotEqual(ready, try picture(isPreparing: true))
+    }
+
     func test_the_setting_applies_to_the_recording_already_running() async throws {
         for atStop in [true, false] {
             storage.skipsNamingSheet = !atStop
@@ -284,15 +334,107 @@ final class SkipNamingSheetTests: XCTestCase {
         try await waitFor { main.page.selection == .recording(id) }
     }
 
+    /// A second main window keeps its page: the menu bar brings back the
+    /// first one, so that is where the recording has to be.
+    func test_only_the_main_window_opens_the_recording() async throws {
+        storage.skipsNamingSheet = true
+        for mainComesFirst in [true, false] {
+            let windows = MenuBarWindowController(defaults: isolatedDefaults(), activate: {})
+            let first = MainWindow(controller: controller, store: store, menuBarWindow: windows)
+            let last = MainWindow(controller: controller, store: store, menuBarWindow: windows)
+            let (main, second) = mainComesFirst ? (first, last) : (last, first)
+            windows.attach(window: main.window)
+            defer { windows.detach(window: main.window) }
+            let url = try await startRecording()
+            await controller.stopRecording()
+            let id = try XCTUnwrap(row(for: url)?.id)
+            try await waitFor { main.page.selection == .recording(id) }
+            XCTAssertEqual(second.page.selection, .home)
+        }
+    }
+
+    /// Changing the page closes a dialog that belongs to it, with whatever
+    /// was typed there.
+    func test_the_recording_waits_for_an_open_dialog() async throws {
+        storage.skipsNamingSheet = true
+        let main = MainWindow(controller: controller, store: store)
+        let popover = Popover(in: main.window)
+        // One in another window, open all along, is no reason to wait.
+        let elsewhere = Popover(in: NSWindow())
+        elsewhere.open()
+        for isPopover in [false, true] {
+            main.page.selection = .home
+            if isPopover { popover.open() } else { main.window.openSheet = NSWindow() }
+
+            let url = try await startRecording()
+            await controller.stopRecording()
+            let id = try XCTUnwrap(row(for: url)?.id)
+            try await Task.sleep(nanoseconds: 200_000_000)
+            XCTAssertEqual(main.page.selection, .home, "the dialog is still open (popover: \(isPopover))")
+
+            if isPopover {
+                popover.close()
+            } else {
+                main.window.openSheet = nil
+                NotificationCenter.default.post(name: NSWindow.didEndSheetNotification, object: main.window)
+            }
+            try await waitFor { main.page.selection == .recording(id) }
+        }
+    }
+
     /// The page changes by itself, possibly while the user is renaming
     /// another recording.
     func test_a_title_still_being_typed_is_kept_when_another_recording_opens() async throws {
+        let title = try await titleAfterStop(whileEditing: "Older", typed: "Half-typed", suggested: nil)
+        XCTAssertEqual(title, "Half-typed")
+    }
+
+    /// The title was clicked, but nothing typed, when a suggested one arrived.
+    func test_a_title_editor_left_untouched_keeps_the_suggested_title() async throws {
+        let title = try await titleAfterStop(whileEditing: "Older", typed: "Older", suggested: "Generated Title")
+        XCTAssertEqual(title, "Generated Title")
+    }
+
+    /// Stops a recording while the page of another one is up with its title
+    /// editor open, and returns that one's title afterwards.
+    private func titleAfterStop(whileEditing title: String, typed: String,
+                                suggested: String?) async throws -> String? {
         storage.skipsNamingSheet = true
-        let old = Recording(title: "Older", source: .microphone, audioFileName: "older.wav",
+        let old = Recording(title: title, source: .microphone, audioFileName: "older.wav",
                             status: .completed, fullText: "hello")
         store.add(old)
+        let main = MainWindow(controller: controller, store: store, home: detailPage(
+            RecordingDetailView(recording: old, isEditingTitle: true, titleDraft: typed,
+                                titleBeforeEdit: title)))
+        if let suggested {
+            store.rename(old, to: suggested)
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        let url = try await startRecording()
+        let before = store.recordings.first { $0.id == old.id }?.title
+        XCTAssertEqual(before, suggested ?? title, "nothing is saved while the editor is open")
+        await controller.stopRecording()
+        let id = try XCTUnwrap(row(for: url)?.id)
+        try await waitFor { main.page.selection == .recording(id) }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertNotEqual(row(for: url)?.title, typed)
+        return store.recordings.first { $0.id == old.id }?.title
+    }
+
+    private func detailPage(_ page: RecordingDetailView) -> AnyView {
+        /// Follows the stored row, as the main window does.
+        struct Live: View {
+            let page: RecordingDetailView
+            @EnvironmentObject var store: RecordingStore
+            var body: some View {
+                RecordingDetailView(recording: store.recordings.first { $0.id == page.recording.id } ?? page.recording,
+                                    isPreparingTranscript: page.isPreparingTranscript,
+                                    isEditingTitle: page.isEditingTitle, titleDraft: page.titleDraft,
+                                    titleBeforeEdit: page.titleBeforeEdit)
+            }
+        }
         let voice = VoiceRecognitionSettings(defaults: isolatedDefaults())
-        let editing = RecordingDetailView(recording: old, isEditingTitle: true, titleDraft: "Half-typed")
+        return AnyView(Live(page: page)
             .environmentObject(service)
             .environmentObject(ModelManager(modelsDirectory: tempRoot.appendingPathComponent("Models"),
                                             defaults: isolatedDefaults()))
@@ -301,15 +443,7 @@ final class SkipNamingSheetTests: XCTestCase {
             .environmentObject(RecordingSummarizer(store: store, llmSettings: llm, liveAISettings: live))
             .environmentObject(SpeakerProfileStore(directory: tempRoot, settings: voice))
             .environmentObject(voice)
-            .environmentObject(SpeakerDirectory(directory: tempRoot))
-        let main = MainWindow(controller: controller, store: store, home: AnyView(editing))
-        let url = try await startRecording()
-        XCTAssertEqual(store.recordings.first { $0.id == old.id }?.title, "Older")
-        await controller.stopRecording()
-        let id = try XCTUnwrap(row(for: url)?.id)
-        try await waitFor { main.page.selection == .recording(id) }
-        try await waitFor { self.store.recordings.first { $0.id == old.id }?.title == "Half-typed" }
-        XCTAssertNotEqual(row(for: url)?.title, "Half-typed")
+            .environmentObject(SpeakerDirectory(directory: tempRoot)))
     }
 
     /// A short recording with no speech is deleted once it is transcribed.
@@ -350,7 +484,7 @@ final class SkipNamingSheetTests: XCTestCase {
                 liveAI: live, diarization: DiarizationSettings(defaults: isolatedDefaults()),
                 meetingDetection: MeetingDetectionSettings(defaults: isolatedDefaults())),
             store: store)
-        let main = MainWindow(controller: controller, store: store)
+        let main = MainWindow(controller: controller, store: store, menuBarWindow: windows)
         windows.attach(window: main.window)
         defer { windows.detach(window: main.window) }
 
@@ -429,17 +563,57 @@ private final class MainWindow {
         override var isVisible: Bool { shown }
         override func orderFrontRegardless() { shown = true }
         override func makeKeyAndOrderFront(_ sender: Any?) { shown = true }
+        var openSheet: NSWindow?
+        override var attachedSheet: NSWindow? { openSheet }
     }
 
     let page = Page()
     let window = Window(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
                         styleMask: [.titled], backing: .buffered, defer: false)
 
-    init(controller: QuickActionsController, store: RecordingStore, home: AnyView = AnyView(Color.clear)) {
+    init(controller: QuickActionsController, store: RecordingStore,
+         menuBarWindow: MenuBarWindowController? = nil, home: AnyView = AnyView(Color.clear)) {
         window.isReleasedWhenClosed = false
         let host = NSHostingView(rootView: Content(page: page, home: home)
-            .environmentObject(controller).environmentObject(store))
+            .environmentObject(controller).environmentObject(store)
+            .environment(\.menuBarWindow, menuBarWindow))
         window.contentView = host
         host.layoutSubtreeIfNeeded()
+    }
+}
+
+/// A popover that says it is open instead of appearing.
+@MainActor
+private final class Popover: NSPopover {
+    private final class Window: NSWindow {
+        weak var owner: NSWindow?
+        override var parent: NSWindow? { get { owner } set { owner = newValue } }
+    }
+
+    private var isOpen = false
+    private let window = Window()
+    private let owner: NSWindow
+    override var isShown: Bool { isOpen }
+
+    init(in owner: NSWindow) {
+        self.owner = owner
+        super.init()
+        contentViewController = NSViewController()
+        contentViewController?.view = NSView()
+        window.isReleasedWhenClosed = false
+        window.owner = owner
+        window.contentView = contentViewController?.view
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    func open() {
+        NotificationCenter.default.post(name: NSPopover.willShowNotification, object: self)
+        isOpen = true
+    }
+
+    override func close() {
+        isOpen = false
+        NotificationCenter.default.post(name: NSPopover.didCloseNotification, object: self)
     }
 }

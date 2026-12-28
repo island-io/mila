@@ -7,6 +7,9 @@ import MilaKit
 
 struct RecordingDetailView: View {
     let recording: Recording
+    /// Stop is still working on this recording's transcript
+    /// (`QuickActionsController.preparingTranscriptIDs`).
+    var isPreparingTranscript = false
     @EnvironmentObject private var store: RecordingStore
     @EnvironmentObject private var transcription: TranscriptionService
     @EnvironmentObject private var modelManager: ModelManager
@@ -43,6 +46,9 @@ struct RecordingDetailView: View {
     /// Not private, so a test can start with the title editor open.
     @State var isEditingTitle = false
     @State var titleDraft = ""
+    /// The title when the editor opened. A suggested title can arrive while
+    /// it is open.
+    @State var titleBeforeEdit = ""
     /// Set when the user picks a merge target in the speaker popover; drives
     /// the confirmation alert, which is what actually performs the merge.
     @State private var pendingMerge: PendingSpeakerMerge?
@@ -236,6 +242,7 @@ struct RecordingDetailView: View {
 
     private func beginTitleEdit() {
         titleDraft = recording.title
+        titleBeforeEdit = recording.title
         isEditingTitle = true
         // Defer focus to next runloop tick so the TextField is actually in
         // the view hierarchy before we ask it to grab keyboard focus.
@@ -245,7 +252,8 @@ struct RecordingDetailView: View {
     private func commitTitle() {
         guard isEditingTitle else { return }
         let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty, trimmed != recording.title {
+        // Not typed into: leave the title alone, it may have changed since.
+        if !trimmed.isEmpty, titleDraft != titleBeforeEdit, trimmed != recording.title {
             store.rename(recording, to: trimmed)
         }
         isEditingTitle = false
@@ -378,12 +386,13 @@ struct RecordingDetailView: View {
             .isEmpty
     }
 
-    /// Queued for or inside a transcription pass. One predicate for the
-    /// header's Re-transcribe menu and the AI overview's regenerate /
-    /// summary-language entries, so the two cannot disagree about whether
-    /// the transcript is about to change under a summary call.
+    /// Queued for or inside a transcription pass, or about to be. One
+    /// predicate for the header's Re-transcribe menu and the AI overview's
+    /// regenerate / summary-language entries, so the two cannot disagree
+    /// about whether the transcript is about to change under a summary call.
     private var isTranscriptionBusy: Bool {
-        transcription.activeRecordingID == recording.id
+        isPreparingTranscript
+            || transcription.activeRecordingID == recording.id
             || transcription.pendingIDs.contains(recording.id)
             // An "End Conversation Here" audio cut is still running: a
             // re-transcription now would read the full audio and write the
@@ -412,6 +421,9 @@ struct RecordingDetailView: View {
         /// disabled (see `busy` in `actionButtons`), so pointing the user
         /// at it would be a dead end.
         case waitingInQueue
+        /// Just stopped: the transcript is still being put together, and
+        /// Transcribe is disabled.
+        case preparing
         /// Idle: invite the user to start a transcription themselves.
         case clickTranscribe
         /// Idle because the user stopped the transcription to run it later
@@ -434,10 +446,12 @@ struct RecordingDetailView: View {
     /// case without building the view.
     static func emptyTranscriptPlaceholder(isActive: Bool,
                                            isQueued: Bool,
+                                           isPreparing: Bool = false,
                                            isDeferred: Bool = false,
                                            failureReason: String? = nil) -> EmptyTranscriptPlaceholder? {
         if isActive { return nil }
         if isQueued { return .waitingInQueue }
+        if isPreparing { return .preparing }
         if isDeferred { return .stopped }
         if let failureReason {
             return .failed(reason: failureReason,
@@ -547,6 +561,7 @@ struct RecordingDetailView: View {
             let placeholder = Self.emptyTranscriptPlaceholder(
                 isActive: transcription.activeRecordingID == recording.id && !queuedAgain,
                 isQueued: queuedAgain,
+                isPreparing: isPreparingTranscript,
                 isDeferred: recording.isTranscriptionDeferred,
                 failureReason: recording.visibleTranscriptionFailureReason
             )
@@ -570,6 +585,12 @@ struct RecordingDetailView: View {
                     Text("Transcription will start when the recording ahead of it finishes.")
                 } actions: {
                     stopTranscribingButton
+                }
+            } else if placeholder == .preparing {
+                ContentUnavailableView {
+                    Label("Getting the transcript ready", systemImage: "hourglass")
+                } description: {
+                    Text("It will appear here when it's done.")
                 }
             } else if placeholder == .stopped {
                 ContentUnavailableView {

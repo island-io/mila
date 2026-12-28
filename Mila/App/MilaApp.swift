@@ -1193,6 +1193,7 @@ struct MilaApp: App {
                 // X hides it (keeping the recording and view state alive)
                 // instead of destroying it. Settings/panels are untouched.
                 .background(MenuBarMainWindowBridge(controller: appDelegate.menuBarWindow))
+                .environment(\.menuBarWindow, appDelegate.menuBarWindow)
         }
         .commands {
             CommandGroup(after: .appInfo) {

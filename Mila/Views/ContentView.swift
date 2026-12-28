@@ -536,7 +536,8 @@ struct ContentView: View {
                 // @State like isEditingTitle / titleDraft survives, and the
                 // focus-loss commit on the next view would rename the new
                 // recording with the previous one's draft.
-                RecordingDetailView(recording: rec)
+                RecordingDetailView(recording: rec,
+                                    isPreparingTranscript: actions.preparingTranscriptIDs.contains(rec.id))
                     .id(rec.id)
                     .onAppear {
                         print("ContentView.detail: showing recording \(rec.id.uuidString.prefix(8)) status=\(rec.status) segs=\(rec.segments.count) summary=\(rec.summary?.isEmpty == false) items=\(rec.actionItems?.count ?? 0)")
@@ -606,31 +607,6 @@ private struct ModelDownloadBanner: View {
         .padding(.vertical, 10)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
         .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
-    }
-}
-
-/// Opens a recording that was saved without the naming sheet (#288).
-struct OpenSavedRecording: ViewModifier {
-    @Binding var selection: SidebarSelection?
-    @EnvironmentObject private var actions: QuickActionsController
-    @EnvironmentObject private var store: RecordingStore
-    @State private var openedID: UUID?
-
-    func body(content: Content) -> some View {
-        content
-            .onChange(of: actions.savedRecordingToOpen, initial: true) { _, _ in
-                guard let id = actions.takeSavedRecordingToOpen() else { return }
-                openedID = id
-                selection = .recording(id)
-            }
-            // A short recording with no speech is discarded once it is
-            // transcribed. Go back to Home rather than leave the page of a
-            // recording that is gone.
-            .onReceive(store.permanentlyDeleted) { ids in
-                guard let openedID, ids.contains(openedID),
-                      selection == .recording(openedID) else { return }
-                selection = .home
-            }
     }
 }
 
