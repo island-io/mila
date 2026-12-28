@@ -169,8 +169,11 @@ final class RecordingSession: ObservableObject {
     /// `CaptureStartCancellation.Cancelled` rather than open capture once it
     /// is tripped; the partial-bring-up teardown below then runs as for any
     /// other failure (#328).
+    /// `captureIsUp` runs when that went well, just before anyone sees
+    /// `.recording`.
     func start(source: RecordingSource, outputURL: URL,
-               cancellation: CaptureStartCancellation? = nil) async throws {
+               cancellation: CaptureStartCancellation? = nil,
+               captureIsUp: () -> Void = {}) async throws {
         guard state == .idle else { return }
         // Refuse before anything is opened: a recording that can't be saved
         // must not look like one that is.
@@ -272,6 +275,7 @@ final class RecordingSession: ObservableObject {
         totalPaused = 0
         resetMicSilence()
         captureEpoch += 1
+        captureIsUp()
         state = .recording
         startElapsedTimer()
         applyFreeBytes(freeBytes)

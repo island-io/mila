@@ -823,14 +823,18 @@ final class QuickActionsController: ObservableObject {
     /// microphone; one cancelled later is taken down before it is published
     /// as a recording. Either way there is no recording, no file and no error.
     ///
+    /// `language` is what to record in, or nil for the current language. It
+    /// becomes the current one when the recording starts, and not before.
+    ///
     /// Returns the file being recorded, or nil when nothing was started.
-    func startMeetingRecording(cancellation: CaptureStartCancellation) async -> URL? {
+    func startMeetingRecording(language: RecordingLanguage? = nil,
+                               cancellation: CaptureStartCancellation) async -> URL? {
         guard canStartMeetingRecording, !cancellation.isCancelled else { return nil }
-        await startRecording(withSystemAudio: true, cancellation: cancellation)
+        await startRecording(withSystemAudio: true, language: language, cancellation: cancellation)
         return isRecording ? session.fileURL : nil
     }
 
-    private func startRecording(withSystemAudio: Bool,
+    private func startRecording(withSystemAudio: Bool, language: RecordingLanguage? = nil,
                                 cancellation: CaptureStartCancellation = CaptureStartCancellation()) async {
         // Controller-side counterpart to HomeView's
         // `.disabled(... transcription.isPreparingModel)`. The button
@@ -880,7 +884,10 @@ final class QuickActionsController: ObservableObject {
         prepareLivePipeline(startingLiveAISession: true)
         do {
             try await session.start(source: source, outputURL: url,
-                                    cancellation: startCancellation)
+                                    cancellation: startCancellation) {
+                // The live transcription reads it when it sees `.recording`.
+                if let language { languageSettings.current = language }
+            }
             // Sleep or lock arrived during the bring-up, too late for the
             // `startCancellation` check before capture opened: capture is up
             // now and the user is gone, so take it down again rather than
