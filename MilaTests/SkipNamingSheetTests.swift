@@ -434,6 +434,26 @@ final class SkipNamingSheetTests: XCTestCase {
         }
     }
 
+    /// Home shows the recording that is running now. One that waited for a
+    /// dialog doesn't take its place.
+    func test_a_recording_that_waited_does_not_open_over_a_newer_one() async throws {
+        storage.skipsNamingSheet = true
+        let main = MainWindow(controller: controller, store: store)
+        main.window.openSheet = NSWindow()
+        _ = try await startRecording()
+        await controller.stopRecording()
+        let newer = try await startRecording()
+
+        main.window.openSheet = nil
+        NotificationCenter.default.post(name: NSWindow.didEndSheetNotification, object: main.window)
+        try await waitFor { [self] in controller.savedRecordingToOpen == nil }
+        XCTAssertEqual(main.page.selection, .home)
+
+        await controller.stopRecording()
+        let id = try XCTUnwrap(row(for: newer)?.id)
+        try await waitFor { main.page.selection == .recording(id) }
+    }
+
     /// The page changes by itself, possibly while the user is renaming
     /// another recording.
     func test_a_title_still_being_typed_is_kept_when_another_recording_opens() async throws {

@@ -112,10 +112,11 @@ final class QuickActionsController: ObservableObject {
     @Published private(set) var savedRecordingToOpen: UUID?
 
     /// Hands the recording to one window, once. Nil if it was deleted or
-    /// trashed in the meantime.
+    /// trashed in the meantime, or if a newer one is running: Home shows that.
     func takeSavedRecordingToOpen() -> UUID? {
         guard let id = savedRecordingToOpen else { return nil }
         savedRecordingToOpen = nil
+        guard !isRecording else { return nil }
         return store.recordings.contains(where: { $0.id == id && !$0.isTrashed }) ? id : nil
     }
 
