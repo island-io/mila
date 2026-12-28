@@ -39,6 +39,7 @@ final class RecordingStorageSettings: ObservableObject {
     static let bookmarkKey = "storage.recordingsDirectoryBookmark"
     static let limitBytesKey = "storage.limitBytes"
     static let minDurationKey = "recordings.minDuration"
+    static let skipNamingSheetKey = "recordings.skipNamingSheet"
     /// 5 GiB — generous for compressed (m4a) recordings (~20–30 MB/hour),
     /// so this is roughly 150+ hours before the cap bites.
     static let defaultLimitBytes: Int64 = 5 * 1024 * 1024 * 1024
@@ -77,6 +78,17 @@ final class RecordingStorageSettings: ObservableObject {
             if minDuration < 0 { minDuration = 0; return }
             guard minDuration != oldValue else { return }
             defaults.set(minDuration, forKey: Self.minDurationKey)
+        }
+    }
+
+    /// When on, a finished recording is saved under its prepared or default
+    /// title and opened, instead of asking for a name first (issue #288). Off
+    /// by default. It changes only what is shown after Stop: what is saved and
+    /// transcribed is the same either way.
+    @Published var skipsNamingSheet: Bool {
+        didSet {
+            guard skipsNamingSheet != oldValue else { return }
+            defaults.set(skipsNamingSheet, forKey: Self.skipNamingSheetKey)
         }
     }
 
@@ -131,6 +143,7 @@ final class RecordingStorageSettings: ObservableObject {
         } else {
             self.minDuration = Self.defaultMinDuration
         }
+        self.skipsNamingSheet = defaults.bool(forKey: Self.skipNamingSheetKey)
         resolveAndStartAccessing()
     }
 

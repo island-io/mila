@@ -318,7 +318,8 @@ final class RecordingWriteFailureStopTests: XCTestCase {
         XCTAssertTrue(condition(), "timed out")
     }
 
-    func test_lasting_failures_save_the_recording_and_say_why() async throws {
+    /// Records two seconds, then fills the disk until Mila stops by itself.
+    private func recordUntilTheDiskIsFull() async throws {
         let url = await startRecording()
         let buffer = try halfSecond()
         // What a full disk leaves behind: the audio saved before it filled.
@@ -333,6 +334,10 @@ final class RecordingWriteFailureStopTests: XCTestCase {
         for _ in 0..<10 { await session.consumeMic(buffer) }
 
         try await waitUntil { !controller.isRecording && !controller.isFinalizingRecording }
+    }
+
+    func test_lasting_failures_save_the_recording_and_say_why() async throws {
+        try await recordUntilTheDiskIsFull()
         XCTAssertEqual(store.recordings.count, 1)
         XCTAssertTrue(transcription.lastError?.contains("disk is full") == true,
                       transcription.lastError ?? "nil")
@@ -359,6 +364,55 @@ final class RecordingWriteFailureStopTests: XCTestCase {
         try await waitUntil {
             RecordingStore(rootDirectory: tempRoot).recordings.count == 1
         }
+    }
+
+    // MARK: Without the naming sheet (#288)
+
+    private func skipNamingSheet() {
+        let name = "RecordingWriteFailureStopTests.storage"
+        UserDefaults().removePersistentDomain(forName: name)
+        let settings = RecordingStorageSettings(defaults: UserDefaults(suiteName: name)!)
+        settings.skipsNamingSheet = true
+        controller.storageSettings = settings
+    }
+
+    /// Mila stops by itself: the recording is opened, and the warning is still
+    /// shown, in the window and on top of other apps.
+    func test_without_the_naming_sheet_a_full_disk_still_says_why() async throws {
+        skipNamingSheet()
+        try await recordUntilTheDiskIsFull()
+        XCTAssertEqual(store.recordings.count, 1)
+        XCTAssertTrue(transcription.lastError?.contains("disk is full") == true,
+                      transcription.lastError ?? "nil")
+        XCTAssertEqual(controller.recordingStopNotice, transcription.lastError)
+        XCTAssertNil(postRecording.pending)
+        XCTAssertEqual(controller.takeSavedRecordingToOpen(), store.recordings.first?.id)
+    }
+
+    func test_without_the_naming_sheet_a_drive_that_is_gone_still_says_so_and_keeps_the_recording() async throws {
+        skipNamingSheet()
+        let (_, reconnect) = try await stopWithoutTheDrive()
+        XCTAssertTrue(transcription.lastError?.contains("aren't saved yet") == true,
+                      transcription.lastError ?? "nil")
+        XCTAssertEqual(controller.recordingStopNotice, transcription.lastError)
+        XCTAssertNil(postRecording.pending)
+        let id = try XCTUnwrap(store.recordings.first?.id)
+        XCTAssertEqual(controller.takeSavedRecordingToOpen(), id)
+        XCTAssertTrue(transcription.preparingTranscriptIDs.contains(id), "no Transcribe without the audio")
+
+        try reconnect()
+        try await waitUntil { RecordingStore(rootDirectory: tempRoot).recordings.map(\.id) == [id] }
+        try await waitUntil { transcription.preparingTranscriptIDs.isEmpty }
+    }
+
+    /// It isn't transcribed, so once restored it has to offer Transcribe.
+    func test_without_the_naming_sheet_a_trashed_recording_offers_transcribe_once_the_drive_is_back() async throws {
+        skipNamingSheet()
+        let (_, reconnect) = try await stopWithoutTheDrive()
+        store.softDelete(try XCTUnwrap(store.recordings.first))
+        try reconnect()
+        try await waitUntil { !controller.isWaitingForRecordingsDrive }
+        XCTAssertTrue(transcription.preparingTranscriptIDs.isEmpty)
     }
 
     /// The folder is back but the file isn't: the recording must still reach

@@ -1194,6 +1194,7 @@ struct MilaApp: App {
                 // X hides it (keeping the recording and view state alive)
                 // instead of destroying it. Settings/panels are untouched.
                 .background(MenuBarMainWindowBridge(controller: appDelegate.menuBarWindow))
+                .environment(\.menuBarWindow, appDelegate.menuBarWindow)
         }
         .commands {
             CommandGroup(after: .appInfo) {
@@ -2848,7 +2849,10 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                               liveAISettings.$transcribeWhileRecording.map { _ in () }.eraseToAnyPublisher(),
                               liveAISettings.$forceLiveAIOnLowEndHardware.map { _ in () }.eraseToAnyPublisher(),
                               Self.menuBarTranscriptionChanges(transcription)
-                          ])
+                          ],
+                          opened: actions.$savedRecordingToOpen
+                              .compactMap { $0.map { _ in () } }
+                              .eraseToAnyPublisher())
     }
 
     /// Menu-relevant transcription changes only. Deliberately excludes

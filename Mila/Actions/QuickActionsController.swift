@@ -105,6 +105,22 @@ final class QuickActionsController: ObservableObject {
     /// silently carries into the next one.
     @Published var nextRecordingTitle: String = ""
 
+    /// A recording just saved without the naming sheet
+    /// (`RecordingStorageSettings.skipsNamingSheet`), for the main window to
+    /// open. Stays set until it does: the window may not be up yet, or have a
+    /// dialog open.
+    @Published private(set) var savedRecordingToOpen: UUID?
+
+    /// Hands the recording to one window, once. Nil if it was deleted or
+    /// trashed in the meantime, or if a newer one is running or starting:
+    /// Home shows that.
+    func takeSavedRecordingToOpen() -> UUID? {
+        guard let id = savedRecordingToOpen else { return nil }
+        savedRecordingToOpen = nil
+        guard !isRecording, !isStartingRecording else { return nil }
+        return store.recordings.contains(where: { $0.id == id && !$0.isTrashed }) ? id : nil
+    }
+
     /// Populated when a recording was force-stopped because the Mac went
     /// to sleep (lid close on battery, low-battery sleep, etc.). Surfaced
     /// to ContentView as an alert on the next wake so the user knows why
@@ -1556,8 +1572,14 @@ final class QuickActionsController: ObservableObject {
             )
         }
         if sleepReason == nil {
-            postRecording.present(recording, titleWasUserProvided: titleWasUserProvided,
-                                  userIsActing: !automatic)
+            if storageSettings?.skipsNamingSheet == true {
+                postRecording.autoSuggestOnly(recording, titleWasUserProvided: titleWasUserProvided)
+                transcription.beginPreparingTranscript(recording.id)
+                savedRecordingToOpen = recording.id
+            } else {
+                postRecording.present(recording, titleWasUserProvided: titleWasUserProvided,
+                                      userIsActing: !automatic)
+            }
         }
 
         // A recording that never had the live pipeline has nothing to drain,
@@ -1960,6 +1982,9 @@ final class QuickActionsController: ObservableObject {
                                      liveTranscriptIsAuthoritative: Bool,
                                      driveWasGone: Bool,
                                      liveDiarizerTimedOut: Bool = false) {
+        // The text is final. The speaker pass still to come can take many
+        // minutes, and keeps what the user changes until then.
+        if liveTranscriptIsAuthoritative { transcription.endPreparingTranscript(recording.id) }
         let url = store.audioURL(for: recording)
         let folder = url.deletingLastPathComponent()
         guard driveWasGone || !FileManager.default.fileExists(atPath: folder.path) else {
@@ -1984,7 +2009,10 @@ final class QuickActionsController: ObservableObject {
             defer {
                 self?.waitingForAudio.remove(id)
                 self?.deletedWhileWaiting.remove(id)
-                if !handedOver { transcription.endSpeakerFinalization(id) }
+                if !handedOver {
+                    transcription.endSpeakerFinalization(id)
+                    transcription.endPreparingTranscript(id)
+                }
             }
             while !Task.isCancelled {
                 guard let self else { return }
@@ -2180,6 +2208,7 @@ final class QuickActionsController: ObservableObject {
                 // never be parked on a pass that will not finish. `remove`
                 // is idempotent.
                 transcription.endSpeakerFinalization(id)
+                transcription.endPreparingTranscript(id)
             }
             guard let self else { return }
             var updated = recording

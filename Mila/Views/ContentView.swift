@@ -298,6 +298,7 @@ struct ContentView: View {
         .onChange(of: shareImporter.lastImport) { _, completion in
             if let completion { selection = .recording(completion.recordingID) }
         }
+        .modifier(OpenSavedRecording(selection: $selection))
         .onChange(of: columnVisibility) { _, _ in
             // Sidebar visibility changed — ping the AppDelegate so it
             // re-applies the withinWindow blending on the (possibly

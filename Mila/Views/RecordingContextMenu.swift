@@ -192,6 +192,7 @@ private struct RecordingContextMenu: ViewModifier {
             // status even though the enqueue itself no-ops.
             let isBusy = transcription.activeRecordingID == recording.id
                 || transcription.pendingIDs.contains(recording.id)
+                || transcription.preparingTranscriptIDs.contains(recording.id)
                 // An "End Conversation Here" audio cut is still running; a
                 // re-run now would read the full audio and bring the removed
                 // lines back (#357). `prepareForRetranscription` refuses too.
@@ -222,7 +223,8 @@ private struct RecordingContextMenu: ViewModifier {
                 Button("Send to \(llm.tool.displayName)…") {
                     showingSendSheet = true
                 }
-                .disabled(recording.fullText.isEmpty && recording.segments.isEmpty)
+                .disabled((recording.fullText.isEmpty && recording.segments.isEmpty)
+                          || transcription.hasUnfinishedTranscript(recording))
                 // Per-recording summary language. Picking one persists it on
                 // the live row and regenerates right away, so the user sees
                 // the summary + action items come back in that language
@@ -246,7 +248,7 @@ private struct RecordingContextMenu: ViewModifier {
             Button("Export Subtitles (.srt)…") {
                 exportSRT()
             }
-            .disabled(recording.segments.isEmpty)
+            .disabled(recording.segments.isEmpty || transcription.hasUnfinishedTranscript(recording))
             Button("Reveal in Finder") {
                 NSWorkspace.shared.activateFileViewerSelecting([store.audioURL(for: recording)])
             }
@@ -271,7 +273,8 @@ private struct RecordingContextMenu: ViewModifier {
         // not have its status/language flipped under an in-flight pass, because
         // `enqueue` would then no-op the re-run while the store mutation stuck.
         guard transcription.activeRecordingID != recording.id,
-              !transcription.pendingIDs.contains(recording.id)
+              !transcription.pendingIDs.contains(recording.id),
+              !transcription.preparingTranscriptIDs.contains(recording.id)
         else { return }
         // Mutate only language+status on the LIVE record so we don't clobber a
         // since-compressed `.m4a` audioFileName back to a deleted `.wav`.

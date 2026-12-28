@@ -25,6 +25,19 @@ final class RecordingStorageSettingsTests: XCTestCase {
 
     // MARK: - RecordingStorageSettings
 
+    func test_asking_for_a_name_is_on_until_the_user_turns_it_off() {
+        XCTAssertFalse(RecordingStorageSettings(defaults: defaults).skipsNamingSheet)
+        XCTAssertNil(defaults.object(forKey: "recordings.skipNamingSheet"), "nothing is written until then")
+
+        RecordingStorageSettings(defaults: defaults).skipsNamingSheet = true
+        XCTAssertEqual(defaults.object(forKey: "recordings.skipNamingSheet") as? Bool, true)
+        let relaunched = RecordingStorageSettings(defaults: defaults)
+        XCTAssertTrue(relaunched.skipsNamingSheet)
+
+        relaunched.skipsNamingSheet = false
+        XCTAssertFalse(RecordingStorageSettings(defaults: defaults).skipsNamingSheet)
+    }
+
     func test_settings_starts_with_no_custom_directory_by_default() {
         let settings = RecordingStorageSettings(defaults: defaults)
         XCTAssertNil(settings.customDirectory)

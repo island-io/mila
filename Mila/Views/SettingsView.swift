@@ -372,6 +372,7 @@ private struct LiveInputLevelMeter: View {
 
 private struct AudioSettingsTab: View {
     @EnvironmentObject private var settings: AudioInputSettings
+    @EnvironmentObject private var storage: RecordingStorageSettings
     @EnvironmentObject private var monitor: InputLevelMonitor
     @EnvironmentObject private var actions: QuickActionsController
     @EnvironmentObject private var liveAI: LiveAISettings
@@ -478,6 +479,19 @@ private struct AudioSettingsTab: View {
                     .disabled(!liveAI.isLiveAIAvailable)
                     .accessibilityIdentifier("liveAI.transcribeWhileRecording.toggle")
                 Text(transcribeWhileRecordingCaption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider().padding(.vertical, 4)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Save without asking for a name",
+                       isOn: $storage.skipsNamingSheet)
+                    .toggleStyle(.switch)
+                    .accessibilityIdentifier("recordings.skipNamingSheet.toggle")
+                Text("When you stop, Mila saves the recording and opens it. Click its title to rename it. AI title suggestions still run if you turned them on, but never replace a title you typed.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

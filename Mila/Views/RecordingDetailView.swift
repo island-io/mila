@@ -40,8 +40,12 @@ struct RecordingDetailView: View {
     /// both write here on every scrolled frame; holding this in `@State` would
     /// re-lay out the whole transcript each time.
     @State private var follow = FollowCoordinator()
-    @State private var isEditingTitle = false
-    @State private var titleDraft = ""
+    /// Not private, so a test can start with the title editor open.
+    @State var isEditingTitle = false
+    @State var titleDraft = ""
+    /// The title when the editor opened. A suggested title can arrive while
+    /// it is open.
+    @State var titleBeforeEdit = ""
     /// Set when the user picks a merge target in the speaker popover; drives
     /// the confirmation alert, which is what actually performs the merge.
     @State private var pendingMerge: PendingSpeakerMerge?
@@ -123,7 +127,12 @@ struct RecordingDetailView: View {
         // between recordings rebuilds this view and `onAppear` configures
         // the player for the new one.
         .onAppear { configurePlayer() }
-        .onDisappear { teardownPlayer() }
+        .onDisappear {
+            // The page can change by itself while a title is being typed,
+            // and then the field never loses focus.
+            commitTitle()
+            teardownPlayer()
+        }
         // Closing the main window only hides it (the menu-bar design), so
         // `onDisappear` does not run and playback would carry on with no
         // window and no pause control. Pause, don't tear down: reopening
@@ -135,8 +144,15 @@ struct RecordingDetailView: View {
         // A `.milashare` import that replaces THIS recording keeps its id —
         // so nothing above rebuilds — but swaps the audio file and deletes
         // the old one. Re-point the player or it keeps playing a file that
-        // is gone.
-        .onChange(of: recording.audioFileName) { _, _ in configurePlayer() }
+        // is gone. Compressing a recording changes only the extension: the
+        // audio is the same, and it may be playing, so that carries on.
+        .onChange(of: recording.audioFileName) { old, new in
+            if (old as NSString).deletingPathExtension == (new as NSString).deletingPathExtension {
+                continuePlayingFromNewFile()
+            } else {
+                configurePlayer()
+            }
+        }
         // "End Conversation Here" swaps in a shorter audio file under the SAME
         // name, and the player still holds the old one open. The store bumps
         // an explicit per-recording revision for exactly that swap — not
@@ -230,6 +246,7 @@ struct RecordingDetailView: View {
 
     private func beginTitleEdit() {
         titleDraft = recording.title
+        titleBeforeEdit = recording.title
         isEditingTitle = true
         // Defer focus to next runloop tick so the TextField is actually in
         // the view hierarchy before we ask it to grab keyboard focus.
@@ -239,7 +256,8 @@ struct RecordingDetailView: View {
     private func commitTitle() {
         guard isEditingTitle else { return }
         let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty, trimmed != recording.title {
+        // Not typed into: leave the title alone, it may have changed since.
+        if !trimmed.isEmpty, titleDraft != titleBeforeEdit, trimmed != recording.title {
             store.rename(recording, to: trimmed)
         }
         isEditingTitle = false
@@ -312,7 +330,7 @@ struct RecordingDetailView: View {
             } label: {
                 Image(systemName: "captions.bubble")
             }
-            .disabled(recording.segments.isEmpty)
+            .disabled(recording.segments.isEmpty || transcription.hasUnfinishedTranscript(recording))
             .help("Export subtitles (.srt) for the original video/audio")
         }
     }
@@ -372,12 +390,18 @@ struct RecordingDetailView: View {
             .isEmpty
     }
 
-    /// Queued for or inside a transcription pass. One predicate for the
-    /// header's Re-transcribe menu and the AI overview's regenerate /
-    /// summary-language entries, so the two cannot disagree about whether
-    /// the transcript is about to change under a summary call.
+    /// The page was opened by a Stop that is still working on the transcript.
+    private var isPreparingTranscript: Bool {
+        transcription.preparingTranscriptIDs.contains(recording.id)
+    }
+
+    /// Queued for or inside a transcription pass, or about to be. One
+    /// predicate for the header's Re-transcribe menu and the AI overview's
+    /// regenerate / summary-language entries, so the two cannot disagree
+    /// about whether the transcript is about to change under a summary call.
     private var isTranscriptionBusy: Bool {
-        transcription.activeRecordingID == recording.id
+        isPreparingTranscript
+            || transcription.activeRecordingID == recording.id
             || transcription.pendingIDs.contains(recording.id)
             // An "End Conversation Here" audio cut is still running: a
             // re-transcription now would read the full audio and write the
@@ -406,6 +430,9 @@ struct RecordingDetailView: View {
         /// disabled (see `busy` in `actionButtons`), so pointing the user
         /// at it would be a dead end.
         case waitingInQueue
+        /// Just stopped: the transcript is still being put together, and
+        /// Transcribe is disabled.
+        case preparing
         /// Idle: invite the user to start a transcription themselves.
         case clickTranscribe
         /// Idle because the user stopped the transcription to run it later
@@ -428,10 +455,12 @@ struct RecordingDetailView: View {
     /// case without building the view.
     static func emptyTranscriptPlaceholder(isActive: Bool,
                                            isQueued: Bool,
+                                           isPreparing: Bool = false,
                                            isDeferred: Bool = false,
                                            failureReason: String? = nil) -> EmptyTranscriptPlaceholder? {
         if isActive { return nil }
         if isQueued { return .waitingInQueue }
+        if isPreparing { return .preparing }
         if isDeferred { return .stopped }
         if let failureReason {
             return .failed(reason: failureReason,
@@ -488,6 +517,7 @@ struct RecordingDetailView: View {
                     let id = recording.id
                     Task { await transcription.retryUntranscribedSpans(of: id) }
                 }
+                .disabled(isPreparingTranscript)
                 .controlSize(.small)
                 .help("Transcribe just the missing parts of the audio and add them to the transcript in place.")
                 .accessibilityIdentifier("recording.retryMissingParts")
@@ -537,10 +567,13 @@ struct RecordingDetailView: View {
                 Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if recording.segments.isEmpty {
+        } else if recording.segments.isEmpty || transcription.hasUnfinishedTranscript(recording) {
+            // Unfinished: hidden, as in the naming sheet, so nothing is
+            // changed here only to be overwritten.
             let placeholder = Self.emptyTranscriptPlaceholder(
                 isActive: transcription.activeRecordingID == recording.id && !queuedAgain,
                 isQueued: queuedAgain,
+                isPreparing: isPreparingTranscript,
                 isDeferred: recording.isTranscriptionDeferred,
                 failureReason: recording.visibleTranscriptionFailureReason
             )
@@ -564,6 +597,12 @@ struct RecordingDetailView: View {
                     Text("Transcription will start when the recording ahead of it finishes.")
                 } actions: {
                     stopTranscribingButton
+                }
+            } else if placeholder == .preparing {
+                ContentUnavailableView {
+                    Label("Getting the transcript ready", systemImage: "hourglass")
+                } description: {
+                    Text("It will appear here when it's done.")
                 }
             } else if placeholder == .stopped {
                 ContentUnavailableView {
@@ -660,6 +699,7 @@ struct RecordingDetailView: View {
                             // once per segment.
                             let distinctSpeakers = distinctSpeakerIDs
                             let lineCounts = lineCountsBySpeaker
+                            let isPreparing = isPreparingTranscript
                             // One active id per render drives BOTH the highlight and
                             // the scroll target, so they can never disagree.
                             let activeID = activeSegmentID
@@ -689,18 +729,20 @@ struct RecordingDetailView: View {
                                            },
                                            // Only when the speaker has another
                                            // line to keep — see `lineCountsBySpeaker`.
-                                           onSplit: (seg.speaker.map { lineCounts[$0] ?? 0 } ?? 0) > 1
+                                           // None of these three while a pass that
+                                           // would undo them is still running.
+                                           onSplit: !isPreparing && (seg.speaker.map { lineCounts[$0] ?? 0 } ?? 0) > 1
                                                ? {
                                                    store.splitSegmentSpeaker(segmentID: seg.id,
                                                                              recordingID: recording.id)
                                                }
                                                : nil,
-                                           onMoveLine: { target in
+                                           onMoveLine: isPreparing ? nil : { target in
                                                store.reassignSegmentSpeaker(segmentID: seg.id,
                                                                             toSpeaker: target,
                                                                             recordingID: recording.id)
                                            },
-                                           onRequestMerge: { source, target in
+                                           onRequestMerge: isPreparing ? nil : { source, target in
                                                pendingMerge = PendingSpeakerMerge(
                                                    source: source,
                                                    target: target,
@@ -1089,7 +1131,7 @@ struct RecordingDetailView: View {
     private var playbackBar: some View {
         if let player {
             HStack {
-                PlayPauseButton(player: player)
+                PlayPauseButton(player: player, reopenFile: continuePlayingFromNewFile)
                 Slider(value: Binding(get: { currentTime },
                                       set: { seek(to: $0) }),
                        in: 0...max(recording.duration, 0.1))
@@ -1218,28 +1260,54 @@ struct RecordingDetailView: View {
 
     private func configurePlayer() {
         teardownPlayer()
-        let url = store.audioURL(for: recording)
-        let item = AVPlayerItem(url: url)
+        let p = AVPlayer(playerItem: makePlayerItem())
+        // `defaultRate` (macOS 13+) is what a bare `play()` resumes at, so
+        // PlayPauseButton needs no knowledge of the speed setting.
+        p.defaultRate = Float(PlaybackSpeed.nearest(to: playbackSpeed).rawValue)
+        observeTime(of: p)
+        player = p
+    }
+
+    /// The player itself stays, and with it the speed, playing or paused, and
+    /// the button that watches it.
+    private func continuePlayingFromNewFile() {
+        guard let player else { return }
+        let item = makePlayerItem()
+        // Before the swap, so nothing plays from the start. `AVPlayer` stops
+        // at the end of the file if this is past it.
+        item.seek(to: CMTime(seconds: currentTime, preferredTimescale: 600),
+                  toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
+        // Observed anew: the old observer would report 0:00 during the swap.
+        stopObservingTime()
+        player.replaceCurrentItem(with: item)
+        observeTime(of: player)
+    }
+
+    private func makePlayerItem() -> AVPlayerItem {
+        let item = AVPlayerItem(url: store.audioURL(for: recording))
         // `.timeDomain` is Apple's recommended algorithm for voice — it keeps
         // pitch natural at 0.5×/2× and costs less than AVPlayer's `.spectral`
         // default, which smears speech at the higher rates.
         item.audioTimePitchAlgorithm = .timeDomain
-        let p = AVPlayer(playerItem: item)
-        // `defaultRate` (macOS 13+) is what a bare `play()` resumes at, so
-        // PlayPauseButton needs no knowledge of the speed setting.
-        p.defaultRate = Float(PlaybackSpeed.nearest(to: playbackSpeed).rawValue)
-        timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30),
-                                                  queue: .main) { time in
-            currentTime = time.seconds.isFinite ? time.seconds : 0
-        }
-        player = p
+        return item
     }
 
-    private func teardownPlayer() {
+    private func observeTime(of player: AVPlayer) {
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30),
+                                                      queue: .main) { time in
+            currentTime = time.seconds.isFinite ? time.seconds : 0
+        }
+    }
+
+    private func stopObservingTime() {
         if let player, let observer = timeObserver {
             player.removeTimeObserver(observer)
         }
         timeObserver = nil
+    }
+
+    private func teardownPlayer() {
+        stopObservingTime()
         player?.pause()
         player = nil
     }
@@ -1291,6 +1359,8 @@ struct RecordingDetailView: View {
 
 private struct PlayPauseButton: View {
     let player: AVPlayer
+    /// Gives the player a new item for the recording's file.
+    let reopenFile: () -> Void
     /// Stable local state. The previous design wrapped the player in a
     /// `PlayerBridge` ObservableObject and used `@ObservedObject`,
     /// which RE-INSTANTIATED the bridge (and a fresh KVO observer)
@@ -1310,6 +1380,9 @@ private struct PlayPauseButton: View {
             if player.timeControlStatus == .playing {
                 player.pause()
             } else {
+                // An item whose file couldn't be read, such as on a drive
+                // that was unplugged, stays failed when the file is back.
+                if player.currentItem?.status == .failed { reopenFile() }
                 // AVPlayer parks at end-of-item when playback finishes and
                 // a bare play() there is a no-op — the button looked dead
                 // after a memo played to the end until the user dragged the

@@ -57,6 +57,18 @@ final class RecordingDetailPlaceholderTests: XCTestCase {
         )
     }
 
+    /// Stop is still working on the transcript, and Transcribe is disabled.
+    func test_a_transcript_being_prepared_does_not_invite_transcription() {
+        XCTAssertEqual(
+            RecordingDetailView.emptyTranscriptPlaceholder(isActive: false, isQueued: false, isPreparing: true),
+            .preparing
+        )
+        XCTAssertEqual(
+            RecordingDetailView.emptyTranscriptPlaceholder(isActive: false, isQueued: true, isPreparing: true),
+            .waitingInQueue
+        )
+    }
+
     /// #376: a failed transcription used to show "No transcript yet" with
     /// nothing saying it had failed, let alone why.
     func test_failed_recording_says_why() {

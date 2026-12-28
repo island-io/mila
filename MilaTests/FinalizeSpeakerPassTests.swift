@@ -75,7 +75,7 @@ final class FinalizeSpeakerPassTests: XCTestCase {
 
     override func tearDown() async throws {
         diarizer.stop()
-        for name in ["diarization", "language", "llm", "live", "voice"] {
+        for name in ["diarization", "language", "llm", "live", "voice", "storage"] {
             UserDefaults().removePersistentDomain(forName: "\(Self.suite).\(name)")
         }
         try? FileManager.default.removeItem(at: tempRoot)
@@ -611,6 +611,64 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         try FileManager.default.moveItem(at: elsewhere, to: store.recordingsDirectory)
         try await waitUntil("the labels") { speakers(recording.id) == ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"] }
         XCTAssertFalse(controller.isWaitingForRecordingsDrive)
+    }
+
+    // MARK: - With "Save without asking for a name" on (#288)
+
+    /// The recording's page is up from the start of Stop and says "Getting the
+    /// transcript ready". That ends with Stop, however long the late pass takes
+    /// and however it ends.
+    func test_a_stuck_helper_does_not_keep_the_opened_page_waiting() async throws {
+        let storage = RecordingStorageSettings(defaults: UserDefaults(suiteName: "\(Self.suite).storage")!)
+        storage.skipsNamingSheet = true
+        controller.storageSettings = storage
+        for ending in ["labels", "no labels", "moved to the trash", "deleted"] {
+            var letThePassFinish = false
+            controller.speakerPassForTesting = { [self] in
+                try? await waitUntil("the pass may finish") { letThePassFinish }
+                if ending == "moved to the trash" { store.softDelete($0) }
+                if ending == "deleted" { store.permanentlyDelete($0) }
+                return ending == "no labels" ? nil : labelled($0, ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
+            }
+            try await startRecording(ending)
+            try await transcribeLiveUntilTheHelperIsStuck()
+            var waiting: [Set<UUID>] = []
+            let page = transcription.$preparingTranscriptIDs.sink { waiting.append($0) }
+            await controller.stopRecording()
+
+            let id = try XCTUnwrap(controller.takeSavedRecordingToOpen(), ending)
+            XCTAssertTrue(waiting.contains([id]), "\(ending): it waited during Stop")
+            XCTAssertEqual(store.recordings.first { $0.id == id }?.status, .completed, ending)
+            XCTAssertTrue(transcription.isAwaitingSpeakerFinalization(id), "\(ending): the pass is running")
+            XCTAssertEqual(transcription.preparingTranscriptIDs, [], "\(ending): during the pass")
+
+            letThePassFinish = true
+            await controller.awaitFinalizeTails()
+            XCTAssertEqual(transcription.preparingTranscriptIDs, [], "\(ending): after the pass")
+            page.cancel()
+        }
+    }
+
+    /// The ordinary pass, for a recording with many live speakers, also when
+    /// it has to wait for the recordings drive first.
+    func test_speakers_merged_on_the_opened_page_during_the_pass_stay_merged() async throws {
+        for driveWasGone in [false, true] {
+            let recording = try addRecording((0..<4).map { ("SPEAKER_0\($0)", 2) })
+            transcription.beginPreparingTranscript(recording.id)
+            controller.speakerPassForTesting = { [self] in
+                store.mergeSpeakers(from: "SPEAKER_03", into: "SPEAKER_00", recordingID: $0.id)
+                return labelled($0, ["SPEAKER_00", "SPEAKER_00", "SPEAKER_00", "SPEAKER_01"])
+            }
+
+            controller.finalizeTailWhenAudioIsBack(for: recording, liveTranscriptIsAuthoritative: true,
+                                                   driveWasGone: driveWasGone)
+            XCTAssertEqual(transcription.preparingTranscriptIDs, [], "the page allows merging")
+            try await waitUntil("the pass is done") { [self] in
+                !transcription.isAwaitingSpeakerFinalization(recording.id)
+            }
+            XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", "SPEAKER_01", "SPEAKER_02", "SPEAKER_00"],
+                           "drive gone: \(driveWasGone)")
+        }
     }
 
     // MARK: - Quitting during the pass
