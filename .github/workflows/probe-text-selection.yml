@@ -1,5 +1,5 @@
-# TEMPORARY, removed again before review: runs the summary menu tests with and
-# without the fix on the macOS versions we can't try locally (#488).
+# TEMPORARY, removed again before review: prints how selectable text behaves
+# on the macOS versions we can't try locally (#488).
 name: Probe text selection
 on: pull_request
 permissions:
@@ -15,31 +15,10 @@ jobs:
         os: [macos-26, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    env:
-      TEST_RUNNER_MILA_MENU_E2E: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          submodules: recursive
-          fetch-depth: 0
-      - run: brew install xcodegen
-      - name: With the fix
-        if: always()
-        run: |
-          sw_vers; xcodebuild -version
-          make project >/dev/null
-          xcodebuild -project Mila.xcodeproj -scheme Mila -derivedDataPath build -destination 'platform=macOS' \
-            -only-testing:MilaTests/SummaryContextMenuTests -test-timeouts-enabled YES \
-            -default-test-execution-time-allowance 60 test > new.log 2>&1 || true
-          grep -E "SummaryContextMenuTests|error:|Executed|TEST " new.log | grep -v started | cut -c1-600 | head -120
-      - name: Without the fix
-        if: always()
-        run: |
-          git checkout -q origin/main -- Mila/Views/AIOverviewSection.swift Mila/Views/RecordingDetailView.swift
-          rm Mila/Views/SelectableTextContextMenu.swift
-          make project >/dev/null
-          xcodebuild -project Mila.xcodeproj -scheme Mila -derivedDataPath build -destination 'platform=macOS' \
-            -only-testing:MilaTests/SummaryContextMenuTests -test-timeouts-enabled YES \
-            -default-test-execution-time-allowance 60 test > old.log 2>&1 || true
-          grep -E "SummaryContextMenuTests|error:|Executed|TEST " old.log | grep -v started | cut -c1-600 | head -120
+      - run: |
+          xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 .github/probe/*.swift -o /tmp/probe
+          /tmp/probe & P=$!; sleep 45; kill $P 2>/dev/null || true; wait $P || true
