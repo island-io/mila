@@ -7,8 +7,8 @@ extension View {
     /// Selectable text is drawn with an AppKit text view on top, and that view
     /// answers a right-click with the standard Cut / Copy / Font menu, so a
     /// plain `.contextMenu` on the same `Text` never opens over the glyphs
-    /// (seen on macOS 27). Attaching the menu to a wrapper doesn't help
-    /// either: the text view is still hit first.
+    /// (seen on macOS 15, 26 and 27). Attaching the menu to a wrapper doesn't
+    /// help either: the text view is still hit first.
     ///
     /// This puts the menu on a clear layer above the text that takes ONLY
     /// right-clicks and control-clicks. Everything else falls through to
