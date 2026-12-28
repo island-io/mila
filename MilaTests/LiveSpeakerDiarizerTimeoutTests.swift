@@ -155,45 +155,6 @@ final class LiveSpeakerDiarizerTimeoutTests: XCTestCase {
         XCTAssertFalse(diarizer.didTimeOut, "the next recording starts clean")
     }
 
-    /// The next recording can already be running when a daemon is given up on.
-    /// Its audio so far is replayed at once, while the new daemon still loads.
-    func test_what_is_skipped_until_the_replacement_is_ready_counts_as_missing() async {
-        diarizer.requestTimeout = .milliseconds(200)
-        await launch(stuckDaemon)
-        await diarizer.process(samples: samples(), startSeconds: 0, endSeconds: 2)
-        diarizer.reset()
-
-        submit(1)
-        await diarizer.awaitPending()
-        XCTAssertTrue(diarizer.didTimeOut, "the opening of the next recording has no label")
-
-        diarizer.reset()
-        diarizer.requestTimeout = .seconds(10)
-        await launch(healthyDaemon)
-        diarizer.stop()
-        submit(1)
-        await diarizer.awaitPending()
-        XCTAssertFalse(diarizer.didTimeOut, "an ordinary cold start is as before")
-    }
-
-    /// Only the recording right after a given-up daemon can lose its opening to
-    /// the replacement, also when that replacement never becomes ready.
-    func test_a_replacement_that_never_starts_does_not_mark_later_recordings() async {
-        diarizer.requestTimeout = .milliseconds(200)
-        await launch(stuckDaemon)
-        await diarizer.process(samples: samples(), startSeconds: 0, endSeconds: 2)
-        diarizer.reset()
-        submit(1)
-        await diarizer.awaitPending()
-        XCTAssertTrue(diarizer.didTimeOut)
-        diarizer.stop()
-
-        diarizer.reset()
-        submit(1)
-        await diarizer.awaitPending()
-        XCTAssertFalse(diarizer.didTimeOut)
-    }
-
     /// The offline pass is skipped for three live speakers or fewer, which
     /// after a timeout would leave the missing labels missing.
     func test_after_a_timeout_the_offline_pass_runs_whatever_the_live_count() {

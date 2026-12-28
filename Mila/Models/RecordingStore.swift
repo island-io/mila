@@ -379,7 +379,9 @@ final class RecordingStore: ObservableObject {
         // is still being read by the transcription queue (whisper +
         // diarizer subprocess) — transcoding + deleting its WAV mid-flight
         // would break those reads.
-        guard rec.status == .completed else { return }
+        // The speaker pass after Stop also reads the WAV. It compresses the
+        // recording itself once it is done.
+        guard rec.status == .completed, !(isTranscriptEditBlocked?(id) ?? false) else { return }
         let src = audioURL(for: rec)
         guard src.pathExtension.lowercased() == "wav",
               FileManager.default.fileExists(atPath: src.path) else { return }
@@ -422,10 +424,12 @@ final class RecordingStore: ObservableObject {
         // "file not found" and the recording would be stuck `.failed` with the
         // OLD transcript. By bailing when the status is no longer `.completed`,
         // we leave the WAV untouched for the in-flight pass; that pass will
-        // re-spawn compression when it finishes.
+        // re-spawn compression when it finishes. Likewise for a speaker pass
+        // that started meanwhile.
         guard let idx = recordings.firstIndex(where: { $0.id == id }),
               recordings[idx].audioFileName == rec.audioFileName,
-              recordings[idx].status == .completed else {
+              recordings[idx].status == .completed,
+              !(isTranscriptEditBlocked?(id) ?? false) else {
             try? FileManager.default.removeItem(at: dst)
             return
         }

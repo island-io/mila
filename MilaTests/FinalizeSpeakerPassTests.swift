@@ -85,7 +85,7 @@ final class FinalizeSpeakerPassTests: XCTestCase {
     private func addRecording(_ lines: [(speaker: String?, seconds: Double)]
                                   = [("SPEAKER_00", 2), ("SPEAKER_01", 2), (nil, 2)]) throws -> Recording {
         let url = store.recordingsDirectory.appendingPathComponent("call.wav")
-        try TestSupport.writeStereo48kSineWav(at: url, durationSeconds: 0.6)
+        _ = try TestSupport.writeSineWav(at: url, durationSeconds: 0.6)
         var end = 0.0
         let segments = lines.map { line in
             defer { end += line.seconds }
@@ -198,10 +198,24 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", nil, "SPEAKER_01", "SPEAKER_01"])
     }
 
-    /// Nothing in Recently Deleted goes to an LLM, including one deleted while
-    /// the pass was running.
-    func test_a_recording_moved_to_the_trash_during_the_pass_is_not_summarized() async throws {
-        let recording = try addRecording()
+    /// The same for the ordinary pass, which replaces every label.
+    func test_lines_added_during_an_ordinary_pass_do_not_cost_the_others_their_labels() async throws {
+        let recording = try addRecording((0..<4).map { ("SPEAKER_0\($0)", 2) })
+        controller.speakerPassForTesting = { [self] in
+            var row = $0
+            row.segments.insert(TranscriptSegment(start: 1.9, end: 2, text: "recovered"), at: 1)
+            store.update(row)
+            return labelled($0, ["SPEAKER_00", "SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
+        }
+
+        controller.finalizeTail(for: recording, liveTranscriptIsAuthoritative: true)
+        await controller.awaitFinalizeTails()
+
+        XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", nil, "SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
+    }
+
+    /// Turns the summary on, with an LLM that answers "summary".
+    private func summarizeEveryRecording() throws -> RecordingSummarizer {
         let settings = LLMSettings(defaults: UserDefaults(suiteName: "\(Self.suite).llm")!)
         settings.tool = .claude
         let live = try XCTUnwrap(controller.liveAISettings)
@@ -210,6 +224,14 @@ final class FinalizeSpeakerPassTests: XCTestCase {
                                              runLLM: { _, _, _, _, _, _, _, _, _, _, _ in "summary" })
         controller.llmSettings = settings
         controller.summarizer = summarizer
+        return summarizer
+    }
+
+    /// Nothing in Recently Deleted goes to an LLM, including one deleted while
+    /// the pass was running.
+    func test_a_recording_moved_to_the_trash_during_the_pass_is_not_summarized() async throws {
+        let recording = try addRecording()
+        let summarizer = try summarizeEveryRecording()
         controller.speakerPassForTesting = { [self] in
             store.softDelete($0)
             return labelled($0, ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
@@ -330,18 +352,47 @@ final class FinalizeSpeakerPassTests: XCTestCase {
 
     /// Three lines of live transcript, each sent to `helper` for a label.
     private func transcribeLive(labelledBy helper: String) async {
-        let starts = [0.0, 2, 4]
+        transcribeThreeLines()
+        diarizer.reset()
+        await launch(helper)
+        for start in [0.0, 2, 4] { askForLabel(at: start) }
+    }
+
+    private func transcribeThreeLines() {
         transcriber.start(language: "en")
-        transcriber.seedForTesting(starts.map {
+        transcriber.seedForTesting([0.0, 2, 4].map {
             LiveSegment(id: UUID(), startSeconds: $0, endSeconds: $0 + 2, text: "line", speaker: nil, stable: true)
         })
-        diarizer.reset()
+    }
+
+    private func launch(_ helper: String) async {
         await diarizer.launchDaemon(executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", helper])
         XCTAssertTrue(diarizer.isReady, String(describing: diarizer.lastError))
-        for start in starts {
-            diarizer.submit(samples: [Float](repeating: 0.1, count: 32_000),
-                            startSeconds: start, endSeconds: start + 2)
-        }
+    }
+
+    private func askForLabel(at start: Double) {
+        diarizer.submit(samples: [Float](repeating: 0.1, count: 32_000),
+                        startSeconds: start, endSeconds: start + 2)
+    }
+
+    /// Like `transcribeLive`, with the first line spoken before `helper` is
+    /// ready. nil: it never is.
+    private func transcribeLiveWhileTheHelperLoads(_ helper: String?, resets: Int = 1) async {
+        transcribeThreeLines()
+        for _ in 0..<resets { diarizer.reset() }
+        askForLabel(at: 0)
+        await diarizer.awaitPending()
+        if let helper { await launch(helper) }
+        for start in [2.0, 4] { askForLabel(at: start) }
+    }
+
+    /// Stop the recording in progress and start `name` before Stop is done.
+    private func stopWhileStarting(_ name: String) async throws {
+        let stop = Task { await controller.stopRecording() }
+        try await waitUntil("Stop frees the record button") { controller.activeJob == .none }
+        try await startRecording(name)
+        XCTAssertTrue(controller.isFinalizingRecording, "\(name) starts while the other one still waits")
+        await stop.value
     }
 
     private func transcribeLiveUntilTheHelperIsStuck() async throws {
@@ -369,11 +420,7 @@ final class FinalizeSpeakerPassTests: XCTestCase {
             .trimmingCharacters(in: .whitespacesAndNewlines)))
 
         let pressed = Date()
-        let stop = Task { await controller.stopRecording() }
-        try await waitUntil("Stop frees the record button") { controller.activeJob == .none }
-        try await startRecording("Second")
-        XCTAssertTrue(controller.isFinalizingRecording, "the second one starts while the first still waits")
-        await stop.value
+        try await stopWhileStarting("Second")
         XCTAssertLessThan(Date().timeIntervalSince(pressed), 5)
 
         let first = try XCTUnwrap(store.recordings.first)
@@ -396,6 +443,60 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         XCTAssertEqual(passes, [first.id], "the second recording needs no late pass")
     }
 
+    /// The next recording can start while the stuck helper is still waited for.
+    /// Its audio so far is then labelled at once, before a new helper is ready.
+    /// The app resets the diarizer once at the hand-over and once more when it
+    /// connects the recording.
+    func test_the_next_recording_gets_the_labels_its_opening_missed() async throws {
+        for resets in [0, 1] {
+            for helper in [workingHelper, nil] {
+                let what = "\(resets) more resets, helper ready: \(helper != nil)"
+                var passes: [UUID] = []
+                controller.speakerPassForTesting = { [self] in
+                    passes.append($0.id)
+                    return labelled($0, ["SPEAKER_00", "SPEAKER_00", "SPEAKER_00"])
+                }
+                try await startRecording("First")
+                try await transcribeLiveUntilTheHelperIsStuck()
+                try await stopWhileStarting("Second")
+                await transcribeLiveWhileTheHelperLoads(helper, resets: resets)
+                await controller.stopRecording()
+                await controller.awaitFinalizeTails()
+
+                let second = try XCTUnwrap(store.recordings.first)
+                XCTAssertTrue(passes.contains(second.id), what)
+                XCTAssertEqual(second.segments.map(\.speaker), ["SPEAKER_00", "SPEAKER_00", "SPEAKER_00"], what)
+
+                // The one after it starts from nothing, as it always did.
+                try await startRecording("Third")
+                await transcribeLiveWhileTheHelperLoads(workingHelper)
+                await controller.stopRecording()
+                await controller.awaitFinalizeTails()
+                let third = try XCTUnwrap(store.recordings.first)
+                XCTAssertEqual(third.segments.map(\.speaker), [nil, "SPEAKER_00", "SPEAKER_00"], what)
+                XCTAssertFalse(passes.contains(third.id), "an ordinary cold start is no timeout: \(what)")
+            }
+        }
+    }
+
+    /// A third recording started during the second one's Stop.
+    func test_a_missed_opening_is_not_forgotten_when_yet_another_recording_starts() async throws {
+        controller.speakerPassForTesting = { [self] in labelled($0, ["SPEAKER_00", "SPEAKER_00", "SPEAKER_00"]) }
+        try await startRecording("First")
+        try await transcribeLiveUntilTheHelperIsStuck()
+        try await stopWhileStarting("Second")
+        diarizer.stopWaitLimit = .seconds(10)
+        await transcribeLiveWhileTheHelperLoads(
+            workingHelper.replacingOccurrences(of: "  printf", with: "  sleep 0.3; printf"))
+        try await stopWhileStarting("Third")
+        await controller.awaitFinalizeTails()
+
+        let second = try XCTUnwrap(store.recordings.first)
+        XCTAssertEqual(second.segments.map(\.speaker), ["SPEAKER_00", "SPEAKER_00", "SPEAKER_00"])
+        await controller.stopRecording()
+        await controller.awaitFinalizeTails()
+    }
+
     /// Both at once: the drive is unplugged at Stop (#484) and the helper is
     /// stuck. The labels have to wait for the audio, not be given up.
     func test_the_late_labels_come_in_once_an_unplugged_drive_is_back() async throws {
@@ -415,14 +516,24 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         XCTAssertFalse(controller.isWaitingForRecordingsDrive)
     }
 
-    // MARK: - Quitting during the pass
+    // MARK: - A pass that has to run again
 
     func test_labels_cut_short_by_quitting_come_in_after_a_relaunch() async throws {
+        try await runThePassAfterARelaunch(becauseMilaQuit: true)
+    }
+
+    /// Its time limit can be up because the GPU still hangs. One more try, on
+    /// a fresh launch.
+    func test_labels_of_a_failed_pass_come_in_after_a_relaunch() async throws {
+        try await runThePassAfterARelaunch(becauseMilaQuit: false)
+    }
+
+    private func runThePassAfterARelaunch(becauseMilaQuit quits: Bool) async throws {
         try await startRecording("Quit")
         try await transcribeLiveUntilTheHelperIsStuck()
         controller.speakerPassForTesting = { [self] in
             store.setSpeakerName("Alice", forSpeaker: "SPEAKER_00", recordingID: $0.id)
-            await transcription.shutdown()
+            if quits { await transcription.shutdown() }
             return nil
         }
         await controller.stopRecording()
@@ -498,10 +609,10 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         XCTAssertTrue(row.awaitsSpeakerPass)
     }
 
-    /// Only a recording that will get its pass at the next launch may go
-    /// without subtitles until then.
-    func test_quitting_during_an_ordinary_pass_still_writes_the_subtitles() async throws {
+    /// Quitting must not wait for an LLM, nor leave one running.
+    func test_quitting_during_an_ordinary_pass_writes_the_subtitles_and_no_summary() async throws {
         let recording = try addRecording((0..<4).map { ("SPEAKER_0\($0)", 2) })
+        let summarizer = try summarizeEveryRecording()
         controller.speakerPassForTesting = { [self] _ in
             await transcription.shutdown()
             return nil
@@ -511,6 +622,36 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         await controller.awaitFinalizeTails()
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: srtURL.path))
+        await summarizer.awaitInFlight(recording.id)
+        XCTAssertNil(store.recordings.first { $0.id == recording.id }?.summary)
+        XCTAssertEqual(store.recordings.first { $0.id == recording.id }?.audioFileName, "call.wav")
+    }
+
+    /// Settings → Storage → "Compress existing recordings" replaces the WAV the
+    /// pass is reading. It can be asked for before the pass or during it.
+    func test_the_audio_is_not_compressed_during_the_pass() async throws {
+        for alreadyCompressing in [false, true] {
+            let recording = try addRecording()
+            let audio = { [self] in store.recordings.first { $0.id == recording.id }?.audioFileName }
+            store.isTranscriptEditBlocked = { [self] in transcription.isAwaitingSpeakerFinalization($0) }
+            var compressing: Task<Void, Never>?
+            if alreadyCompressing {
+                compressing = Task { await store.compressRecordingAudio(id: recording.id) }
+                await Task.yield()
+            }
+            controller.speakerPassForTesting = { [self] in
+                await store.compressRecordingAudio(id: $0.id)
+                await compressing?.value
+                XCTAssertEqual(audio(), "call.wav", "already compressing: \(alreadyCompressing)")
+                return labelled($0, ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
+            }
+
+            controller.finalizeTail(for: recording, liveTranscriptIsAuthoritative: true, liveDiarizerTimedOut: true)
+            await controller.awaitFinalizeTails()
+
+            XCTAssertEqual(audio(), "call.m4a", "compressed once the pass is done")
+            store.permanentlyDelete(recording)
+        }
     }
 
     /// Left running, a stuck one would still hold the GPU when the next launch

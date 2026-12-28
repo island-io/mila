@@ -80,16 +80,12 @@ enum SpeakerNameRemapper {
     /// name speakers: with no ID ever changing, nothing of that can be undone,
     /// and no name or voice observation has to move.
     ///
-    /// Lines are matched by ID, because "Retry missing parts" can add some
-    /// meanwhile. A speaker the pass can't match to one that is there gets an
-    /// ID used neither by a line nor in `reserved`.
+    /// A speaker the pass can't match to one that is there gets an ID used
+    /// neither by a line nor in `reserved`.
     static func fillingIn(_ current: [TranscriptSegment],
                           from labelled: [TranscriptSegment],
                           reserved: Set<String>) -> [TranscriptSegment] {
-        let found = Dictionary(labelled.map { ($0.id, $0.speaker) }, uniquingKeysWith: { first, _ in first })
-        var passLines = current
-        for i in passLines.indices { passLines[i].speaker = found[passLines[i].id] ?? nil }
-
+        let passLines = relabelled(current, from: labelled)
         var ids = dominantOldIDsFromPartialLabels(from: current, to: passLines)
         var used = reserved.union(current.compactMap(\.speaker))
         var filled = current
@@ -105,6 +101,17 @@ enum SpeakerNameRemapper {
             filled[i].speaker = ids[passID]
         }
         return filled
+    }
+
+    /// `current` with the speakers `labelled` has for the same lines. Matched
+    /// by ID, because "Retry missing parts" can add lines during the pass.
+    /// Those have no speaker.
+    static func relabelled(_ current: [TranscriptSegment],
+                           from labelled: [TranscriptSegment]) -> [TranscriptSegment] {
+        let found = Dictionary(labelled.map { ($0.id, $0.speaker) }, uniquingKeysWith: { first, _ in first })
+        var lines = current
+        for i in lines.indices { lines[i].speaker = found[lines[i].id] ?? nil }
+        return lines
     }
 
     /// Carry each new speaker ID's name over from the old ID that dominates

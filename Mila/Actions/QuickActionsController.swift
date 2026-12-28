@@ -315,6 +315,12 @@ final class QuickActionsController: ObservableObject {
     /// transcriber + diarizer because a drain still owned them;
     /// `releaseLivePipeline()` does that clear instead.
     private var livePipelineResetDeferred = false
+    /// The current recording's first words never got a speaker label: it
+    /// started while the previous one was waiting for a stuck speaker helper,
+    /// so its audio so far is transcribed before the new helper is ready. Kept
+    /// here and not on the diarizer, whose `reset()` runs more than once per
+    /// recording.
+    private var openingHasNoLabels = false
     /// Set by `prepareLivePipeline(startingLiveAISession:)` — BEFORE capture
     /// is brought up — when the Live AI session start this recording needs
     /// has to wait for the drain. Decided there rather than when capture is
@@ -646,6 +652,7 @@ final class QuickActionsController: ObservableObject {
             recordingRunsLivePipeline = runsLivePipeline
         }
         liveAISessionStartedByRelease = false
+        openingHasNoLabels = false
         // The previous recording's drain is still reading these (issue #356):
         // clearing them now would hand it an empty transcript and pool to save
         // as that recording's. `releaseLivePipeline()` clears them the moment
@@ -745,6 +752,7 @@ final class QuickActionsController: ObservableObject {
            liveDiarizer?.isReady == true {
             liveDiarizer?.reset()
         } else {
+            openingHasNoLabels = isAwaitingLivePipeline && liveDiarizer?.didTimeOut == true
             liveDiarizer?.stop()
         }
     }
@@ -1215,6 +1223,9 @@ final class QuickActionsController: ObservableObject {
         // defence; this is the second, so a snapshot can never promote stray
         // live text into a final transcript and skip the batch pass.
         let runsLivePipeline = ownsLivePipeline && recordingRunsLivePipeline
+        // Read before the first await, like the line above: the next
+        // recording's start sets it again.
+        let openingHasNoLabels = self.openingHasNoLabels
         // And the live TRANSCRIPT is this recording's only if the live wiring
         // actually armed the transcriber for it. `prepareLivePipeline` resets
         // it at every record start; only `MilaApp.wireLiveAIPipeline` starts
@@ -1588,9 +1599,6 @@ final class QuickActionsController: ObservableObject {
                 liveTranscriber?.applySpeakerLabels(diar.intervals)
             }
         }
-        // Read now: the next recording's `reset()` clears it once this drain
-        // releases the live pipeline.
-        let liveDiarizerTimedOut = runsLivePipeline && (liveDiarizer?.didTimeOut ?? false)
         // The final Live-AI summary tick is deliberately NOT awaited here.
         // It used to run inline (feed the post-drain transcript, then
         // `awaitFinalTick()` the resulting `claude` call), which held the
@@ -1608,6 +1616,11 @@ final class QuickActionsController: ObservableObject {
         // handler is skipping its `transcriber.stop()` /
         // `diarizer.stop()` while `isFinalizingRecording` is true.
         let finalTranscriptSegments = liveTranscriptIsThisRecordings ? (liveTranscriber?.transcriptSegments ?? []) : []
+        // Labels are missing because the helper was stuck, now or when this
+        // recording started.
+        let liveDiarizerTimedOut = runsLivePipeline
+            && (liveDiarizer?.didTimeOut == true
+                || openingHasNoLabels && finalTranscriptSegments.contains { $0.speaker == nil })
         // Snapshotted here for the same reason as the segments themselves —
         // before `liveTranscriber?.stop()` below — because it is what tells an
         // emptied live transcript apart from one that never existed. See
@@ -1766,8 +1779,8 @@ final class QuickActionsController: ObservableObject {
             updated.actionItems = nil
         }
         updated.status = liveTranscriptIsAuthoritative ? .completed : .pending
-        // Saved with the row, so quitting before the pass ends doesn't lose the
-        // missing labels: see `resumeSpeakerPasses`.
+        // Saved with the row, so the next launch can run a pass that quitting
+        // cut short or that failed: see `resumeSpeakerPasses`.
         updated.awaitsSpeakerPass = liveDiarizerTimedOut && liveTranscriptIsAuthoritative
             && transcription.isDiarizationConfigured
         // `update` reports whether the `.txt` sidecar AND recordings.json
@@ -2162,23 +2175,17 @@ final class QuickActionsController: ObservableObject {
                     guard let current = self.store.recordings.first(where: { $0.id == id }) else { return }
                     if let rediarized, liveDiarizerTimedOut {
                         updated = self.fillInSpeakers(from: rediarized, recordingID: id) ?? current
-                    } else if let rediarized, current.segments == updated.segments {
+                    } else if let rediarized,
+                              Self.speakersAreUntouched(in: current.segments, since: updated.segments) {
                         // Names, retired names and observations all move
                         // together — see `applyRediarizedSpeakers`. Not when
                         // speakers were corrected by hand meanwhile: that wins
                         // over the pass, which knows nothing about it.
                         updated = self.applyRediarizedSpeakers(
-                            rediarized, replacing: updated.segments, recordingID: id) ?? current
+                            SpeakerNameRemapper.relabelled(current.segments, from: rediarized),
+                            replacing: current.segments, recordingID: id) ?? current
                     } else {
-                        // Cut short by quitting: the next launch runs it again.
-                        if current.awaitsSpeakerPass, transcription.isShuttingDown { return }
                         updated = current
-                        if updated.awaitsSpeakerPass {
-                            // It failed. Trying again at every launch would
-                            // most likely fail the same way.
-                            updated.awaitsSpeakerPass = false
-                            self.store.update(updated)
-                        }
                     }
                 }
                 // Write the SRT sidecar, then produce the summary in the
@@ -2200,9 +2207,11 @@ final class QuickActionsController: ObservableObject {
                 // and the m4a transcode below, neither of which touches the
                 // transcript's speakers. (Issue #211.)
                 self.transcription.endSpeakerFinalization(id)
-                // Moved to Recently Deleted during the pass: from here on the
-                // text would go to an LLM.
-                if self.store.recordings.first(where: { $0.id == id })?.isTrashed == true { return }
+                // From here on the text goes to an LLM: not when it was moved
+                // to Recently Deleted during the pass, nor when Mila is
+                // quitting, which would leave the LLM's process running.
+                if transcription.isShuttingDown
+                    || self.store.recordings.first(where: { $0.id == id })?.isTrashed == true { return }
                 // Mark this fresh completion pending for Obsidian export (if
                 // enabled) BEFORE kicking the summarizer, since a skip fires
                 // the completion hook synchronously.
@@ -2241,10 +2250,18 @@ final class QuickActionsController: ObservableObject {
         }
     }
 
-    /// Run the speaker passes that quitting Mila cut short, one at a time: each
-    /// is a heavy Python process. Called at launch, once `health` says whether
-    /// speaker detection works: a pass on a runtime still to be repaired would
-    /// fail, and a failed pass is not repeated.
+    /// Whether every line that was there before the speaker pass is as it was.
+    /// "Retry missing parts" can have added some, still without a speaker.
+    private static func speakersAreUntouched(in current: [TranscriptSegment],
+                                             since before: [TranscriptSegment]) -> Bool {
+        let known = Set(before.map(\.id))
+        return current.filter { known.contains($0.id) || $0.speaker != nil } == before
+    }
+
+    /// Run again the speaker passes that quitting Mila cut short or that
+    /// failed, one at a time: each is a heavy Python process. Called at launch,
+    /// once `health` says whether speaker detection works: a pass on a runtime
+    /// still to be repaired would fail, and this is its last try.
     func resumeSpeakerPasses(after health: SpeakerDiarizer.HealthCheckResult?) async {
         guard health?.ok == true, transcription.isDiarizationConfigured,
               !isResumingSpeakerPasses else { return }
@@ -2257,6 +2274,12 @@ final class QuickActionsController: ObservableObject {
                   FileManager.default.fileExists(atPath: store.audioURL(for: recording).path) else { continue }
             finalizeTail(for: recording, liveTranscriptIsAuthoritative: true, liveDiarizerTimedOut: true)
             await finalizeTasks[id]?.value
+            // Trying again at every launch would most likely fail the same way.
+            if !transcription.isShuttingDown,
+               var failed = store.recordings.first(where: { $0.id == id }), failed.awaitsSpeakerPass {
+                failed.awaitsSpeakerPass = false
+                store.update(failed)
+            }
         }
     }
 
