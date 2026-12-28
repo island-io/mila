@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Combine
 import SwiftUI
 import TranscriptionCore
@@ -545,6 +546,110 @@ final class SkipNamingSheetTests: XCTestCase {
             .environmentObject(SpeakerDirectory(directory: tempRoot)))
     }
 
+    // MARK: - Playing it right after Stop
+
+    /// The page opens right after Stop, so the audio can be playing when it is
+    /// compressed into another file.
+    func test_playback_carries_on_when_the_audio_is_compressed() async throws {
+        for playing in [true, false] {
+            let page = try playerPage(speed: 1.5)
+            try await page.play(from: 30)
+            if !playing { try await page.pause() }
+            let before = page.player.currentTime().seconds
+            let (button, sliderStart, bar) = (page.picture(of: .button), page.picture(of: .sliderStart), page.picture(of: .bar))
+
+            await store.compressRecordingAudio(id: page.id)
+            XCTAssertEqual(store.recordings.first { $0.id == page.id }.map { ($0.audioFileName as NSString).pathExtension }, "m4a")
+            // At 0:00 the slider's knob would be in this part of the picture.
+            let end = Date().addingTimeInterval(0.5)
+            while Date() < end {
+                guard page.picture(of: .sliderStart) == sliderStart else {
+                    XCTFail("the slider went back to the start (playing: \(playing))")
+                    break
+                }
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            XCTAssertEqual(page.playing.count, playing ? 1 : 0, "players running (playing: \(playing))")
+            XCTAssertEqual(page.picture(of: .button), button, "Play or Pause (playing: \(playing))")
+            if !playing {
+                XCTAssertEqual(page.picture(of: .bar), bar, "the same position is shown")
+                page.player.play()
+            }
+            XCTAssertEqual(page.player.rate, 1.5, "playing: \(playing)")
+            XCTAssertEqual((page.player.currentItem?.asset as? AVURLAsset)?.url.pathExtension, "m4a")
+            XCTAssertGreaterThanOrEqual(page.player.currentTime().seconds, before - 0.1, "playing: \(playing)")
+        }
+    }
+
+    /// Only the same audio carries on. Audio cut by "End Conversation Here",
+    /// other audio from an import, and another recording start over, paused.
+    func test_other_audio_starts_over() async throws {
+        let changes: [(String, (PlayerPage) async throws -> Void)] = [
+            ("trim", { [self] page in
+                let outcome = await store.trimAudio(recordingID: page.id, toSeconds: 40)
+                guard case .trimmed = outcome else { return XCTFail("\(outcome)") }
+            }),
+            ("import", { [self] page in
+                var row = try XCTUnwrap(store.recordings.first { $0.id == page.id })
+                row.audioFileName = "imported-\(UUID()).wav"
+                try writeSilence(seconds: 60, to: store.audioURL(for: row))
+                XCTAssertEqual(store.upsertImported(row), .saved)
+            }),
+            ("another recording", { [self] page in page.show(try silentRecording()) }),
+        ]
+        for (name, change) in changes {
+            let page = try playerPage(speed: 1)
+            try await page.play(from: 30)
+            try await change(page)
+            try await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertTrue(page.playing.isEmpty, name)
+            XCTAssertEqual(page.player.currentTime().seconds, 0, name)
+        }
+    }
+
+    /// The position is past the end of the new file: playback stops there.
+    func test_playback_stops_at_the_end_of_a_shorter_file() async throws {
+        let page = try playerPage(speed: 1)
+        try await page.play(from: 30)
+        var row = try XCTUnwrap(store.recordings.first { $0.id == page.id })
+        row.audioFileName = (row.audioFileName as NSString).deletingPathExtension + ".m4a"
+        row.duration = 2
+        try writeSilence(seconds: 2, to: store.audioURL(for: row))
+        XCTAssertTrue(store.update(row))
+        try await waitFor { page.playing.isEmpty }
+        XCTAssertLessThanOrEqual(page.player.currentTime().seconds, 2.05)
+    }
+
+    private func playerPage(speed: Double) throws -> PlayerPage {
+        let defaults = isolatedDefaults()
+        defaults.set(speed, forKey: "detail.playback.speed")
+        return PlayerPage(try silentRecording()) { [self] content in
+            MainWindow(controller: controller, store: store,
+                       home: AnyView(withPageObjects(content).defaultAppStorage(defaults)))
+        }
+    }
+
+    private func silentRecording() throws -> Recording {
+        let recording = Recording(title: "Silence", duration: 60, source: .microphone,
+                                  audioFileName: "silence-\(UUID()).wav", status: .completed, fullText: "hello")
+        try writeSilence(seconds: 60, to: store.audioURL(for: recording))
+        store.add(recording)
+        return recording
+    }
+
+    /// Silent, so nothing is heard on the Mac that runs the tests.
+    private func writeSilence(seconds: Double, to url: URL) throws {
+        let isWAV = url.pathExtension == "wav"
+        let file = try AVAudioFile(forWriting: url, settings: [
+            AVFormatIDKey: isWAV ? kAudioFormatLinearPCM : kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 16_000, AVNumberOfChannelsKey: 1,
+        ])
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat,
+                                                    frameCapacity: AVAudioFrameCount(seconds * 16_000)))
+        buffer.frameLength = buffer.frameCapacity
+        try file.write(from: buffer)
+    }
+
     /// A short recording with no speech is deleted once it is transcribed.
     func test_the_window_goes_home_when_the_opened_recording_is_discarded() async throws {
         storage.skipsNamingSheet = true
@@ -678,6 +783,111 @@ private final class MainWindow {
             .environment(\.menuBarWindow, menuBarWindow))
         window.contentView = host
         host.layoutSubtreeIfNeeded()
+    }
+}
+
+/// A recording's page and its real player. The page keeps the player to itself,
+/// but sets the speed on each one it makes, so that call is watched.
+@MainActor
+private final class PlayerPage {
+    final class Shown: ObservableObject {
+        @Published var recording: Recording
+        init(_ recording: Recording) { self.recording = recording }
+    }
+
+    /// Follows the stored row and the selection, as the main window does.
+    private struct Content: View {
+        @ObservedObject var shown: Shown
+        @EnvironmentObject var store: RecordingStore
+        var body: some View {
+            RecordingDetailView(recording: store.recordings.first { $0.id == shown.recording.id } ?? shown.recording)
+                .id(shown.recording.id)
+        }
+    }
+
+    /// The playback bar is at the bottom: the button at its left end, then the
+    /// slider. SwiftUI draws both, so they are looked at in a picture.
+    enum Area {
+        case bar, button, sliderStart
+        var rect: NSRect {
+            switch self {
+            case .bar: NSRect(x: 0, y: 0, width: 800, height: 58)
+            case .button: NSRect(x: 16, y: 14, width: 42, height: 30)
+            case .sliderStart: NSRect(x: 66, y: 14, width: 60, height: 30)
+            }
+        }
+    }
+
+    private final class Seen { var players: [AVPlayer] = [] }
+
+    private let shown: Shown
+    private let main: MainWindow
+    private let seen = Seen()
+    private let setSpeed = class_getInstanceMethod(AVPlayer.self, #selector(setter: AVPlayer.defaultRate))!
+    private let original: IMP
+
+    init(_ recording: Recording, window: (AnyView) -> MainWindow) {
+        shown = Shown(recording)
+        original = method_getImplementation(setSpeed)
+        typealias Setter = @convention(c) (AVPlayer, Selector, Float) -> Void
+        let (setter, selector) = (unsafeBitCast(original, to: Setter.self), method_getName(setSpeed))
+        let watch: @convention(block) (AVPlayer, Float) -> Void = { [seen] player, speed in
+            setter(player, selector, speed)
+            seen.players.append(player)
+        }
+        method_setImplementation(setSpeed, imp_implementationWithBlock(watch))
+        main = window(AnyView(Content(shown: shown)))
+        main.window.setContentSize(NSSize(width: 800, height: 400))
+        _ = picture(of: .bar)
+    }
+
+    deinit {
+        method_setImplementation(setSpeed, original)
+        seen.players.forEach { $0.pause() }
+    }
+
+    var id: UUID { shown.recording.id }
+    var player: AVPlayer { seen.players.last! }
+    var playing: [AVPlayer] { seen.players.filter { $0.rate > 0 } }
+
+    func show(_ recording: Recording) { shown.recording = recording }
+
+    func picture(of area: Area) -> Data {
+        let view = main.window.contentView!
+        view.layoutSubtreeIfNeeded()
+        let rect = view.convert(area.rect, from: nil)
+        let bitmap = view.bitmapImageRepForCachingDisplay(in: rect)!
+        view.cacheDisplay(in: rect, to: bitmap)
+        return bitmap.representation(using: .png, properties: [:])!
+    }
+
+    /// Plays from `seconds`, and returns once the page shows it.
+    func play(from seconds: Double) async throws {
+        let (button, start) = (picture(of: .button), picture(of: .sliderStart))
+        await player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
+                          toleranceBefore: .zero, toleranceAfter: .zero)
+        player.play()
+        try await wait("the page doesn't show it") {
+            self.picture(of: .button) != button && self.picture(of: .sliderStart) != start
+        }
+    }
+
+    func pause() async throws {
+        let button = picture(of: .button)
+        player.pause()
+        try await wait("the page doesn't show it") { self.picture(of: .button) != button }
+        try await Task.sleep(nanoseconds: 100_000_000)
+    }
+
+    private func wait(_ problem: String, for condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(5)
+        while !condition() {
+            guard Date() < deadline else {
+                XCTFail(problem)
+                throw CancellationError()
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
     }
 }
 

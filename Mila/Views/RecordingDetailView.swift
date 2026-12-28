@@ -144,8 +144,15 @@ struct RecordingDetailView: View {
         // A `.milashare` import that replaces THIS recording keeps its id —
         // so nothing above rebuilds — but swaps the audio file and deletes
         // the old one. Re-point the player or it keeps playing a file that
-        // is gone.
-        .onChange(of: recording.audioFileName) { _, _ in configurePlayer() }
+        // is gone. Compressing a recording changes only the extension: the
+        // audio is the same, and it may be playing, so that carries on.
+        .onChange(of: recording.audioFileName) { old, new in
+            if (old as NSString).deletingPathExtension == (new as NSString).deletingPathExtension {
+                continuePlayingFromNewFile()
+            } else {
+                configurePlayer()
+            }
+        }
         // "End Conversation Here" swaps in a shorter audio file under the SAME
         // name, and the player still holds the old one open. The store bumps
         // an explicit per-recording revision for exactly that swap — not
@@ -1253,28 +1260,54 @@ struct RecordingDetailView: View {
 
     private func configurePlayer() {
         teardownPlayer()
-        let url = store.audioURL(for: recording)
-        let item = AVPlayerItem(url: url)
+        let p = AVPlayer(playerItem: makePlayerItem())
+        // `defaultRate` (macOS 13+) is what a bare `play()` resumes at, so
+        // PlayPauseButton needs no knowledge of the speed setting.
+        p.defaultRate = Float(PlaybackSpeed.nearest(to: playbackSpeed).rawValue)
+        observeTime(of: p)
+        player = p
+    }
+
+    /// The player itself stays, and with it the speed, playing or paused, and
+    /// the button that watches it.
+    private func continuePlayingFromNewFile() {
+        guard let player else { return }
+        let item = makePlayerItem()
+        // Before the swap, so nothing plays from the start. `AVPlayer` stops
+        // at the end of the file if this is past it.
+        item.seek(to: CMTime(seconds: currentTime, preferredTimescale: 600),
+                  toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
+        // Observed anew: the old observer would report 0:00 during the swap.
+        stopObservingTime()
+        player.replaceCurrentItem(with: item)
+        observeTime(of: player)
+    }
+
+    private func makePlayerItem() -> AVPlayerItem {
+        let item = AVPlayerItem(url: store.audioURL(for: recording))
         // `.timeDomain` is Apple's recommended algorithm for voice — it keeps
         // pitch natural at 0.5×/2× and costs less than AVPlayer's `.spectral`
         // default, which smears speech at the higher rates.
         item.audioTimePitchAlgorithm = .timeDomain
-        let p = AVPlayer(playerItem: item)
-        // `defaultRate` (macOS 13+) is what a bare `play()` resumes at, so
-        // PlayPauseButton needs no knowledge of the speed setting.
-        p.defaultRate = Float(PlaybackSpeed.nearest(to: playbackSpeed).rawValue)
-        timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30),
-                                                  queue: .main) { time in
-            currentTime = time.seconds.isFinite ? time.seconds : 0
-        }
-        player = p
+        return item
     }
 
-    private func teardownPlayer() {
+    private func observeTime(of player: AVPlayer) {
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30),
+                                                      queue: .main) { time in
+            currentTime = time.seconds.isFinite ? time.seconds : 0
+        }
+    }
+
+    private func stopObservingTime() {
         if let player, let observer = timeObserver {
             player.removeTimeObserver(observer)
         }
         timeObserver = nil
+    }
+
+    private func teardownPlayer() {
+        stopObservingTime()
         player?.pause()
         player = nil
     }
