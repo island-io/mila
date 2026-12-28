@@ -1779,8 +1779,8 @@ final class QuickActionsController: ObservableObject {
             updated.actionItems = nil
         }
         updated.status = liveTranscriptIsAuthoritative ? .completed : .pending
-        // Saved with the row, so the next launch can run a pass that quitting
-        // cut short or that failed: see `resumeSpeakerPasses`.
+        // Saved with the row, so quitting before the pass ends doesn't lose the
+        // missing labels: see `resumeSpeakerPasses`.
         updated.awaitsSpeakerPass = liveDiarizerTimedOut && liveTranscriptIsAuthoritative
             && transcription.isDiarizationConfigured
         // `update` reports whether the `.txt` sidecar AND recordings.json
@@ -2070,7 +2070,8 @@ final class QuickActionsController: ObservableObject {
     /// The pass uses the same GPU as the live daemon. When that daemon has
     /// just hung, the pass can hang too, and nothing cancels the tail: the
     /// `.srt`, the summary and the audio compression would never happen. The
-    /// limit is generous because a long recording is legitimately slow.
+    /// limit is generous, for slower Macs: on an M5 Pro the pass takes about
+    /// 1/26 of the recording's length (two hours: under five minutes).
     static func rediarizeTimeout(recordingSeconds: Double,
                                  liveDiarizerTimedOut: Bool) -> TimeInterval? {
         liveDiarizerTimedOut ? max(600, recordingSeconds) : nil
@@ -2094,9 +2095,9 @@ final class QuickActionsController: ObservableObject {
     /// real audio session that CI can't spin up, but the tail itself is
     /// pure store + service work and is the part this PR decoupled.
     ///
-    /// `speakersWereCorrected`: the user already changed speakers by hand, so
-    /// the offline pass, which would replace them, is skipped. After a timeout
-    /// it only adds missing labels, so it runs anyway.
+    /// `speakersWereCorrected`: the user already changed speakers by hand, or
+    /// may have, so the offline pass, which would replace them, is skipped.
+    /// After a timeout it runs anyway, but only adds missing labels.
     func finalizeTail(for recording: Recording, liveTranscriptIsAuthoritative: Bool,
                       liveDiarizerTimedOut: Bool = false,
                       speakersWereCorrected: Bool = false) {
@@ -2173,19 +2174,30 @@ final class QuickActionsController: ObservableObject {
                     // as it is now. Gone means deleted: writing the `.srt`
                     // would put its text back on disk.
                     guard let current = self.store.recordings.first(where: { $0.id == id }) else { return }
-                    if let rediarized, liveDiarizerTimedOut {
-                        updated = self.fillInSpeakers(from: rediarized, recordingID: id) ?? current
-                    } else if let rediarized,
-                              Self.speakersAreUntouched(in: current.segments, since: updated.segments) {
+                    let relabelled = rediarized.map {
+                        SpeakerNameRemapper.relabelled(current.segments, from: $0)
+                    }
+                    if let relabelled,
+                       Self.speakersAreUntouched(in: current.segments, since: updated.segments),
+                       !liveDiarizerTimedOut || !speakersWereCorrected && Self.canReplacePartialLabels(
+                        of: current, with: relabelled, liveSpeakerCount: liveSpeakerCount) {
                         // Names, retired names and observations all move
                         // together — see `applyRediarizedSpeakers`. Not when
                         // speakers were corrected by hand meanwhile: that wins
                         // over the pass, which knows nothing about it.
                         updated = self.applyRediarizedSpeakers(
-                            SpeakerNameRemapper.relabelled(current.segments, from: rediarized),
-                            replacing: current.segments, recordingID: id) ?? current
+                            relabelled, replacing: current.segments, recordingID: id,
+                            liveLabelsArePartial: liveDiarizerTimedOut) ?? current
+                    } else if let relabelled, liveDiarizerTimedOut {
+                        updated = self.fillInSpeakers(from: relabelled, recordingID: id) ?? current
                     } else {
                         updated = current
+                        // It failed. Like any failed pass it isn't run again,
+                        // unless quitting is what ended it.
+                        if updated.awaitsSpeakerPass, !transcription.isShuttingDown {
+                            updated.awaitsSpeakerPass = false
+                            self.store.update(updated)
+                        }
                     }
                 }
                 // Write the SRT sidecar, then produce the summary in the
@@ -2258,10 +2270,24 @@ final class QuickActionsController: ObservableObject {
         return current.filter { known.contains($0.id) || $0.speaker != nil } == before
     }
 
-    /// Run again the speaker passes that quitting Mila cut short or that
-    /// failed, one at a time: each is a heavy Python process. Called at launch,
-    /// once `health` says whether speaker detection works: a pass on a runtime
-    /// still to be repaired would fail, and this is its last try.
+    /// Whether the pass may replace the labels of a recording whose live
+    /// diarizer timed out, instead of only adding the missing ones. It then does
+    /// what it does for every recording with this many live speakers: join the
+    /// ones that are the same person. Only if that costs no speaker their name.
+    private static func canReplacePartialLabels(of recording: Recording,
+                                                with relabelled: [TranscriptSegment],
+                                                liveSpeakerCount: Int) -> Bool {
+        shouldRediarize(liveSpeakerCount: liveSpeakerCount)
+            && SpeakerNameRemapper.retiredNames(
+                names: recording.speakerNames,
+                dominantOldIDs: SpeakerNameRemapper.dominantOldIDsFromPartialLabels(
+                    from: recording.segments, to: relabelled)).isEmpty
+    }
+
+    /// Run the speaker passes that quitting Mila cut short, one at a time: each
+    /// is a heavy Python process. Called at launch, once `health` says whether
+    /// speaker detection works: a pass on a runtime still to be repaired would
+    /// fail, and a failed pass is not repeated.
     func resumeSpeakerPasses(after health: SpeakerDiarizer.HealthCheckResult?) async {
         guard health?.ok == true, transcription.isDiarizationConfigured,
               !isResumingSpeakerPasses else { return }
@@ -2272,14 +2298,10 @@ final class QuickActionsController: ObservableObject {
                   let recording = store.recordings.first(where: { $0.id == id }),
                   recording.awaitsSpeakerPass, recording.status == .completed, !recording.isTrashed,
                   FileManager.default.fileExists(atPath: store.audioURL(for: recording).path) else { continue }
-            finalizeTail(for: recording, liveTranscriptIsAuthoritative: true, liveDiarizerTimedOut: true)
+            // Speakers may have been corrected before Mila was quit.
+            finalizeTail(for: recording, liveTranscriptIsAuthoritative: true, liveDiarizerTimedOut: true,
+                         speakersWereCorrected: true)
             await finalizeTasks[id]?.value
-            // Trying again at every launch would most likely fail the same way.
-            if !transcription.isShuttingDown,
-               var failed = store.recordings.first(where: { $0.id == id }), failed.awaitsSpeakerPass {
-                failed.awaitsSpeakerPass = false
-                store.update(failed)
-            }
         }
     }
 
@@ -2357,14 +2379,21 @@ final class QuickActionsController: ObservableObject {
     /// `internal`, and split out of `finalizeTail`, so a test can drive this
     /// sequence: `rediarizeSegments` needs a pyannote subprocess, so the
     /// ordering is otherwise unreachable from CI.
+    ///
+    /// `liveLabelsArePartial`: the live diarizer timed out, see
+    /// `SpeakerNameRemapper.dominantOldIDsFromPartialLabels`.
     @discardableResult
     func applyRediarizedSpeakers(_ rediarized: [TranscriptSegment],
                                  replacing preRediarize: [TranscriptSegment],
-                                 recordingID id: UUID) -> Recording? {
+                                 recordingID id: UUID,
+                                 liveLabelsArePartial: Bool = false) -> Recording? {
         guard var current = store.recordings.first(where: { $0.id == id }) else { return nil }
         let namesBeforeRekey = current.speakerNames
-        let newToOld = SpeakerNameRemapper.dominantOldIDs(from: preRediarize, to: rediarized)
+        let newToOld = liveLabelsArePartial
+            ? SpeakerNameRemapper.dominantOldIDsFromPartialLabels(from: preRediarize, to: rediarized)
+            : SpeakerNameRemapper.dominantOldIDs(from: preRediarize, to: rediarized)
         current.segments = rediarized
+        current.awaitsSpeakerPass = false
         current.speakerNames = SpeakerNameRemapper.remap(names: namesBeforeRekey,
                                                          dominantOldIDs: newToOld)
         // Pending name suggestions are keyed to the OLD ids. They carry no

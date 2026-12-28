@@ -255,9 +255,8 @@ struct Recording: Identifiable, Codable, Hashable {
 
     /// Speaker labels are missing and the offline pass that fills them in has
     /// not finished (#491). Set when a recording is saved after its live
-    /// diarizer timed out, cleared when that pass succeeds; one still set at
-    /// launch means it failed or Mila was quit in between, and it is run once
-    /// more.
+    /// diarizer timed out, cleared when that pass ends; one still set at
+    /// launch means Mila was quit in between, and the pass is run again.
     /// Omitted from recordings.json when false. Neither mirrored in MilaKit's
     /// `StoredRecording` nor carried in a `.milashare`: it only says what this
     /// app still has to do.
