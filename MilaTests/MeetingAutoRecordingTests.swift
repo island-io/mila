@@ -16,6 +16,8 @@ final class MeetingAutoRecordingTests: XCTestCase {
         var canStartMeetingRecording = true
         let changes = PassthroughSubject<Void, Never>()
         var meetingRecordingChanges: AnyPublisher<Void, Never> { changes.eraseToAnyPublisher() }
+        let languageSettings = RecordingLanguageSettings(
+            defaults: UserDefaults(suiteName: "MeetingAutoRecordingTests.language")!)
         var starts = 0
         var stops = 0
         var failsToStart = false
@@ -1081,7 +1083,9 @@ final class MeetingPromptViewTests: XCTestCase {
     private func makePanel(_ kind: MeetingPrompt.Kind, automatic: Bool,
                            app: MeetingDetector.App? = nil) -> (MeetingPromptCard, MeetingPromptPanel) {
         let card = MeetingPromptCard(prompt: MeetingPrompt(app: app ?? zoom, kind: kind, automatic: automatic),
-                                     mode: automatic ? .auto : .ask, canChangeMode: true)
+                                     mode: automatic ? .auto : .ask, canChangeMode: true,
+                                     languageSettings: RecordingLanguageSettings(
+                                        defaults: UserDefaults(suiteName: "MeetingPromptViewTests.language")!))
         return (card, MeetingPromptPanel(rootView: MeetingPromptView(
             card: card,
             onPrimary: { [self] in pressed.append("primary") },

@@ -13,6 +13,8 @@ protocol MeetingRecordingActions: AnyObject {
     var canStartMeetingRecording: Bool { get }
     /// Fires when any of the above may have changed.
     var meetingRecordingChanges: AnyPublisher<Void, Never> { get }
+    /// The language new recordings are made in, as set in the main window.
+    var languageSettings: RecordingLanguageSettings { get }
     /// Returns the file being recorded, or nil when nothing was started.
     func startMeetingRecording(cancellation: CaptureStartCancellation) async -> URL?
     func stopMeetingRecording(expectedURL: URL) async
@@ -42,6 +44,8 @@ struct MeetingPrompt: Identifiable {
     var recordingURL: URL?
     /// A start was just tried and nothing is recording.
     var startFailed = false
+    /// What the user had picked in the prompt whose start failed.
+    var pickedLanguage: RecordingLanguage?
 }
 
 /// The prompt on screen: its countdown, and what the user is doing with it.
@@ -62,15 +66,43 @@ final class MeetingPromptCard: ObservableObject {
     @Published var recordNextTime = false {
         didSet { elapsed = 0 }
     }
+    /// The language picked on this card, or nil while the user hasn't touched
+    /// it. Counts only once the recording starts. Like the box, using it gives
+    /// the full countdown again.
+    @Published private(set) var pickedLanguage: RecordingLanguage? {
+        didSet { elapsed = 0 }
+    }
     @Published var hovering = false
     @Published var hasKeyboardFocus = false
     @Published private(set) var elapsed: TimeInterval = 0
 
-    init(prompt: MeetingPrompt, mode: MeetingDetectionSettings.AppMode, canChangeMode: Bool) {
+    private let languageSettings: RecordingLanguageSettings
+    private var subscriptions: Set<AnyCancellable> = []
+
+    init(prompt: MeetingPrompt, mode: MeetingDetectionSettings.AppMode, canChangeMode: Bool,
+         languageSettings: RecordingLanguageSettings) {
         self.prompt = prompt
         self.canChangeMode = canChangeMode
         self.offersRecordNextTime = prompt.kind == .start && !prompt.automatic
             && mode == .ask && canChangeMode
+        self.languageSettings = languageSettings
+        self.pickedLanguage = prompt.pickedLanguage
+        guard offersLanguage else { return }
+        languageSettings.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+            .store(in: &subscriptions)
+    }
+
+    var offersLanguage: Bool { prompt.kind == .start }
+    var languageIsManaged: Bool { languageSettings.isManaged(.recordingLanguage) }
+
+    /// The language this call would be recorded in. Until the user picks one
+    /// here it follows the main window.
+    var language: RecordingLanguage {
+        get { pickedLanguage ?? languageSettings.current }
+        set {
+            guard !languageIsManaged else { return }
+            pickedLanguage = newValue
+        }
     }
 
     /// The countdown waits while the user is on the card.
@@ -332,7 +364,7 @@ final class MeetingPromptCoordinator: ObservableObject {
         switch prompt.kind {
         case .start:
             if card.recordNextTime { settings.setMode(.auto, forBundleID: prompt.app.bundleID) }
-            startRecording(prompt)
+            startRecording(prompt, pickedLanguage: card.pickedLanguage)
         case .stop:
             guard let url = prompt.recordingURL else { return }
             Task { await actions.stopMeetingRecording(expectedURL: url) }
@@ -353,12 +385,17 @@ final class MeetingPromptCoordinator: ObservableObject {
         settings.setMode(.off, forBundleID: prompt.app.bundleID)
     }
 
-    private func startRecording(_ prompt: MeetingPrompt) {
+    private func startRecording(_ prompt: MeetingPrompt, pickedLanguage: RecordingLanguage?) {
         let appID = prompt.app.bundleID
         // The user was faster, through the Record button or the menu bar.
         guard actions.meetingRecordingURL == nil, !actions.isStartingRecording else { return }
-        let failed = MeetingPrompt(app: prompt.app, kind: .start, automatic: false, startFailed: true)
+        let failed = MeetingPrompt(app: prompt.app, kind: .start, automatic: false, startFailed: true,
+                                   pickedLanguage: pickedLanguage)
         guard actions.canStartMeetingRecording else { return present(failed) }
+        // Only now: a recording that is still being stopped is saved in the
+        // current language. And before the start, because the live
+        // transcription reads it as soon as capture is up.
+        if let pickedLanguage { actions.languageSettings.current = pickedLanguage }
 
         let cancellation = CaptureStartCancellation(screenIsLocked: screenIsLocked)
         guard prompt.automatic else {
@@ -393,7 +430,8 @@ final class MeetingPromptCoordinator: ObservableObject {
         }
         let card = MeetingPromptCard(prompt: prompt,
                                      mode: settings.mode(forBundleID: prompt.app.bundleID),
-                                     canChangeMode: !settings.appModesAreManaged)
+                                     canChangeMode: !settings.appModesAreManaged,
+                                     languageSettings: actions.languageSettings)
         self.card = card
         if !headless { showPanel(for: card) }
     }
@@ -529,7 +567,8 @@ struct MeetingPromptView: View {
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
         )
         .shadow(color: .black.opacity(0.18), radius: 14, y: 4)
-        .frame(width: 360)
+        // Both buttons and the language menu fit on one line in the start prompt.
+        .frame(width: card.offersLanguage ? 400 : 360)
         .onHover { card.hovering = $0 }
         // No identifier here: it would replace those of the controls inside.
     }
@@ -658,10 +697,32 @@ struct MeetingPromptView: View {
                     .controlSize(.small)
                     .keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier("\(identifierPrefix).dismiss")
+
+                    if card.offersLanguage {
+                        Spacer(minLength: 0)
+                        languagePicker
+                    }
                 }
                 .padding(.top, 4)
             }
         }
+    }
+
+    private var languagePicker: some View {
+        Picker("Recording language", selection: $card.language) {
+            ForEach(RecordingLanguage.allCases) { language in
+                Text("\(language.flagEmoji) \(language.displayName)").tag(language)
+            }
+        }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .controlSize(.small)
+        .fixedSize()
+        .disabled(card.languageIsManaged)
+        .help(card.languageIsManaged
+              ? "Language of this recording — \(ManagedSettings.note.lowercased())"
+              : "Language of this recording, and of the next ones until you change it")
+        .accessibilityIdentifier("\(identifierPrefix).language")
     }
 
     /// What ticking the box means, before the user agrees to it.

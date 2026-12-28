@@ -1,0 +1,543 @@
+import AppKit
+import AVFoundation
+import Combine
+import XCTest
+import TranscriptionCore
+@testable import Mila
+
+/// The language menu in the "meeting detected" prompt (#377): what picking a
+/// language does, and what it must not do. The recorder is a stub and there is
+/// no panel, so the countdown is moved by hand.
+@MainActor
+final class MeetingPromptLanguageTests: XCTestCase {
+    private final class Recorder: MeetingRecordingActions {
+        var meetingRecordingURL: URL?
+        var isStartingRecording = false
+        var canStartMeetingRecording = true
+        var meetingRecordingChanges: AnyPublisher<Void, Never> { Empty().eraseToAnyPublisher() }
+        var languageSettings: RecordingLanguageSettings
+        /// The language in effect at each start.
+        var starts: [RecordingLanguage] = []
+
+        init(_ languageSettings: RecordingLanguageSettings) { self.languageSettings = languageSettings }
+
+        func startMeetingRecording(cancellation: CaptureStartCancellation) async -> URL? {
+            starts.append(languageSettings.current)
+            meetingRecordingURL = URL(fileURLWithPath: "/tmp/meeting.wav")
+            return meetingRecordingURL
+        }
+        func stopMeetingRecording(expectedURL: URL) async { meetingRecordingURL = nil }
+    }
+
+    private var suite: String!
+    private var defaults: UserDefaults!
+    private var language: RecordingLanguageSettings!
+    private var settings: MeetingDetectionSettings!
+    private var detector: MeetingDetector!
+    private var recorder: Recorder!
+    private var coordinator: MeetingPromptCoordinator!
+    private let zoom = MeetingDetector.supportedApps[0]
+
+    override func setUp() async throws {
+        suite = "MeetingPromptLanguageTests.\(UUID())"
+        defaults = UserDefaults(suiteName: suite)!
+        makeCoordinator()
+        language.current = .hebrew
+    }
+
+    override func tearDown() async throws {
+        coordinator.stop()
+        defaults.removePersistentDomain(forName: suite)
+    }
+
+    private func makeCoordinator(managed: ManagedSettings = .empty) {
+        coordinator?.stop()
+        language = RecordingLanguageSettings(defaults: defaults, managed: managed)
+        settings = MeetingDetectionSettings(defaults: defaults)
+        detector = MeetingDetector(endConfirmationPolls: 1)
+        recorder = Recorder(language)
+        coordinator = MeetingPromptCoordinator(
+            detector: detector, settings: settings, actions: recorder, headless: true,
+            lockNotifications: NotificationCenter(), sleepNotifications: NotificationCenter(),
+            screenIsLocked: { false })
+        coordinator.start()
+    }
+
+    /// A call begins, and the prompt for it is up.
+    private func beginCall() throws -> MeetingPromptCard {
+        detector.simulatePollForTesting(activeBundleIDs: [zoom.bundleID])
+        return try XCTUnwrap(coordinator.card)
+    }
+
+    private func endCall() { detector.simulatePollForTesting(activeBundleIDs: []) }
+
+    private func start(_ card: MeetingPromptCard) async {
+        coordinator.performPrompt(id: card.prompt.id)
+        await settle()
+    }
+
+    private func wait(seconds: Int) {
+        for _ in 0..<seconds { coordinator.advanceCountdown(by: 1) }
+    }
+
+    private func settle() async {
+        for _ in 0..<5 {
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            await Task.yield()
+        }
+    }
+
+    /// The current language as the next launch of Mila would read it.
+    private var savedLanguage: RecordingLanguage { RecordingLanguageSettings(defaults: defaults).current }
+
+    // MARK: - What is preselected
+
+    func test_the_prompt_shows_the_current_language_and_doing_nothing_keeps_it() async throws {
+        for current in RecordingLanguage.allCases {
+            makeCoordinator()
+            language.current = current
+            let card = try beginCall()
+            XCTAssertTrue(card.offersLanguage)
+            XCTAssertEqual(card.language, current)
+            await start(card)
+            XCTAssertEqual(recorder.starts, [current])
+            XCTAssertEqual(savedLanguage, current)
+        }
+    }
+
+    /// Changed in the main window while the prompt is up and untouched: today
+    /// the recording would follow it, so it still does.
+    func test_an_untouched_prompt_follows_the_main_window() async throws {
+        let card = try beginCall()
+        var redraws = 0
+        let observation = card.objectWillChange.sink { redraws += 1 }
+        defer { observation.cancel() }
+        language.current = .english
+        XCTAssertEqual(card.language, .english)
+        XCTAssertGreaterThan(redraws, 0, "the menu on screen has to change too")
+        await start(card)
+        XCTAssertEqual(recorder.starts, [.english])
+        XCTAssertEqual(savedLanguage, .english)
+    }
+
+    // MARK: - Picking
+
+    func test_a_picked_language_is_current_by_the_time_recording_starts_and_stays() async throws {
+        let card = try beginCall()
+        card.language = .english
+        XCTAssertEqual(card.language, .english)
+        XCTAssertEqual(language.current, .hebrew, "picking alone changes nothing")
+        await start(card)
+        XCTAssertEqual(recorder.starts, [.english])
+        XCTAssertEqual(language.current, .english)
+        XCTAssertEqual(savedLanguage, .english, "it is the last used language now")
+
+        recorder.meetingRecordingURL = nil
+        endCall()
+        XCTAssertEqual(try beginCall().language, .english, "so the next call starts from it")
+    }
+
+    func test_a_picked_language_is_dropped_when_nothing_is_recorded() async throws {
+        let leave: [(String, (MeetingPromptCard) -> Void)] = [
+            ("Not now", { self.coordinator.declinePrompt(id: $0.prompt.id) }),
+            ("no answer", { _ in self.wait(seconds: 10) }),
+            ("call over", { _ in self.endCall() }),
+            ("Don't show this", { self.coordinator.silenceApp(id: $0.prompt.id) })
+        ]
+        for automatic in [false, true] {
+            for (name, action) in leave where !(automatic && name == "no answer") {
+                settings.setMode(automatic ? .auto : .ask, forBundleID: zoom.bundleID)
+                let card = try beginCall()
+                XCTAssertEqual(card.prompt.automatic, automatic)
+                XCTAssertEqual(card.language, .hebrew, "nothing is left of the pick before")
+                card.language = .english
+                action(card)
+                await settle()
+                XCTAssertNil(coordinator.card, name)
+                XCTAssertEqual(language.current, .hebrew, name)
+                XCTAssertEqual(savedLanguage, .hebrew, name)
+                endCall()
+            }
+        }
+        XCTAssertEqual(recorder.starts, [])
+    }
+
+    /// Mila can be busy saving the recording before this one, and saves it in
+    /// the current language. So a click that can't start yet changes nothing,
+    /// and the pick waits in the prompt that offers to try again.
+    func test_a_start_that_isnt_possible_yet_keeps_the_pick_for_the_next_try() async throws {
+        let card = try beginCall()
+        card.language = .english
+        recorder.canStartMeetingRecording = false
+        await start(card)
+        let retry = try XCTUnwrap(coordinator.card)
+        XCTAssertTrue(retry.prompt.startFailed)
+        XCTAssertEqual(retry.language, .english)
+        XCTAssertEqual(language.current, .hebrew)
+
+        recorder.canStartMeetingRecording = true
+        await start(retry)
+        XCTAssertEqual(recorder.starts, [.english])
+        XCTAssertEqual(language.current, .english)
+    }
+
+    // MARK: - The prompt stays while the menu is used
+
+    private func setMenuOpen(_ open: Bool) {
+        NotificationCenter.default.post(
+            name: open ? NSMenu.didBeginTrackingNotification : NSMenu.didEndTrackingNotification, object: NSMenu())
+    }
+
+    func test_the_prompt_waits_while_the_menu_is_open() throws {
+        let card = try beginCall()
+        wait(seconds: 9)
+        setMenuOpen(true)
+        wait(seconds: 60)
+        XCTAssertTrue(coordinator.card === card)
+        setMenuOpen(false)
+        XCTAssertFalse(card.isPaused)
+        wait(seconds: 1)
+        XCTAssertNil(coordinator.card, "closed without a pick, the countdown goes on where it was")
+    }
+
+    func test_picking_gives_the_full_ten_seconds_again() throws {
+        let card = try beginCall()
+        wait(seconds: 9)
+        card.language = .english
+        wait(seconds: 9)
+        XCTAssertTrue(coordinator.card === card)
+        wait(seconds: 1)
+        XCTAssertNil(coordinator.card)
+    }
+
+    // MARK: - The automatic start
+
+    func test_picking_during_the_automatic_countdown_neither_starts_nor_cancels_it() async throws {
+        settings.setMode(.auto, forBundleID: zoom.bundleID)
+        let card = try beginCall()
+        XCTAssertTrue(card.prompt.automatic)
+        XCTAssertTrue(card.offersLanguage)
+        wait(seconds: 9)
+        setMenuOpen(true)
+        wait(seconds: 60)
+        card.language = .english
+        setMenuOpen(false)
+        wait(seconds: 9)
+        await settle()
+        XCTAssertEqual(recorder.starts, [], "not early")
+        XCTAssertTrue(coordinator.card === card, "and still counting")
+        wait(seconds: 1)
+        await settle()
+        XCTAssertEqual(recorder.starts, [.english])
+        XCTAssertEqual(savedLanguage, .english)
+    }
+
+    // MARK: - Managed by an organization
+
+    func test_a_managed_language_is_shown_and_cant_be_changed() async throws {
+        makeCoordinator(managed: .init(recordingLanguage: .english))
+        let card = try beginCall()
+        XCTAssertTrue(card.languageIsManaged)
+        XCTAssertEqual(card.language, .english)
+        card.language = .hebrew
+        XCTAssertEqual(card.language, .english)
+        await start(card)
+        XCTAssertEqual(recorder.starts, [.english])
+        XCTAssertEqual(savedLanguage, .hebrew, "the user's own choice is kept for when the profile goes")
+    }
+
+    // MARK: - The stop prompt
+
+    func test_the_stop_prompt_has_no_language_and_ignores_menus() async throws {
+        for automatic in [false, true] {
+            settings.setMode(automatic ? .auto : .ask, forBundleID: zoom.bundleID)
+            await start(try beginCall())
+            endCall()
+            let card = try XCTUnwrap(coordinator.card)
+            XCTAssertEqual(card.prompt.kind, .stop)
+            XCTAssertEqual(card.prompt.automatic, automatic)
+            XCTAssertFalse(card.offersLanguage)
+            setMenuOpen(true)
+            XCTAssertFalse(card.isPaused)
+            setMenuOpen(false)
+            await start(card)
+        }
+    }
+}
+
+/// A call recorded through the prompt with the real recorder and transcription
+/// service, to check which language and model its audio is transcribed with.
+/// Only the microphone and the engines are stubs.
+@MainActor
+final class MeetingPromptLanguageTranscriptionTests: XCTestCase {
+    private var tempRoot: URL!
+    private var store: RecordingStore!
+    private var models: ModelManager!
+    private var local: StubWhisperEngine!
+    private var remote: LanguageRecordingRemoteEngine!
+    private let suitePrefix = "MeetingPromptLanguageTranscriptionTests"
+
+    override func setUp() async throws {
+        tempRoot = TestSupport.makeTempRoot(label: suitePrefix)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        store = RecordingStore(rootDirectory: tempRoot)
+        try FileManager.default.createDirectory(at: store.recordingsDirectory, withIntermediateDirectories: true)
+        models = TestSupport.isolatedModelManager(modelsDirectory: tempRoot.appendingPathComponent("Models"),
+                                                  label: suitePrefix)
+        local = StubWhisperEngine()
+        remote = LanguageRecordingRemoteEngine()
+    }
+
+    override func tearDown() async throws {
+        if let tempRoot { try? FileManager.default.removeItem(at: tempRoot) }
+        for name in ["language", "meetings", "diarization", "llm", "remote", "models"] {
+            UserDefaults().removePersistentDomain(forName: "\(suitePrefix).\(name)")
+        }
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(5)
+        while !condition(), Date() < deadline { try? await Task.sleep(nanoseconds: 10_000_000) }
+        return condition()
+    }
+
+    /// Hebrew is the current language, and the user picks English in the prompt.
+    /// `live`: whether the call is transcribed while it is recorded. If not, it
+    /// all happens after Stop. Returns the saved recording.
+    private func recordEnglishCall(live: Bool,
+                                   configureRemote: ((RemoteTranscriptionSettings) -> Void)? = nil) async throws -> Recording {
+        let remoteSettings = TestSupport.isolatedRemoteSettings(label: suitePrefix)
+        configureRemote?(remoteSettings)
+        let service = TranscriptionService(
+            store: store, modelManager: models,
+            diarizationSettings: DiarizationSettings(defaults: .init(suiteName: "\(suitePrefix).diarization")!),
+            remoteSettings: remoteSettings, engine: local, remoteEngine: remote)
+        let language = RecordingLanguageSettings(defaults: UserDefaults(suiteName: "\(suitePrefix).language")!)
+        language.current = .hebrew
+        let session = RecordingSession()
+        session.mic.bringUpOverride = { }
+        session.system.bringUpOverride = { }
+        let controller = QuickActionsController(
+            session: session, store: store, transcription: service, languageSettings: language,
+            postRecording: PostRecordingCoordinator(
+                store: store, transcription: service,
+                llm: LLMSettings(defaults: UserDefaults(suiteName: "\(suitePrefix).llm")!)))
+        controller.microphonePermissionOverride = { true }
+
+        // What `MilaApp.wireLiveAIPipeline` does the moment capture is up.
+        let transcriber = LiveTranscriber(transcription: service)
+        controller.liveTranscriber = transcriber
+        let wiring = session.$state.filter { $0 == .recording }.sink { _ in
+            guard live else { return }
+            transcriber.start(language: language.current.rawValue)
+            session.onLiveSamples = { transcriber.ingest($0) }
+        }
+        defer { wiring.cancel(); transcriber.stop() }
+
+        let detector = MeetingDetector(endConfirmationPolls: 1)
+        let coordinator = MeetingPromptCoordinator(
+            detector: detector,
+            settings: MeetingDetectionSettings(defaults: UserDefaults(suiteName: "\(suitePrefix).meetings")!),
+            actions: controller, headless: true,
+            lockNotifications: NotificationCenter(), sleepNotifications: NotificationCenter(),
+            screenIsLocked: { false })
+        coordinator.start()
+        defer { coordinator.stop() }
+
+        detector.meetingStarted.send(MeetingDetector.supportedApps[0])
+        let card = try XCTUnwrap(coordinator.card)
+        XCTAssertEqual(card.language, .hebrew)
+        card.language = .english
+        coordinator.performPrompt(id: card.prompt.id)
+        let recording = await waitUntil { controller.isRecording }
+        XCTAssertTrue(recording)
+
+        await session.consumeMic(try twoSecondsOfSound())
+        await controller.stopRecording()
+        await controller.awaitFinalizeTails()
+        await service.waitForIdle()
+        return try XCTUnwrap(store.recordings.first)
+    }
+
+    private func twoSecondsOfSound() throws -> AVAudioPCMBuffer {
+        let format = WhisperAudioFormat.pcmFloat32
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 32_000))
+        buffer.frameLength = 32_000
+        let samples = try XCTUnwrap(buffer.floatChannelData?[0])
+        for i in 0..<32_000 { samples[i] = 0.3 * Float(sin(2 * Double.pi * 440 * Double(i) / 16_000)) }
+        return buffer
+    }
+
+    func test_the_call_is_transcribed_in_the_picked_language_with_its_model() async throws {
+        for live in [true, false] {
+            store.recordings.forEach { store.delete($0) }
+            await local.resetRecording()
+            try TestSupport.installFakeModel(into: models, model: .openaiTurbo)
+            try TestSupport.installFakeModel(into: models, model: .ivritLarge)
+
+            let recording = try await recordEnglishCall(live: live)
+            let languages = await local.transcribeCalls.map(\.language)
+            let model = await local.modelAtTranscribe
+            XCTAssertFalse(languages.isEmpty, "live: \(live)")
+            XCTAssertEqual(Set(languages), ["en"], "live: \(live)")
+            XCTAssertEqual(model, models.url(for: .openaiTurbo), "live: \(live)")
+            XCTAssertEqual(recording.language, "en")
+            XCTAssertEqual(recording.status, .completed)
+        }
+    }
+
+    /// The English model isn't on this Mac. As with the main window's menu, the
+    /// selected model does the work, and is told the audio is English.
+    func test_without_that_languages_model_the_selected_one_is_told_the_language() async throws {
+        for live in [true, false] {
+            store.recordings.forEach { store.delete($0) }
+            await local.resetRecording()
+            try TestSupport.installFakeModel(into: models, model: .ivritLarge)
+
+            let recording = try await recordEnglishCall(live: live)
+            let languages = await local.transcribeCalls.map(\.language)
+            let model = await local.modelAtTranscribe
+            XCTAssertFalse(languages.isEmpty, "live: \(live)")
+            XCTAssertEqual(Set(languages), ["en"], "live: \(live)")
+            XCTAssertEqual(model, models.url(for: .ivritLarge), "live: \(live)")
+            XCTAssertEqual(recording.language, "en")
+        }
+    }
+
+    func test_a_remote_server_gets_that_languages_model() async throws {
+        for live in [true, false] {
+            store.recordings.forEach { store.delete($0) }
+            await remote.forget()
+            _ = try await recordEnglishCall(live: live) {
+                $0.endpoint = "http://localhost:1/v1"
+                $0.model = "hebrew-model"
+                $0.englishModel = "english-model"
+                $0.backend = .remote
+            }
+            let requests = await remote.requests
+            XCTAssertFalse(requests.isEmpty, "live: \(live)")
+            XCTAssertEqual(Set(requests), ["en english-model"], "live: \(live)")
+            let localCalls = await local.transcribeCalls.count
+            XCTAssertEqual(localCalls, 0)
+        }
+    }
+}
+
+/// Notes the language and model of every request; no network.
+private actor LanguageRecordingRemoteEngine: RemoteTranscribing {
+    private(set) var requests: [String] = []
+    func forget() { requests = [] }
+    func shutdown() async {}
+    func transcribe(samples: [Float], language: String, config: RemoteTranscriptionConfig,
+                    progress: (@Sendable (Float) -> Void)?,
+                    isCancelled: (@Sendable () -> Bool)?) async throws -> [TranscriptSegment] {
+        requests.append("\(language) \(config.model)")
+        return [TranscriptSegment(start: 0, end: 1, text: "remote")]
+    }
+}
+
+/// The menu as VoiceOver sees it, in a panel that isn't put on screen, and once
+/// for real on CI.
+@MainActor
+final class MeetingPromptLanguageMenuTests: XCTestCase {
+    private var defaults: UserDefaults!
+
+    /// SwiftUI only describes its controls once an assistive app is around.
+    private func setAssistiveAppPresent(_ present: Bool) {
+        NSApplication.shared.accessibilitySetValue(present, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
+    }
+    override func setUp() async throws {
+        setAssistiveAppPresent(true)
+        defaults = UserDefaults(suiteName: "MeetingPromptLanguageMenuTests")!
+        defaults.removePersistentDomain(forName: "MeetingPromptLanguageMenuTests")
+    }
+    override func tearDown() async throws { setAssistiveAppPresent(false) }
+
+    private func makePanel(_ kind: MeetingPrompt.Kind = .start, automatic: Bool = false, startFailed: Bool = false,
+                           managed: ManagedSettings = .empty) -> (MeetingPromptCard, MeetingPromptPanel) {
+        let card = MeetingPromptCard(
+            prompt: MeetingPrompt(app: MeetingDetector.supportedApps[0], kind: kind, automatic: automatic,
+                                  startFailed: startFailed),
+            mode: automatic ? .auto : .ask, canChangeMode: true,
+            languageSettings: RecordingLanguageSettings(defaults: defaults, managed: managed))
+        return (card, MeetingPromptPanel(rootView: MeetingPromptView(
+            card: card, onPrimary: { XCTFail("nothing was clicked") }, onDismiss: {}, onSilenceApp: {})))
+    }
+
+    private func menu(in panel: NSPanel) -> NSObject? {
+        (panel.contentView?.accessibilityChildren() ?? []).compactMap { $0 as? NSObject }
+            .first { string("accessibilityRole", of: $0) == "AXPopUpButton" }
+    }
+
+    private func string(_ name: String, of element: NSObject) -> String {
+        let selector = Selector((name))
+        guard element.responds(to: selector) else { return "" }
+        return element.perform(selector)?.takeUnretainedValue() as? String ?? ""
+    }
+
+    func test_every_start_prompt_has_the_menu_and_voiceover_can_read_it() throws {
+        for (automatic, failed) in [(false, false), (true, false), (false, true)] {
+            let (_, panel) = makePanel(automatic: automatic, startFailed: failed)
+            let menu = try XCTUnwrap(menu(in: panel), "automatic: \(automatic), failed: \(failed)")
+            XCTAssertEqual(string("accessibilityIdentifier", of: menu), "meetingPrompt.language")
+            XCTAssertEqual(string("accessibilityLabel", of: menu), "Recording language")
+            XCTAssertEqual(string("accessibilityValue", of: menu), "🇮🇱 Hebrew")
+            XCTAssertEqual(menu.value(forKey: "accessibilityEnabled") as? Bool, true)
+        }
+    }
+
+    func test_a_managed_language_is_shown_disabled_and_says_why() throws {
+        let (_, panel) = makePanel(managed: .init(recordingLanguage: .english))
+        let menu = try XCTUnwrap(menu(in: panel))
+        XCTAssertEqual(string("accessibilityValue", of: menu), "🇬🇧 English")
+        XCTAssertEqual(menu.value(forKey: "accessibilityEnabled") as? Bool, false)
+        let help = string("accessibilityHelp", of: menu)
+        XCTAssertTrue(help.contains("managed by your organization"), help)
+    }
+
+    func test_the_stop_prompt_has_no_menu() {
+        for automatic in [false, true] {
+            let (_, panel) = makePanel(.stop, automatic: automatic)
+            XCTAssertNil(menu(in: panel))
+        }
+    }
+
+    /// The real menu, opened the way VoiceOver opens it: neither the pointer nor
+    /// the keyboard is on the card, so only the open menu can hold it. Runs on CI
+    /// only, with the other test that takes over the Mac (`AppSceneChurnTests`),
+    /// because the menu appears on screen.
+    func test_the_real_menu_lists_the_languages_and_holds_the_prompt() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MILA_APP_CHURN_E2E"] == "1",
+                          "opens a menu on screen")
+        let (card, panel) = makePanel()
+        panel.setFrameOrigin(NSPoint(x: 100, y: 400))
+        panel.orderFrontRegardless()
+        defer { panel.orderOut(nil) }
+        let button = try XCTUnwrap(menu(in: panel))
+
+        var titles: [String] = []
+        var expired: Bool?
+        let opened = NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { note in
+            guard let menu = note.object as? NSMenu else { return }
+            // Inside the menu's own event loop, as the countdown's timer is.
+            RunLoop.main.perform(inModes: [.common, .eventTracking]) {
+                MainActor.assumeIsolated {
+                    titles = menu.items.map(\.title)
+                    expired = (0..<60).contains { _ in card.advance(by: 1) }
+                }
+                menu.cancelTracking()
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(opened) }
+        _ = button.perform(Selector(("accessibilityPerformPress")))
+        let deadline = Date().addingTimeInterval(10)
+        while expired == nil || card.isPaused, Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+
+        XCTAssertEqual(titles, ["🇮🇱 Hebrew", "🇬🇧 English"])
+        XCTAssertEqual(expired, false, "a minute with the menu open doesn't use up the countdown")
+        XCTAssertFalse(card.isPaused, "it goes on once the menu is closed")
+    }
+}

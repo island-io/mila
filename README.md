@@ -23,6 +23,8 @@ running through `whisper.cpp` (GPU via Metal).
   Ticking **Record next time by default** before you click **Start transcribing**
   switches that app to Auto. Mila detects Google Meet by the browser using the
   microphone, so that entry covers other calls in the browser too.
+  The prompt also has the recording language. A change there counts once the
+  recording starts, and stays for the next recordings.
 - **Keep recording from the menu bar** — closing the main window (X) hides it
   rather than stopping Mila. The Mila icon in the menu bar shows the current
   state (Recording, Recording Paused, Processing, and so on), and offers
