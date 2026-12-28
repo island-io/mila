@@ -176,7 +176,11 @@ final class MeetingPromptCoordinator: ObservableObject {
     private var asleep = false
     private var subscriptions: Set<AnyCancellable> = []
     private var meetings: [String: Meeting] = [:]
+    /// Set until the start is over, so also while a cancelled one is taken back.
     private var automaticStart: (appID: String, cancellation: CaptureStartCancellation)?
+    /// Auto calls that began while another automatic start was in the way. The
+    /// detector reports a call once, so they are remembered here.
+    private var waiting: [MeetingDetector.App] = []
     private var automaticRecording: AutomaticRecording?
 
     /// The prompt on screen, if any. Never more than one. Not `@Published`:
@@ -268,12 +272,23 @@ final class MeetingPromptCoordinator: ObservableObject {
         let mode = settings.mode(forBundleID: appID)
         // A call is on again: keep recording it.
         if mode != .off, let prompt = card?.prompt, prompt.kind == .stop, prompt.automatic { hidePanel() }
+        guard let meeting = meetings[appID], !meeting.declined else { return }
+        let automatic = mode == .auto && !meeting.recordingUsed
+        if automatic, automaticStart != nil || card?.prompt.automatic == true {
+            if card?.prompt.app != app, !waiting.contains(app) { waiting.append(app) }
+            return
+        }
         // A Record click that is still bringing capture up counts as
         // recording here: the user has already chosen (#293).
-        guard actions.meetingRecordingURL == nil, !actions.isStartingRecording,
-              let meeting = meetings[appID], !meeting.declined else { return }
-        present(MeetingPrompt(app: app, kind: .start,
-                              automatic: mode == .auto && !meeting.recordingUsed))
+        guard actions.meetingRecordingURL == nil, !actions.isStartingRecording else { return }
+        present(MeetingPrompt(app: app, kind: .start, automatic: automatic))
+    }
+
+    /// Give the next waiting call its countdown, once nothing is in its way.
+    private func presentWaitingMeeting() {
+        guard card == nil, automaticStart == nil, !waiting.isEmpty,
+              actions.meetingRecordingURL == nil, !actions.isStartingRecording else { return }
+        present(MeetingPrompt(app: waiting.removeFirst(), kind: .start, automatic: true))
     }
 
     /// The inverse of `handleMeetingStart`: a meeting we were tracking went
@@ -282,9 +297,10 @@ final class MeetingPromptCoordinator: ObservableObject {
     private func handleMeetingEnd(app: MeetingDetector.App) {
         let appID = app.bundleID
         let ended = meetings.removeValue(forKey: appID)
+        waiting.removeAll { $0 == app }
         if let prompt = card?.prompt, prompt.kind == .start, prompt.app == app { hidePanel() }
         if automaticStart?.appID == appID { cancelAutomaticStart() }
-        guard let url = actions.meetingRecordingURL else { return }
+        guard let url = actions.meetingRecordingURL else { return presentWaitingMeeting() }
         // Another call is still on, and this recording may be the only one of it.
         let inAnotherCall = meetings.keys.contains { settings.mode(forBundleID: $0) != .off }
         let ownsRecording = automaticRecording.map {
@@ -308,8 +324,11 @@ final class MeetingPromptCoordinator: ObservableObject {
     }
 
     private func markRecordingUsed() {
-        guard actions.meetingRecordingURL != nil || actions.isStartingRecording else { return }
+        // An automatic start under way is only about its own call so far.
+        guard actions.meetingRecordingURL != nil
+                || (actions.isStartingRecording && automaticStart == nil) else { return }
         for appID in meetings.keys { meetings[appID]?.recordingUsed = true }
+        waiting.removeAll()
     }
 
     /// Turning something off takes back what was about to happen by itself. It
@@ -322,12 +341,14 @@ final class MeetingPromptCoordinator: ObservableObject {
         }
         if let start = automaticStart, !isAuto(start.appID) { cancelAutomaticStart() }
         if let recording = automaticRecording, !isAuto(recording.appID) { automaticRecording = nil }
+        waiting.removeAll { !isAuto($0.bundleID) }
         if settings.enabled {
             if !headless { detector.start() }
         } else {
             meetings.removeAll()
             if !headless { detector.stop() }
         }
+        presentWaitingMeeting()
     }
 
     /// The lock state is also asked for directly, because the notification for
@@ -338,13 +359,13 @@ final class MeetingPromptCoordinator: ObservableObject {
     }
 
     private func cancelEverythingPending() {
+        waiting.removeAll()
         hidePanel()
         cancelAutomaticStart()
     }
 
     private func cancelAutomaticStart() {
         automaticStart?.cancellation.cancel()
-        automaticStart = nil
     }
 
     // MARK: - What the prompt does
@@ -358,6 +379,7 @@ final class MeetingPromptCoordinator: ObservableObject {
             // Nobody answered. That is not a "no": the prompt may come back if
             // the detector sees the same call start again.
             hidePanel()
+            presentWaitingMeeting()
         }
     }
 
@@ -386,6 +408,7 @@ final class MeetingPromptCoordinator: ObservableObject {
         guard let prompt = card?.prompt, prompt.id == id else { return }
         if prompt.kind == .start { meetings[prompt.app.bundleID]?.declined = true }
         hidePanel()
+        presentWaitingMeeting()
     }
 
     /// "Don't show this for X".
@@ -418,13 +441,15 @@ final class MeetingPromptCoordinator: ObservableObject {
         automaticStart = (appID, cancellation)
         Task {
             let url = await actions.startMeetingRecording(cancellation: cancellation)
-            guard automaticStart?.cancellation === cancellation else { return }
             automaticStart = nil
-            if let url {
-                automaticRecording = AutomaticRecording(appID: appID, meetingID: meetingID, url: url)
-            } else if !cancellation.isCancelled {
-                present(failed)
+            if !cancellation.isCancelled {
+                if let url {
+                    automaticRecording = AutomaticRecording(appID: appID, meetingID: meetingID, url: url)
+                } else {
+                    present(failed)
+                }
             }
+            presentWaitingMeeting()
         }
     }
 
