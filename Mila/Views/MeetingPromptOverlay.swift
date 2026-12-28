@@ -54,8 +54,8 @@ struct MeetingPrompt: Identifiable {
 final class MeetingPromptCard: ObservableObject {
     /// How long the prompt stays up if the user doesn't interact.
     static let countdownSeconds: TimeInterval = 10
-    /// How long the pointer or the keyboard can hold a countdown that does
-    /// something when nothing happens on the card. The user may have left.
+    /// How long the pointer or the keyboard can hold a card when nothing happens
+    /// on it, if an automatic start or stop waits for it. The user may have left.
     static let untouchedSeconds: TimeInterval = 30
 
     let prompt: MeetingPrompt
@@ -84,7 +84,8 @@ final class MeetingPromptCard: ObservableObject {
 
     /// The countdown waits while the user is on the card.
     var isPaused: Bool {
-        (hovering || hasKeyboardFocus) && !(prompt.automatic && untouched >= Self.untouchedSeconds)
+        let holdsUpAuto = prompt.automatic || prompt.startFailed
+        return (hovering || hasKeyboardFocus) && !(holdsUpAuto && untouched >= Self.untouchedSeconds)
     }
     /// The pointer moved or a key was pressed.
     func touched() { untouched = 0 }

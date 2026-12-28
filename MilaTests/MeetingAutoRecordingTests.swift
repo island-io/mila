@@ -649,6 +649,26 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertNotNil(recorder.meetingRecordingURL)
     }
 
+    /// The message can open under a pointer the user left in that corner. It must
+    /// not keep this call, or another one, from being recorded.
+    func test_a_resting_pointer_doesnt_hold_the_message_that_a_start_failed() async throws {
+        setMode(.auto)
+        setMode(.auto, teams)
+        recorder.canStartMeetingRecording = false
+        beginCall(zoom)
+        runOut()
+        let failed = try XCTUnwrap(coordinator.card)
+        XCTAssertTrue(failed.prompt.startFailed)
+        failed.hovering = true
+        beginCall(zoom, teams)
+        recorder.canStartMeetingRecording = true
+        for _ in 0..<45 where coordinator.card === failed { coordinator.advanceCountdown(by: 1) }
+        XCTAssertEqual(shown?.automatic, true)
+        runOut()
+        await settle()
+        XCTAssertNotNil(recorder.meetingRecordingURL)
+    }
+
     func test_a_start_that_fails_says_so_and_is_not_retried() async throws {
         setMode(.auto)
         recorder.failsToStart = true
