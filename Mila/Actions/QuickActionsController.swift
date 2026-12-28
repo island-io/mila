@@ -1193,7 +1193,8 @@ final class QuickActionsController: ObservableObject {
 
     // MARK: - Stop & finalize any active recording
 
-    func stopRecording() async {
+    /// `automatic`: a meeting's countdown ran out, nobody clicked.
+    func stopRecording(automatic: Bool = false) async {
         // Nothing to stop yet: capture is still being brought up, and
         // `session.state` is still `.idle` while that runs. Letting this
         // through would be worse than a no-op — `session.stop()` returns the
@@ -1539,7 +1540,8 @@ final class QuickActionsController: ObservableObject {
             )
         }
         if sleepReason == nil {
-            postRecording.present(recording, titleWasUserProvided: titleWasUserProvided)
+            postRecording.present(recording, titleWasUserProvided: titleWasUserProvided,
+                                  userIsActing: !automatic)
         }
 
         // A recording that never had the live pipeline has nothing to drain,

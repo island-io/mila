@@ -91,6 +91,7 @@ struct MenuBarBlockingState: Equatable {
     /// An alert Mila raised on its own: `TranscriptionService.lastError`,
     /// which a failed remote-server check or the live transcriber sets in
     /// the middle of a recording, while the user is in another app (a call).
+    /// Also the rename sheet after a meeting's automatic stop.
     var backgroundAlert = false
 
     var isBlocking: Bool { userPrompt || backgroundAlert }

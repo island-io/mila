@@ -21,6 +21,7 @@ final class MeetingAutoRecordingTests: XCTestCase {
             defaults: UserDefaults(suiteName: "MeetingAutoRecordingTests.language")!)
         var starts = 0
         var stops = 0
+        var lastStopWasAutomatic: Bool?
         var failsToStart = false
         /// Holds a start until the test calls `finishStart`.
         var delaysStart = false
@@ -60,9 +61,10 @@ final class MeetingAutoRecordingTests: XCTestCase {
             changes.send()
         }
 
-        func stopMeetingRecording(expectedURL: URL) async {
+        func stopMeetingRecording(expectedURL: URL, automatic: Bool) async {
             guard meetingRecordingURL == expectedURL else { return }
             stops += 1
+            lastStopWasAutomatic = automatic
             endRecording()
         }
     }
@@ -495,6 +497,24 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertEqual(recorder.starts, 1)
     }
 
+    /// The user stopped it because the talk turned private, say. Then the app
+    /// lets go of the microphone for longer than the detector waits.
+    func test_a_recording_that_ended_during_the_call_is_not_restarted_after_a_longer_gap() async throws {
+        _ = try await recordAutomatically()
+        recorder.endRecording()
+        await settle()
+        for _ in 0..<2 {
+            endCalls()
+            now += .seconds(200)
+            beginCall(zoom)
+            XCTAssertEqual(shown?.kind, .start)
+            XCTAssertEqual(shown?.automatic, false)
+            runOut()
+        }
+        await settle()
+        XCTAssertEqual(recorder.starts, 1)
+    }
+
     func test_when_mila_is_busy_the_countdown_ends_in_a_question() async throws {
         setMode(.auto)
         recorder.canStartMeetingRecording = false
@@ -731,7 +751,12 @@ final class MeetingAutoRecordingTests: XCTestCase {
         coordinator.performPrompt(id: stop.id)
         await settle()
         XCTAssertEqual(recorder.stops, 1)
+        XCTAssertEqual(recorder.lastStopWasAutomatic, true)
         XCTAssertNil(recorder.meetingRecordingURL)
+
+        // Back-to-back meetings: that call was recorded to its end.
+        beginCall(zoom)
+        XCTAssertEqual(shown?.automatic, true)
     }
 
     func test_keep_recording_keeps_it() async throws {
@@ -1046,21 +1071,36 @@ final class MeetingAutoRecordingTests: XCTestCase {
     }
 
     /// The prompt can open right under a pointer the user left in that corner.
-    func test_a_pointer_left_on_the_card_holds_an_automatic_countdown_only_for_a_while() async throws {
-        _ = try await recordAutomatically()
-        endCalls()
-        let card = try XCTUnwrap(coordinator.card)
-        card.hovering = true
-        for _ in 0..<29 { coordinator.advanceCountdown(by: 1) }
-        card.pointerMoved()
-        for _ in 0..<29 { coordinator.advanceCountdown(by: 1) }
-        XCTAssertEqual(card.remaining, 10, "a pointer that moves is someone reading")
-        XCTAssertTrue(card.isPaused)
-        coordinator.advanceCountdown(by: 1)
-        XCTAssertFalse(card.isPaused)
-        for _ in 0..<10 { coordinator.advanceCountdown(by: 1) }
-        await settle()
-        XCTAssertNil(recorder.meetingRecordingURL)
+    /// The same goes for the keyboard: macOS can hand it to the prompt when
+    /// Mila has no other window.
+    func test_a_card_nobody_touches_holds_an_automatic_countdown_only_for_a_while() async throws {
+        for hold in [\MeetingPromptCard.hovering, \MeetingPromptCard.hasKeyboardFocus] {
+            startOver()
+            _ = try await recordAutomatically()
+            endCalls()
+            let card = try XCTUnwrap(coordinator.card)
+            card[keyPath: hold] = true
+            for _ in 0..<29 { coordinator.advanceCountdown(by: 1) }
+            card.touched()
+            for _ in 0..<29 { coordinator.advanceCountdown(by: 1) }
+            XCTAssertEqual(card.remaining, 10, "someone is there")
+            XCTAssertTrue(card.isPaused)
+            coordinator.advanceCountdown(by: 1)
+            XCTAssertFalse(card.isPaused)
+            for _ in 0..<10 { coordinator.advanceCountdown(by: 1) }
+            await settle()
+            XCTAssertNil(recorder.meetingRecordingURL)
+        }
+    }
+
+    /// Fast user switching doesn't always lock the screen it leaves.
+    func test_another_users_session_on_screen_counts_as_locked() {
+        let onConsole = kCGSessionOnConsoleKey as String
+        XCTAssertFalse(CaptureStartCancellation.screenIsLocked(session: [onConsole: true]))
+        XCTAssertFalse(CaptureStartCancellation.screenIsLocked(session: [:]))
+        XCTAssertTrue(CaptureStartCancellation.screenIsLocked(session: [onConsole: false]))
+        XCTAssertTrue(CaptureStartCancellation.screenIsLocked(session: [onConsole: true, "CGSSessionScreenIsLocked": true]))
+        XCTAssertTrue(CaptureStartCancellation.screenIsLocked(session: nil))
     }
 }
 
@@ -1077,6 +1117,7 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
     private var settings: MeetingDetectionSettings!
     private var detector: MeetingDetector!
     private let screenLockState = OSAllocatedUnfairLock(initialState: false)
+    private var now = ContinuousClock.now
     private var controller: QuickActionsController!
     private var coordinator: MeetingPromptCoordinator!
     private var defaults: UserDefaults!
@@ -1124,7 +1165,8 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         coordinator = MeetingPromptCoordinator(
             detector: detector, settings: settings, actions: controller, headless: true,
             lockNotifications: NotificationCenter(), sleepNotifications: NotificationCenter(),
-            screenIsLocked: { screenLockState.withLock { $0 } })
+            screenIsLocked: { screenLockState.withLock { $0 } },
+            now: { [unowned self] in now })
         coordinator.start()
     }
 
@@ -1202,6 +1244,40 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         await finishTails()
     }
 
+    /// The user is back in another app when the countdown runs out. The rename
+    /// sheet may show Mila's window, but not take the keyboard.
+    func test_the_rename_sheet_takes_the_keyboard_only_after_a_click() async throws {
+        let configImporter = MilaConfigImporter(
+            remote: TestSupport.isolatedRemoteSettings(label: "MeetingAutoRecordingControllerTests"),
+            language: controller.languageSettings,
+            liveAI: LiveAISettings(defaults: defaults),
+            diarization: DiarizationSettings(defaults: defaults),
+            meetingDetection: settings)
+        let shareImporter = RecordingShareImporter(store: store)
+        for clicked in [false, true] {
+            try startAutomatically()
+            let recording = await waitUntil { self.controller.isRecording && self.coordinator.card == nil }
+            XCTAssertTrue(recording)
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            detector.meetingEnded.send(zoom)
+            let stop = try XCTUnwrap(coordinator.card?.prompt)
+            if clicked {
+                coordinator.performPrompt(id: stop.id)
+            } else {
+                for _ in 0..<10 { coordinator.advanceCountdown(by: 1) }
+            }
+            let presented = await waitUntil { self.controller.postRecording.pending != nil }
+            XCTAssertTrue(presented)
+            XCTAssertEqual(
+                MilaAppDelegate.blockingUIState(
+                    actions: controller, transcription: service, postRecording: controller.postRecording,
+                    shareImporter: shareImporter, configImporter: configImporter, store: store),
+                MenuBarBlockingState(userPrompt: clicked, backgroundAlert: !clicked))
+            controller.postRecording.pending = nil
+            await finishTails()
+        }
+    }
+
     /// Everything that takes a start back, while the microphone is being opened.
     func test_a_start_taken_back_in_time_never_opens_the_microphone() async throws {
         let takeBack: [(String, () -> Void)] = [
@@ -1223,6 +1299,7 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
             await assertNothingWasRecorded(name)
             XCTAssertEqual(session.mic.captureStartCount, 0, name)
             detector.meetingEnded.send(zoom)
+            now += .seconds(301)
         }
         await finishTails()
     }
@@ -1473,6 +1550,17 @@ final class MeetingPromptViewTests: XCTestCase {
             context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
         XCTAssertTrue(panel.performKeyEquivalent(with: escape))
         XCTAssertEqual(pressed, ["dismiss"])
+    }
+
+    func test_a_key_press_shows_that_someone_is_there() throws {
+        let (card, panel) = makePanel(.start, automatic: true)
+        card.hasKeyboardFocus = true
+        for _ in 0..<30 { _ = card.advance(by: 1) }
+        XCTAssertFalse(card.isPaused)
+        panel.sendEvent(try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber,
+            context: nil, characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48)))
+        XCTAssertTrue(card.isPaused)
     }
 }
 

@@ -32,7 +32,7 @@ final class MeetingPromptLanguageTests: XCTestCase {
             meetingRecordingURL = URL(fileURLWithPath: "/tmp/meeting.wav")
             return meetingRecordingURL
         }
-        func stopMeetingRecording(expectedURL: URL) async { meetingRecordingURL = nil }
+        func stopMeetingRecording(expectedURL: URL, automatic: Bool) async { meetingRecordingURL = nil }
     }
 
     private var suite: String!
@@ -362,9 +362,9 @@ final class MeetingPromptLanguageTests: XCTestCase {
         XCTAssertNil(coordinator.card, "closed without a pick, the countdown goes on where it was")
     }
 
-    /// A pointer that doesn't move holds an automatic start for 30 seconds only.
-    /// Time spent in the menu isn't part of that.
-    func test_using_the_menu_counts_as_moving_the_pointer() throws {
+    /// A pointer that rests on the card holds an automatic start for 30 seconds
+    /// only. Opening and closing the menu starts them again.
+    func test_using_the_menu_counts_as_using_the_card() throws {
         settings.setMode(.auto, forBundleID: zoom.bundleID)
         let card = try beginCall()
         card.hovering = true
