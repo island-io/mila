@@ -85,10 +85,12 @@ private final class HostWindow: ObservableObject {
         }
     }
 
-    /// The search field is in the toolbar, not on the page, and keeps the
-    /// focus after a recording was found with it.
+    /// Only the key window gets what is typed; any other keeps its focused
+    /// field too. The search field is in the toolbar, not on the page, and
+    /// keeps the focus after a recording was found with it.
     var isTypingOnPage: Bool {
-        guard let page = window?.contentView, let focused = window?.firstResponder as? NSView else { return false }
+        guard let window, window.isKeyWindow, let page = window.contentView,
+              let focused = window.firstResponder as? NSView else { return false }
         return focused.isDescendant(of: page) && RecordingListKeyMonitor.Coordinator.isEditingText(focused)
     }
 

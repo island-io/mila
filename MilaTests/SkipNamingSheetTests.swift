@@ -522,6 +522,7 @@ final class SkipNamingSheetTests: XCTestCase {
     func test_typing_on_another_recordings_page_keeps_that_page() async throws {
         storage.skipsNamingSheet = true
         let (older, main) = try olderRecordingPage(typed: "Older")
+        main.window.isKey = true
         let typing = try main.focusTextField()
         _ = try await startRecording()
         typing.selectAll(nil)
@@ -539,11 +540,45 @@ final class SkipNamingSheetTests: XCTestCase {
         XCTAssertEqual(main.page.selection, .recording(older.id))
     }
 
+    /// The window keeps its focused field when the user goes to another app or
+    /// closes it, but then nobody types there. The menu's own Stop makes a
+    /// closed window key again.
+    func test_a_title_editor_left_open_does_not_hold_the_recording_up() async throws {
+        storage.skipsNamingSheet = true
+        for (isClosed, fromMenu) in [(false, false), (false, true), (true, false), (true, true)] {
+            let windows = MenuBarWindowController(defaults: isolatedDefaults(), activate: {})
+            let delegate = appMenuBar(windows)
+            let (_, main) = try olderRecordingPage(typed: "Older", menuBarWindow: windows)
+            windows.attach(window: main.window)
+            defer {
+                windows.detach(window: main.window)
+                main.window.contentView = nil
+            }
+            main.window.shown = !isClosed
+            _ = try main.focusTextField()
+
+            let url = try await startRecording()
+            try await waitFor { delegate.menuBar.canStop }
+            if fromMenu {
+                delegate.menuBar.performRecord(stopRequested: true)
+            } else {
+                await controller.stopRecording()
+            }
+            try await waitFor { [self] in row(for: url) != nil && controller.savedRecordingToOpen == nil }
+            let id = try XCTUnwrap(row(for: url)?.id)
+            try await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertEqual(main.page.selection, .recording(id), "closed: \(isClosed), from the menu: \(fromMenu)")
+            XCTAssertEqual(main.window.isKeyWindow, isClosed && fromMenu)
+            try await waitFor { !self.controller.isFinalizingRecording }
+        }
+    }
+
     /// The meeting name field on Home often still has the focus at Stop, and
     /// the search field after a recording was found with it.
     func test_a_focused_field_that_is_not_on_a_recordings_page_does_not_hold_it_up() async throws {
         storage.skipsNamingSheet = true
         let home = MainWindow(controller: controller, store: store, content: homePage())
+        home.window.isKey = true
         let name = try home.focusTextField()
         name.insertText("Weekly", replacementRange: name.selectedRange())
         XCTAssertEqual(controller.nextRecordingTitle, "Weekly")
@@ -555,6 +590,7 @@ final class SkipNamingSheetTests: XCTestCase {
         home.window.contentView = nil
 
         let (_, main) = try olderRecordingPage(typed: nil)
+        main.window.isKey = true
         let toolbar = NSTitlebarAccessoryViewController()
         toolbar.view = NSTextField(string: "older")
         main.window.addTitlebarAccessoryViewController(toolbar)
@@ -585,13 +621,15 @@ final class SkipNamingSheetTests: XCTestCase {
 
     /// The page of a recording titled "Older", with its title editor open and
     /// `typed` in it, or closed.
-    private func olderRecordingPage(typed: String?) throws -> (Recording, MainWindow) {
+    private func olderRecordingPage(typed: String?, menuBarWindow: MenuBarWindowController? = nil)
+        throws -> (Recording, MainWindow) {
         let older = Recording(title: "Older", source: .microphone, audioFileName: "older.wav",
                               status: .completed, fullText: "hello")
         store.add(older)
         let page = detailPage(RecordingDetailView(recording: older, isEditingTitle: typed != nil,
                                                   titleDraft: typed ?? "", titleBeforeEdit: "Older"))
-        return (older, MainWindow(controller: controller, store: store, showing: .recording(older.id), content: page))
+        return (older, MainWindow(controller: controller, store: store, menuBarWindow: menuBarWindow,
+                                  showing: .recording(older.id), content: page))
     }
 
     private func homePage() -> AnyView {
@@ -787,13 +825,7 @@ final class SkipNamingSheetTests: XCTestCase {
         }
     }
 
-    /// Stop with the main window closed, through the app's own menu bar
-    /// wiring. The window comes back with the recording. It takes focus only
-    /// for the menu's own Stop: any other can come while the user is in a call.
-    func test_a_closed_main_window_comes_back_with_the_recording() async throws {
-        storage.skipsNamingSheet = true
-        var activations = 0
-        let windows = MenuBarWindowController(defaults: isolatedDefaults(), activate: { activations += 1 })
+    private func appMenuBar(_ windows: MenuBarWindowController) -> MilaAppDelegate {
         let delegate = MilaAppDelegate(menuBarWindow: windows)
         let language = RecordingLanguageSettings(defaults: isolatedDefaults())
         delegate.configureMenuBar(
@@ -804,6 +836,17 @@ final class SkipNamingSheetTests: XCTestCase {
                 liveAI: live, diarization: DiarizationSettings(defaults: isolatedDefaults()),
                 meetingDetection: MeetingDetectionSettings(defaults: isolatedDefaults())),
             store: store)
+        return delegate
+    }
+
+    /// Stop with the main window closed, through the app's own menu bar
+    /// wiring. The window comes back with the recording. It takes focus only
+    /// for the menu's own Stop: any other can come while the user is in a call.
+    func test_a_closed_main_window_comes_back_with_the_recording() async throws {
+        storage.skipsNamingSheet = true
+        var activations = 0
+        let windows = MenuBarWindowController(defaults: isolatedDefaults(), activate: { activations += 1 })
+        let delegate = appMenuBar(windows)
         let main = MainWindow(controller: controller, store: store, menuBarWindow: windows)
         windows.attach(window: main.window)
         defer { windows.detach(window: main.window) }
@@ -882,9 +925,11 @@ private final class MainWindow {
     /// Records being shown instead of appearing.
     final class Window: NSWindow {
         var shown = false
+        var isKey = false
         override var isVisible: Bool { shown }
+        override var isKeyWindow: Bool { isKey }
         override func orderFrontRegardless() { shown = true }
-        override func makeKeyAndOrderFront(_ sender: Any?) { shown = true }
+        override func makeKeyAndOrderFront(_ sender: Any?) { (shown, isKey) = (true, true) }
         var openSheet: NSWindow?
         override var attachedSheet: NSWindow? { openSheet }
     }
