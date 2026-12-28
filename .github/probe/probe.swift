@@ -8,12 +8,8 @@ import SwiftUI
         let p = NSPoint(x: 60, y: 200 - 8)
         let s = "The team agreed to ship next week and Dana owns the deck."
         let base = Text(s).font(.callout).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-        let variants: [(String, AnyView)] = [
-            ("current", AnyView(base.selectableTextContextMenu { Button("Copy summary") {} })),
-            ("no contextMenu below", AnyView(base.overlay { SecondaryClickLayer().contextMenu { Button("Copy summary") {} } })),
-            ("overlay on a ZStack", AnyView(ZStack { base; SecondaryClickLayer().contextMenu { Button("Copy summary") {} }.zIndex(1) })),
-            ("contentShape", AnyView(base.contextMenu { Button("Copy summary") {} }.overlay { SecondaryClickLayer().contentShape(Rectangle()).contextMenu { Button("Copy summary") {} } })),
-        ]
+        func mine() -> AnyView { AnyView(base.selectableTextContextMenu { Button("Copy summary") {} }) }
+        let variants: [(String, AnyView)] = [("menu first", mine()), ("focus: selectText", mine()), ("focus: click", mine()), ("focus: makeFirstResponder", mine())]
         for (name, v) in variants {
             print("########", name)
             let w = host(v)
@@ -33,11 +29,17 @@ import SwiftUI
                 print("--", why, "| fr", fr.map { "\(type(of: $0)) \($0.frame)" } ?? "nil", "| ax", fr?.accessibilitySelectedText() ?? "nil", "ran", (fr as? NSTextView)?.selectedRange() as Any)
                 fire(why)
             }
-            state("start")
+            if name == "menu first" { state("start") }
             let l = ev(w, p, .leftMouseDown); makeCurrent(l); let t = w.contentView!.hitTest(p)!
             print("plain click hits", type(of: t), "afr", t.acceptsFirstResponder)
-            print("makeFirstResponder", w.makeFirstResponder(t)); state("focused")
-            (t as? NSTextField)?.selectText(nil); state("selectText")
+            switch name {
+            case "focus: selectText": (t as? NSTextField)?.selectText(nil)
+            case "focus: click":
+                NSApp.postEvent(ev(w, p, .leftMouseUp), atStart: false); t.mouseDown(with: l)
+                _ = NSApp.nextEvent(matching: [.leftMouseUp], until: nil, inMode: .default, dequeue: true)
+            default: print("makeFirstResponder", w.makeFirstResponder(t))
+            }
+            state("focused")
             (w.firstResponder as? NSView)?.setAccessibilitySelectedTextRange(NSRange(location: 4, length: 4)); state("range")
             dump(w.contentView!)
         }
