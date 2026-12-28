@@ -192,6 +192,7 @@ private struct RecordingContextMenu: ViewModifier {
             // status even though the enqueue itself no-ops.
             let isBusy = transcription.activeRecordingID == recording.id
                 || transcription.pendingIDs.contains(recording.id)
+                || transcription.preparingTranscriptIDs.contains(recording.id)
                 // An "End Conversation Here" audio cut is still running; a
                 // re-run now would read the full audio and bring the removed
                 // lines back (#357). `prepareForRetranscription` refuses too.
@@ -271,7 +272,8 @@ private struct RecordingContextMenu: ViewModifier {
         // not have its status/language flipped under an in-flight pass, because
         // `enqueue` would then no-op the re-run while the store mutation stuck.
         guard transcription.activeRecordingID != recording.id,
-              !transcription.pendingIDs.contains(recording.id)
+              !transcription.pendingIDs.contains(recording.id),
+              !transcription.preparingTranscriptIDs.contains(recording.id)
         else { return }
         // Mutate only language+status on the LIVE record so we don't clobber a
         // since-compressed `.m4a` audioFileName back to a deleted `.wav`.

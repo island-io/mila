@@ -152,10 +152,10 @@ final class SkipNamingSheetTests: XCTestCase {
                 transcriber.ingest(ArraySlice(Array(repeating: Float(0.3), count: 32_000)))
             }
             var log: [String] = []
-            let opened = controller.$savedRecordingToOpen.compactMap { $0 }.sink { [controller = controller!] id in
-                log.append(controller.preparingTranscriptIDs == [id] ? "opened, preparing" : "opened")
+            let opened = controller.$savedRecordingToOpen.compactMap { $0 }.sink { [service = service!] id in
+                log.append(service.preparingTranscriptIDs == [id] ? "opened, preparing" : "opened")
             }
-            let ready = controller.$preparingTranscriptIDs.dropFirst().filter(\.isEmpty).sink { [unowned self] _ in
+            let ready = service.$preparingTranscriptIDs.dropFirst().filter(\.isEmpty).sink { [unowned self] _ in
                 let row = row(for: url)
                 let isQueued = row.map { service.pendingIDs.contains($0.id) || service.activeRecordingID == $0.id }
                 log.append(row?.status == .completed ? "final" : isQueued == true ? "queued" : "neither")
@@ -172,22 +172,66 @@ final class SkipNamingSheetTests: XCTestCase {
 
     /// Compares pictures: the two pages differ only in what Transcribe being
     /// off changes.
-    func test_the_page_turns_transcribe_off_while_the_transcript_is_prepared() async throws {
-        let segment = TranscriptSegment(start: 0, end: 1, text: "hello")
-        let recording = Recording(title: "New", source: .microphone, audioFileName: "new.wav",
-                                  status: .running, segments: [segment], fullText: "hello")
-        store.add(recording)
-        func picture(isPreparing: Bool) throws -> Data {
-            let main = MainWindow(controller: controller, store: store, home: detailPage(
-                RecordingDetailView(recording: recording, isPreparingTranscript: isPreparing)))
-            let page = try XCTUnwrap(main.window.contentView)
-            let bitmap = try XCTUnwrap(page.bitmapImageRepForCachingDisplay(in: page.bounds))
-            page.cacheDisplay(in: page.bounds, to: bitmap)
-            return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+    func test_the_page_turns_transcribe_off_while_the_transcript_is_prepared() throws {
+        let recording = liveRecording("hello", status: .pending)
+        let ready = try picture(of: recording)
+        XCTAssertEqual(ready, try picture(of: recording))
+        service.beginPreparingTranscript(recording.id)
+        XCTAssertNotEqual(ready, try picture(of: recording))
+    }
+
+    /// Until Stop has finished with the live transcript, its speakers have no
+    /// names yet, and merging or naming them would be overwritten.
+    func test_the_page_hides_the_live_transcript_until_stop_has_finished_with_it() throws {
+        func looksTheSame(_ status: TranscriptionStatus) throws -> Bool {
+            let pictures = try ["hello", "goodbye"].map { text in
+                let recording = liveRecording(text, status: status)
+                service.beginPreparingTranscript(recording.id)
+                return try picture(of: recording)
+            }
+            return pictures[0] == pictures[1]
         }
-        let ready = try picture(isPreparing: false)
-        XCTAssertEqual(ready, try picture(isPreparing: false))
-        XCTAssertNotEqual(ready, try picture(isPreparing: true))
+        XCTAssertTrue(try looksTheSame(.running), "the text is not shown")
+        // Finished, but waiting for the drive with the audio.
+        XCTAssertFalse(try looksTheSame(.completed), "the text is shown")
+    }
+
+    /// Builds the right-click menu of a recording in a list, without showing it.
+    func test_the_right_click_menu_offers_no_second_transcription_either() throws {
+        let recording = liveRecording("hello", status: .running)
+        func retranscribeItems() throws -> [Bool] {
+            let row = Text("row").frame(width: 200, height: 200)
+                .recordingContextMenu(recording: recording, selection: .constant(.home))
+                .environmentObject(RecordingMultiSelection())
+            let main = MainWindow(controller: controller, store: store, home: withPageObjects(row))
+            let view = try XCTUnwrap(main.window.contentView)
+            let click = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .rightMouseDown, location: NSPoint(x: 100, y: 100), modifierFlags: [], timestamp: 0,
+                windowNumber: main.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            let menu = try XCTUnwrap(view.hitTest(NSPoint(x: 100, y: 100))?.menu(for: click))
+            menu.update()
+            return menu.items.filter { $0.title.hasPrefix("Re-transcribe") }.map(\.isEnabled)
+        }
+        XCTAssertEqual(try retranscribeItems(), [true, true])
+        service.beginPreparingTranscript(recording.id)
+        XCTAssertEqual(try retranscribeItems(), [false, false])
+    }
+
+    private func liveRecording(_ text: String, status: TranscriptionStatus) -> Recording {
+        let recording = Recording(title: "New", createdAt: Date(timeIntervalSince1970: 0), source: .microphone,
+                                  audioFileName: "new.wav", status: status,
+                                  segments: [TranscriptSegment(start: 0, end: 1, text: text)], fullText: text)
+        store.add(recording)
+        return recording
+    }
+
+    private func picture(of recording: Recording) throws -> Data {
+        let main = MainWindow(controller: controller, store: store,
+                              home: detailPage(RecordingDetailView(recording: recording)))
+        let page = try XCTUnwrap(main.window.contentView)
+        let bitmap = try XCTUnwrap(page.bitmapImageRepForCachingDisplay(in: page.bounds))
+        page.cacheDisplay(in: page.bounds, to: bitmap)
+        return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
     }
 
     func test_the_setting_applies_to_the_recording_already_running() async throws {
@@ -428,13 +472,16 @@ final class SkipNamingSheetTests: XCTestCase {
             @EnvironmentObject var store: RecordingStore
             var body: some View {
                 RecordingDetailView(recording: store.recordings.first { $0.id == page.recording.id } ?? page.recording,
-                                    isPreparingTranscript: page.isPreparingTranscript,
                                     isEditingTitle: page.isEditingTitle, titleDraft: page.titleDraft,
                                     titleBeforeEdit: page.titleBeforeEdit)
             }
         }
+        return withPageObjects(Live(page: page))
+    }
+
+    private func withPageObjects(_ view: some View) -> AnyView {
         let voice = VoiceRecognitionSettings(defaults: isolatedDefaults())
-        return AnyView(Live(page: page)
+        return AnyView(view
             .environmentObject(service)
             .environmentObject(ModelManager(modelsDirectory: tempRoot.appendingPathComponent("Models"),
                                             defaults: isolatedDefaults()))

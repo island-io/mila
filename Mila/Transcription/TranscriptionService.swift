@@ -89,6 +89,11 @@ final class TranscriptionService: ObservableObject {
     /// persisted flag orphaned by a crash would park every future send on
     /// that recording until the timeout.
     @Published private(set) var speakerFinalizationPendingIDs: Set<UUID> = []
+    /// Recordings opened by a Stop that is still working on their transcript
+    /// (#288). Transcribing one now would transcribe it twice, and a change
+    /// to its transcript would be overwritten. Cleared once the transcript is
+    /// final or the recording is queued.
+    @Published private(set) var preparingTranscriptIDs: Set<UUID> = []
     @Published private(set) var progress: Double = 0
     @Published var lastError: String?
 
@@ -1421,6 +1426,15 @@ final class TranscriptionService: ObservableObject {
     /// its `defer`, so a cancelled or failed tail cannot strand a send.
     func endSpeakerFinalization(_ recordingID: UUID) {
         speakerFinalizationPendingIDs.remove(recordingID)
+    }
+
+    func beginPreparingTranscript(_ recordingID: UUID) {
+        preparingTranscriptIDs.insert(recordingID)
+    }
+
+    func endPreparingTranscript(_ recordingID: UUID) {
+        guard preparingTranscriptIDs.contains(recordingID) else { return }
+        preparingTranscriptIDs.remove(recordingID)
     }
 
     /// True while `recordingID`'s speaker labels may still be re-keyed by the

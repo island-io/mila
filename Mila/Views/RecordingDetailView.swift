@@ -7,9 +7,6 @@ import MilaKit
 
 struct RecordingDetailView: View {
     let recording: Recording
-    /// Stop is still working on this recording's transcript
-    /// (`QuickActionsController.preparingTranscriptIDs`).
-    var isPreparingTranscript = false
     @EnvironmentObject private var store: RecordingStore
     @EnvironmentObject private var transcription: TranscriptionService
     @EnvironmentObject private var modelManager: ModelManager
@@ -386,6 +383,11 @@ struct RecordingDetailView: View {
             .isEmpty
     }
 
+    /// The page was opened by a Stop that is still working on the transcript.
+    private var isPreparingTranscript: Bool {
+        transcription.preparingTranscriptIDs.contains(recording.id)
+    }
+
     /// Queued for or inside a transcription pass, or about to be. One
     /// predicate for the header's Re-transcribe menu and the AI overview's
     /// regenerate / summary-language entries, so the two cannot disagree
@@ -557,7 +559,10 @@ struct RecordingDetailView: View {
                 Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if recording.segments.isEmpty {
+        } else if recording.segments.isEmpty || (isPreparingTranscript && recording.status == .running) {
+            // `.running`: Stop is about to replace the live transcript and
+            // fill in its speaker names. Hide it until then, as the naming
+            // sheet does, so nothing is changed here only to be overwritten.
             let placeholder = Self.emptyTranscriptPlaceholder(
                 isActive: transcription.activeRecordingID == recording.id && !queuedAgain,
                 isQueued: queuedAgain,

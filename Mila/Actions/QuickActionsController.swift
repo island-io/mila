@@ -451,11 +451,6 @@ final class QuickActionsController: ObservableObject {
     private var deletedWhileWaiting: Set<UUID> = []
     private var deletionObserver: AnyCancellable?
 
-    /// Recordings opened by a Stop that is still working on their transcript.
-    /// Their page must not offer Transcribe yet, or they are transcribed
-    /// twice. Cleared once the transcript is final or the recording is queued.
-    @Published private(set) var preparingTranscriptIDs: Set<UUID> = []
-
     /// True while a recording exists only in memory until its drive returns.
     /// Changing the storage folder would drop it.
     var isWaitingForRecordingsDrive: Bool {
@@ -1523,7 +1518,7 @@ final class QuickActionsController: ObservableObject {
         if sleepReason == nil {
             if storageSettings?.skipsNamingSheet == true {
                 postRecording.autoSuggestOnly(recording, titleWasUserProvided: titleWasUserProvided)
-                preparingTranscriptIDs.insert(recording.id)
+                transcription.beginPreparingTranscript(recording.id)
                 savedRecordingToOpen = recording.id
             } else {
                 postRecording.present(recording, titleWasUserProvided: titleWasUserProvided)
@@ -1945,7 +1940,7 @@ final class QuickActionsController: ObservableObject {
                 self?.deletedWhileWaiting.remove(id)
                 if !handedOver {
                     transcription.endSpeakerFinalization(id)
-                    self?.preparingTranscriptIDs.remove(id)
+                    transcription.endPreparingTranscript(id)
                 }
             }
             while !Task.isCancelled {
@@ -2102,7 +2097,7 @@ final class QuickActionsController: ObservableObject {
             liveSpeakerCount: liveSpeakerCount,
             diarizationConfigured: transcription.isDiarizationConfigured)
         if willRediarize { transcription.beginSpeakerFinalization(id) }
-        if liveTranscriptIsAuthoritative { preparingTranscriptIDs.remove(id) }
+        if liveTranscriptIsAuthoritative { transcription.endPreparingTranscript(id) }
         // Replace (and cancel) any previous tail for the same id —
         // defensive; ids are unique per recording so this shouldn't
         // collide in practice.
@@ -2218,7 +2213,7 @@ final class QuickActionsController: ObservableObject {
                 // segments + fullText with diarized output; for the
                 // empty-segments case it's the first transcription pass.
                 self.transcription.enqueue(updated)
-                self.preparingTranscriptIDs.remove(id)
+                self.transcription.endPreparingTranscript(id)
             }
         }
     }

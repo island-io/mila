@@ -398,11 +398,11 @@ final class RecordingWriteFailureStopTests: XCTestCase {
         XCTAssertNil(postRecording.pending)
         let id = try XCTUnwrap(store.recordings.first?.id)
         XCTAssertEqual(controller.takeSavedRecordingToOpen(), id)
-        XCTAssertTrue(controller.preparingTranscriptIDs.contains(id), "no Transcribe without the audio")
+        XCTAssertTrue(transcription.preparingTranscriptIDs.contains(id), "no Transcribe without the audio")
 
         try reconnect()
         try await waitUntil { RecordingStore(rootDirectory: tempRoot).recordings.map(\.id) == [id] }
-        try await waitUntil { controller.preparingTranscriptIDs.isEmpty }
+        try await waitUntil { transcription.preparingTranscriptIDs.isEmpty }
     }
 
     /// It isn't transcribed, so once restored it has to offer Transcribe.
@@ -412,7 +412,7 @@ final class RecordingWriteFailureStopTests: XCTestCase {
         store.softDelete(try XCTUnwrap(store.recordings.first))
         try reconnect()
         try await waitUntil { !controller.isWaitingForRecordingsDrive }
-        XCTAssertTrue(controller.preparingTranscriptIDs.isEmpty)
+        XCTAssertTrue(transcription.preparingTranscriptIDs.isEmpty)
     }
 
     /// The folder is back but the file isn't: the recording must still reach

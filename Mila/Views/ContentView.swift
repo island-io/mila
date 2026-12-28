@@ -536,8 +536,7 @@ struct ContentView: View {
                 // @State like isEditingTitle / titleDraft survives, and the
                 // focus-loss commit on the next view would rename the new
                 // recording with the previous one's draft.
-                RecordingDetailView(recording: rec,
-                                    isPreparingTranscript: actions.preparingTranscriptIDs.contains(rec.id))
+                RecordingDetailView(recording: rec)
                     .id(rec.id)
                     .onAppear {
                         print("ContentView.detail: showing recording \(rec.id.uuidString.prefix(8)) status=\(rec.status) segs=\(rec.segments.count) summary=\(rec.summary?.isEmpty == false) items=\(rec.actionItems?.count ?? 0)")
