@@ -15,7 +15,7 @@ It is served by GitHub Pages at **https://island-io.github.io/mila/**.
 | `styles.css` | Styles. System fonts, light and dark mode via `prefers-color-scheme`. |
 | `download.js` | Points the download buttons at the latest stable DMG (see below). |
 | `robots.txt`, `sitemap.xml` | Crawler hints. |
-| `favicon.svg`, `favicon-64.png`, `apple-touch-icon.png`, `icon-256.png` | Copied from the app icon (`design/AppIcon.svg` and `Mila/Assets.xcassets/AppIcon.appiconset/`). |
+| `favicon-64.png`, `apple-touch-icon.png`, `icon-256.png` | Made from the app icon (`design/AppIcon.png`) by `scripts/render-app-icon.swift`. |
 | `og-image.png` | 1200×630 social preview, made from the app icon with ImageMagick. |
 
 To preview locally, serve the folder with any static server, for example
