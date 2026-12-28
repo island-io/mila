@@ -8,10 +8,14 @@ import XCTest
 ///
 /// `.textSelection(.enabled)` puts an AppKit text view over the glyphs, and
 /// that view answers a right-click with its own Cut / Copy / Font menu, so a
-/// `.contextMenu` on the same `Text` is never consulted there. Most of these
-/// tests ask AppKit the question a click asks: which view is hit, and what
-/// menu does it offer. They open nothing. The ones that need a menu to really
-/// open, or that use the clipboard, run only in CI (`MILA_MENU_E2E=1`).
+/// `.contextMenu` on the same `Text` is never consulted there.
+///
+/// In CI (`MILA_MENU_E2E=1`) the tests hand a click to the view it hits and
+/// read the menu that opens. On a developer's Mac that would take over the
+/// mouse, so there they only ask the hit view, and the views above it, which
+/// menu they offer. That is weaker: up to macOS 26 the text is an
+/// `NSTextField`, which opens its menu without being asked for it this way, so
+/// only the CI form sees the bug there.
 @MainActor
 final class SummaryContextMenuTests: XCTestCase {
 
@@ -42,36 +46,17 @@ final class SummaryContextMenuTests: XCTestCase {
         XCTAssertEqual(menuTitles(in: window, at: summaryPoint, .rightMouseDown), ["Copy action items"])
     }
 
-    func test_control_click_on_the_summary_text_offers_the_summary_menu() {
+    /// A control-click arrives as an ordinary `mouseDown`, so offering a menu
+    /// is not enough: the view that takes the click has to open it.
+    func test_control_click_on_the_summary_text_opens_the_summary_menu() throws {
         let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en",
                                             showsBlockCopyButtons: false))
         XCTAssertEqual(menuTitles(in: window, at: summaryPoint, .leftMouseDown, modifiers: .control),
                        ["Copy summary"])
-    }
-
-    /// A control-click arrives as an ordinary `mouseDown`, so offering a menu
-    /// is not enough: the view that takes the click has to open it. This one
-    /// hands the click over and waits for the menu to start tracking, with
-    /// and without selected words (the selection adds an entry by another
-    /// route, see `LayerView.menu(for:)`).
-    func test_a_real_click_on_the_summary_text_opens_the_summary_menu() throws {
-        try skipUnlessMenusMayOpen()
-        let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en",
-                                            showsBlockCopyButtons: false), orderedIn: true)
-        func opened(_ type: NSEvent.EventType, _ modifiers: NSEvent.ModifierFlags) throws -> [[String]] {
-            let hit = hitView(in: window, at: summaryPoint, type, modifiers: modifiers)
-            let view = try XCTUnwrap(hit.view)
-            let event = try XCTUnwrap(hit.event)
-            return menusOpened {
-                type == .rightMouseDown ? view.rightMouseDown(with: event) : view.mouseDown(with: event)
-            }
-        }
-        XCTAssertEqual(try opened(.leftMouseDown, .control), [["Copy summary"]])
-        XCTAssertEqual(try opened(.rightMouseDown, []), [["Copy summary"]])
 
         try select(NSRange(location: 4, length: 4), in: window, at: summaryPoint)
-        XCTAssertEqual(try opened(.leftMouseDown, .control), [["Copy selected text", "Copy summary"]])
-        XCTAssertEqual(try opened(.rightMouseDown, []), [["Copy selected text", "Copy summary"]])
+        XCTAssertEqual(menuTitles(in: window, at: summaryPoint, .leftMouseDown, modifiers: .control),
+                       ["Copy selected text", "Copy summary"])
     }
 
     // MARK: - Selected words
@@ -85,8 +70,9 @@ final class SummaryContextMenuTests: XCTestCase {
 
         // Twice: an entry added for one click must not still be there for the next.
         for _ in 1...2 {
+            XCTAssertEqual(menuTitles(in: window, at: summaryPoint, .rightMouseDown),
+                           ["Copy selected text", "Copy summary"])
             let menu = try XCTUnwrap(menu(in: window, at: summaryPoint, .rightMouseDown))
-            XCTAssertEqual(menu.items.map(\.title), ["Copy selected text", "Copy summary"])
             // The entry is ⌘C for the text that holds the selection.
             XCTAssertEqual(menu.items.first?.action, #selector(NSText.copy(_:)))
             XCTAssertTrue(menu.items.first?.target === text)
@@ -210,7 +196,7 @@ final class SummaryContextMenuTests: XCTestCase {
         try skipUnlessMenusMayOpen()
         try withAccessibilityTree {
             let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en",
-                                                showsBlockCopyButtons: false), orderedIn: true)
+                                                showsBlockCopyButtons: false))
             let showMenu = try XCTUnwrap(accessibilityActions(in: window).first)
             XCTAssertEqual(menusOpened { perform(showMenu) }, [["Copy summary"]])
         }
@@ -228,8 +214,10 @@ final class SummaryContextMenuTests: XCTestCase {
         windows = []
     }
 
+    private let menusMayOpen = ProcessInfo.processInfo.environment["MILA_MENU_E2E"] == "1"
+
     private func skipUnlessMenusMayOpen() throws {
-        try XCTSkipUnless(ProcessInfo.processInfo.environment["MILA_MENU_E2E"] == "1",
+        try XCTSkipUnless(menusMayOpen,
                           "Set MILA_MENU_E2E=1 to run — opens a menu or uses the clipboard (CI only).")
     }
 
@@ -239,16 +227,16 @@ final class SummaryContextMenuTests: XCTestCase {
     /// The first action item when there is a one-line summary above it.
     private let actionItemsPoint = NSPoint(x: 60, y: 200 - 75)
 
-    /// A window outside every screen. It is put on the window list only for
-    /// the tests that open a menu.
-    private func host(_ view: some View, orderedIn: Bool = false) -> NSWindow {
+    /// A window outside every screen, put on the window list only where menus
+    /// may open.
+    private func host(_ view: some View) -> NSWindow {
         let window = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 600, height: 200),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: AnyView(
             view.frame(width: 600, height: 200, alignment: .topLeading)))
         window.contentView?.layoutSubtreeIfNeeded()
-        if orderedIn { window.orderBack(nil) }
+        if menusMayOpen { window.orderBack(nil) }
         windows.append(window)
         // The text's own AppKit view is attached a turn after layout.
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
@@ -262,24 +250,30 @@ final class SummaryContextMenuTests: XCTestCase {
         return nil
     }
 
-    /// Focuses the selectable text at `point` and selects `range` in it.
+    /// Focuses the selectable text at `point`, selects `range` in it and returns
+    /// the view that holds the selection.
     @discardableResult
     private func select(_ range: NSRange, in window: NSWindow, at point: NSPoint) throws -> NSView {
-        let text = try XCTUnwrap(hitView(in: window, at: point, .leftMouseDown).view)
-        XCTAssertTrue(window.makeFirstResponder(text))
+        let hit = try XCTUnwrap(hitView(in: window, at: point, .leftMouseDown).view)
+        XCTAssertTrue(window.makeFirstResponder(hit))
+        // Not always the hit view: a text field hands over to the field editor.
+        let text = try XCTUnwrap(window.firstResponder as? NSView)
         text.setAccessibilitySelectedTextRange(range)
         return text
     }
 
     private func hitView(in window: NSWindow, at point: NSPoint, _ type: NSEvent.EventType,
                          modifiers: NSEvent.ModifierFlags = []) -> (view: NSView?, event: NSEvent?) {
-        guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers,
-                                             timestamp: ProcessInfo.processInfo.systemUptime,
-                                             windowNumber: window.windowNumber, context: nil,
-                                             eventNumber: 0, clickCount: 1, pressure: 1) else {
-            return (nil, nil)
-        }
+        guard let event = mouseEvent(in: window, at: point, type, modifiers: modifiers) else { return (nil, nil) }
         return (hitView(in: window, at: point, during: event), event)
+    }
+
+    private func mouseEvent(in window: NSWindow, at point: NSPoint, _ type: NSEvent.EventType,
+                            modifiers: NSEvent.ModifierFlags = []) -> NSEvent? {
+        NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers,
+                           timestamp: ProcessInfo.processInfo.systemUptime,
+                           windowNumber: window.windowNumber, context: nil,
+                           eventNumber: 0, clickCount: 1, pressure: 1)
     }
 
     /// Hit-test the way a real click does: with the click as the app's
@@ -292,8 +286,8 @@ final class SummaryContextMenuTests: XCTestCase {
         return window.contentView?.hitTest(point)
     }
 
-    /// The menu a click would open: the hit view's own, or else the first one
-    /// a view above it has.
+    /// The menu the hit view offers for a click, or else the first one a view
+    /// above it does.
     private func menu(in window: NSWindow, at point: NSPoint, _ type: NSEvent.EventType,
                       modifiers: NSEvent.ModifierFlags = []) -> NSMenu? {
         let hit = hitView(in: window, at: point, type, modifiers: modifiers)
@@ -306,9 +300,24 @@ final class SummaryContextMenuTests: XCTestCase {
         return nil
     }
 
+    /// The entries of the menu a click opens, or nil if none does. Where menus
+    /// may not open, the entries of the one that is offered.
     private func menuTitles(in window: NSWindow, at point: NSPoint, _ type: NSEvent.EventType,
                             modifiers: NSEvent.ModifierFlags = []) -> [String]? {
-        menu(in: window, at: point, type, modifiers: modifiers)?.items.map(\.title)
+        guard menusMayOpen else {
+            return menu(in: window, at: point, type, modifiers: modifiers)?.items.map(\.title)
+        }
+        let isRight = type == .rightMouseDown
+        let hit = hitView(in: window, at: point, type, modifiers: modifiers)
+        guard let view = hit.view, let event = hit.event,
+              let mouseUp = mouseEvent(in: window, at: point, isRight ? .rightMouseUp : .leftMouseUp,
+                                       modifiers: modifiers) else { return nil }
+        // A view that follows the mouse waits for the button to come up again.
+        NSApp.postEvent(mouseUp, atStart: false)
+        let opened = menusOpened { isRight ? view.rightMouseDown(with: event) : view.mouseDown(with: event) }
+        _ = NSApp.nextEvent(matching: [.leftMouseUp, .rightMouseUp], until: nil, inMode: .default, dequeue: true)
+        XCTAssertLessThanOrEqual(opened.count, 1, "opened \(opened)")
+        return opened.first
     }
 
     /// Titles of every menu that starts tracking while `action` runs.
