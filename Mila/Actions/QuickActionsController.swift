@@ -2276,7 +2276,8 @@ final class QuickActionsController: ObservableObject {
     /// or a contribution gets subtracted from a profile it was never added to.
     ///
     /// `liveLabelsArePartial` (the live diarizer timed out) selects the
-    /// stricter mapping, see `dominantOldIDsFromPartialLabels`.
+    /// stricter mapping, see `dominantOldIDsFromPartialLabels`, and keeps the
+    /// names it leaves out, see `keepingNames`.
     ///
     /// `internal`, and split out of `finalizeTail`, so a test can drive this
     /// sequence: `rediarizeSegments` needs a pyannote subprocess, so the
@@ -2288,9 +2289,15 @@ final class QuickActionsController: ObservableObject {
                                  liveLabelsArePartial: Bool = false) -> Recording? {
         guard var current = store.recordings.first(where: { $0.id == id }) else { return nil }
         let namesBeforeRekey = current.speakerNames
-        let newToOld = liveLabelsArePartial
-            ? SpeakerNameRemapper.dominantOldIDsFromPartialLabels(from: preRediarize, to: rediarized)
-            : SpeakerNameRemapper.dominantOldIDs(from: preRediarize, to: rediarized)
+        var rediarized = rediarized
+        var newToOld: [String: String]
+        if liveLabelsArePartial {
+            newToOld = SpeakerNameRemapper.dominantOldIDsFromPartialLabels(from: preRediarize, to: rediarized)
+            (rediarized, newToOld) = SpeakerNameRemapper.keepingNames(
+                namesBeforeRekey, from: preRediarize, to: rediarized, newToOld: newToOld)
+        } else {
+            newToOld = SpeakerNameRemapper.dominantOldIDs(from: preRediarize, to: rediarized)
+        }
         current.segments = rediarized
         current.speakerNames = SpeakerNameRemapper.remap(names: namesBeforeRekey,
                                                          dominantOldIDs: newToOld)

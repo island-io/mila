@@ -197,4 +197,31 @@ final class SpeakerNameRemapperTests: XCTestCase {
         XCTAssertEqual(SpeakerNameRemapper.dominantOldIDsFromPartialLabels(from: old, to: new),
                        ["SPEAKER_01": "SPEAKER_00", "SPEAKER_00": "SPEAKER_01"])
     }
+
+    /// The same recording as above: the name that matches nobody both ways
+    /// stays on the lines it was on, and on no others.
+    func test_a_name_left_out_of_partial_labels_stays_on_its_own_lines() {
+        let old = [seg(0, 5, "SPEAKER_00"), seg(5, 11, "SPEAKER_02"), seg(11, 12, "SPEAKER_00"),
+                   seg(12, 40, nil)]
+        let new = rekeyed(old, to: ["SPEAKER_00", "SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
+
+        let kept = SpeakerNameRemapper.keepingNames(["SPEAKER_00": "Alice"], from: old, to: new,
+                                                    newToOld: ["SPEAKER_00": "SPEAKER_02"])
+
+        XCTAssertEqual(kept.segments.map(\.speaker), ["SPEAKER_02", "SPEAKER_00", "SPEAKER_02", "SPEAKER_01"])
+        XCTAssertEqual(kept.newToOld, ["SPEAKER_00": "SPEAKER_02", "SPEAKER_02": "SPEAKER_00"])
+    }
+
+    /// Two live halves of one person, both named: the pass may join them.
+    func test_partial_labels_still_join_two_speakers_with_the_same_name() {
+        let old = [seg(0, 5, "SPEAKER_00"), seg(5, 11, "SPEAKER_01"), seg(11, 40, nil)]
+        let new = rekeyed(old, to: ["SPEAKER_00", "SPEAKER_00", "SPEAKER_00"])
+        let mapping = ["SPEAKER_00": "SPEAKER_01"]
+
+        let kept = SpeakerNameRemapper.keepingNames(["SPEAKER_00": "Alice", "SPEAKER_01": "Alice"],
+                                                    from: old, to: new, newToOld: mapping)
+
+        XCTAssertEqual(kept.segments.map(\.speaker), new.map(\.speaker))
+        XCTAssertEqual(kept.newToOld, mapping)
+    }
 }
