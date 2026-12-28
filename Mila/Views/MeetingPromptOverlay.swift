@@ -17,7 +17,8 @@ protocol MeetingRecordingActions: AnyObject {
     var meetingRecordingChanges: AnyPublisher<Void, Never> { get }
     /// Returns the file being recorded, or nil when nothing was started.
     func startMeetingRecording(cancellation: CaptureStartCancellation) async -> URL?
-    func stopMeetingRecording(expectedURL: URL) async
+    /// `automatic`: nobody clicked just now.
+    func stopMeetingRecording(expectedURL: URL, automatic: Bool) async
 }
 
 extension QuickActionsController: MeetingRecordingActions {
@@ -27,9 +28,9 @@ extension QuickActionsController: MeetingRecordingActions {
             .merge(with: transcription.$isPreparingModel.map { _ in () })
             .eraseToAnyPublisher()
     }
-    func stopMeetingRecording(expectedURL: URL) async {
+    func stopMeetingRecording(expectedURL: URL, automatic: Bool) async {
         guard meetingRecordingURL == expectedURL else { return }
-        await stopRecording()
+        await stopRecording(automatic: automatic)
     }
 }
 
@@ -53,9 +54,9 @@ struct MeetingPrompt: Identifiable {
 final class MeetingPromptCard: ObservableObject {
     /// How long the prompt stays up if the user doesn't interact.
     static let countdownSeconds: TimeInterval = 10
-    /// How long a pointer that doesn't move can hold a countdown that does
-    /// something. The user may have walked away and left it there.
-    static let restingPointerSeconds: TimeInterval = 30
+    /// How long the pointer or the keyboard can hold a countdown that does
+    /// something when nothing happens on the card. The user may have left.
+    static let untouchedSeconds: TimeInterval = 30
 
     let prompt: MeetingPrompt
     /// Whether the user can change what happens for this app. False when a
@@ -69,10 +70,10 @@ final class MeetingPromptCard: ObservableObject {
     @Published var recordNextTime = false {
         didSet { elapsed = 0 }
     }
-    @Published var hovering = false
-    @Published var hasKeyboardFocus = false
+    @Published var hovering = false { didSet { touched() } }
+    @Published var hasKeyboardFocus = false { didSet { touched() } }
     @Published private(set) var elapsed: TimeInterval = 0
-    private var pointerResting: TimeInterval = 0
+    private var untouched: TimeInterval = 0
 
     init(prompt: MeetingPrompt, mode: MeetingDetectionSettings.AppMode, canChangeMode: Bool) {
         self.prompt = prompt
@@ -82,11 +83,11 @@ final class MeetingPromptCard: ObservableObject {
     }
 
     /// The countdown waits while the user is on the card.
-    var isPaused: Bool { (hovering && !pointerWasLeftHere) || hasKeyboardFocus }
-    private var pointerWasLeftHere: Bool {
-        prompt.automatic && pointerResting >= Self.restingPointerSeconds
+    var isPaused: Bool {
+        (hovering || hasKeyboardFocus) && !(prompt.automatic && untouched >= Self.untouchedSeconds)
     }
-    func pointerMoved() { pointerResting = 0 }
+    /// The pointer moved or a key was pressed.
+    func touched() { untouched = 0 }
     var remaining: TimeInterval { max(0, Self.countdownSeconds - elapsed) }
 
     /// Move the countdown on. Returns true once the time is up.
@@ -95,7 +96,7 @@ final class MeetingPromptCard: ObservableObject {
     /// the user didn't see that time pass and couldn't have cancelled in it.
     func advance(by interval: TimeInterval) -> Bool {
         let step = min(max(0, interval), 1)
-        if hovering { pointerResting += step }
+        untouched += step
         guard !isPaused else { return false }
         elapsed += step
         return remaining == 0
@@ -137,7 +138,7 @@ final class MeetingPromptCoordinator: ObservableObject {
         var offer = Offer.due
         /// Not even Auto may start this one by itself. A recording ran, or was
         /// tried, during the call and there was a reason it stopped; or the
-        /// user was away, or has just said no to a call in this app.
+        /// user was away; or it may be such a call coming back (`askUntil`).
         var mustAsk = false
     }
     /// A start that is under way, including one that is being taken back.
@@ -146,9 +147,9 @@ final class MeetingPromptCoordinator: ObservableObject {
         let automatic: Bool
         let cancellation: CaptureStartCancellation
     }
-    /// A call that comes back this soon after the user said no to it may be the
-    /// same one: some apps let go of the microphone in the middle of a call.
-    static let declineOutlastsCall: Duration = .seconds(300)
+    /// A call that comes back this soon may be the same one: some apps let go of
+    /// the microphone in the middle of a call.
+    static let sameCallWindow: Duration = .seconds(300)
 
     private let detector: MeetingDetector
     private let settings: MeetingDetectionSettings
@@ -166,7 +167,9 @@ final class MeetingPromptCoordinator: ObservableObject {
     private var subscriptions: Set<AnyCancellable> = []
     /// In the order they began.
     private var meetings: [Meeting] = []
-    private var declinedCallEnds: [String: ContinuousClock.Instant] = [:]
+    /// Per app: its last call wasn't to be recorded by itself any more, so one
+    /// that begins before this is asked about too.
+    private var askUntil: [String: ContinuousClock.Instant] = [:]
     private var pendingStart: Start?
     /// The recording Auto started and may stop. No longer set once the user
     /// chose to keep it.
@@ -260,8 +263,7 @@ final class MeetingPromptCoordinator: ObservableObject {
             if meetings[index].offer == .made { meetings[index].offer = .due }
         } else {
             var meeting = Meeting(app: app)
-            let declined = declinedCallEnds[app.bundleID].map { now() - $0 < Self.declineOutlastsCall }
-            meeting.mustAsk = declined == true || !userIsHere
+            meeting.mustAsk = askUntil[app.bundleID].map { now() < $0 } == true || !userIsHere
             meetings.append(meeting)
         }
         // A call that begins while a recording is being saved isn't in it.
@@ -277,13 +279,17 @@ final class MeetingPromptCoordinator: ObservableObject {
     /// offer to stop it — or stop it, when Auto started it and this was the
     /// last call on.
     private func handleMeetingEnd(app: MeetingDetector.App) {
-        if let index = meetings.firstIndex(where: { $0.app == app }),
-           meetings.remove(at: index).offer == .declined {
-            declinedCallEnds[app.bundleID] = now()
+        let recordingURL = actions.isStoppingRecording ? nil : actions.meetingRecordingURL
+        if let index = meetings.firstIndex(where: { $0.app == app }) {
+            let ended = meetings.remove(at: index)
+            // A call that is recorded to its end is over, and the next one is new.
+            if ended.offer == .declined || (ended.mustAsk && recordingURL == nil) {
+                askUntil[app.bundleID] = now() + Self.sameCallWindow
+            }
         }
         if let prompt = card?.prompt, prompt.kind == .start, prompt.app == app { hidePanel() }
         if pendingStart?.appID == app.bundleID { cancelAutomaticStart() }
-        guard let url = actions.meetingRecordingURL, !actions.isStoppingRecording else { return offerNextMeeting() }
+        guard let url = recordingURL else { return offerNextMeeting() }
         // Another call is still on, and this recording may be the only one of it.
         let inAnotherCall = meetings.contains { settings.mode(forBundleID: $0.app.bundleID) != .off }
         if let recording = automaticRecording, recording.url == url, !inAnotherCall {
@@ -383,7 +389,7 @@ final class MeetingPromptCoordinator: ObservableObject {
     func advanceCountdown(by interval: TimeInterval) {
         guard let card, card.advance(by: interval) else { return }
         if card.prompt.automatic {
-            performPrompt(id: card.prompt.id)
+            perform(card, clicked: false)
         } else {
             // Nobody answered. That is not a "no": the prompt may come back if
             // the detector sees the same call start again.
@@ -393,13 +399,16 @@ final class MeetingPromptCoordinator: ObservableObject {
         }
     }
 
-    /// "Start transcribing" or "Stop recording": clicked, or reached by an
-    /// automatic countdown.
+    /// "Start transcribing" or "Stop recording" was clicked.
     ///
     /// The prompts pass their id because a card stays on screen while it fades
     /// out, and a click on it then must not act on the next prompt.
     func performPrompt(id: UUID) {
         guard let card, card.prompt.id == id else { return }
+        perform(card, clicked: true)
+    }
+
+    private func perform(_ card: MeetingPromptCard, clicked: Bool) {
         let prompt = card.prompt
         hidePanel()
         guard mayAct(for: prompt.app.bundleID) else { return }
@@ -409,7 +418,7 @@ final class MeetingPromptCoordinator: ObservableObject {
             if card.recordNextTime { settings.setMode(.auto, forBundleID: prompt.app.bundleID) }
         case .stop:
             guard let url = prompt.recordingURL else { return }
-            Task { await actions.stopMeetingRecording(expectedURL: url) }
+            Task { await actions.stopMeetingRecording(expectedURL: url, automatic: !clicked) }
         }
     }
 
@@ -553,7 +562,10 @@ final class MeetingPromptCoordinator: ObservableObject {
 
 /// The floating window around the card.
 final class MeetingPromptPanel: NSPanel {
+    private let card: MeetingPromptCard
+
     init(rootView: MeetingPromptView) {
+        card = rootView.card
         super.init(contentRect: NSRect(origin: .zero, size: NSSize(width: 360, height: 168)),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isFloatingPanel = true
@@ -573,6 +585,11 @@ final class MeetingPromptPanel: NSPanel {
 
     /// A borderless window can't take the keyboard unless it says so.
     override var canBecomeKey: Bool { true }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown { card.touched() }
+        super.sendEvent(event)
+    }
 }
 
 /// The sleek body of the prompt, with the progress bar across the top acting as
@@ -619,7 +636,7 @@ struct MeetingPromptView: View {
         .shadow(color: .black.opacity(0.18), radius: 14, y: 4)
         .frame(width: 360)
         .onHover { card.hovering = $0 }
-        .onContinuousHover { _ in card.pointerMoved() }
+        .onContinuousHover { _ in card.touched() }
         // No identifier here: it would replace those of the controls inside.
     }
 

@@ -39,11 +39,17 @@ final class CaptureStartCancellation: Sendable {
         return true
     }
 
-    /// Whether the screen is locked right now. With no login session to ask,
-    /// the answer is yes: nobody is there to be recorded.
+    /// Whether the screen is locked right now, or shows another user's session.
+    /// With no login session to ask, the answer is yes: nobody is there to be
+    /// recorded.
     static func currentScreenIsLocked() -> Bool {
-        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
-        return session["CGSSessionScreenIsLocked"] as? Bool ?? false
+        screenIsLocked(session: CGSessionCopyCurrentDictionary() as? [String: Any])
+    }
+
+    static func screenIsLocked(session: [String: Any]?) -> Bool {
+        guard let session else { return true }
+        return session["CGSSessionScreenIsLocked"] as? Bool == true
+            || session[kCGSessionOnConsoleKey as String] as? Bool == false
     }
 
     func cancel() { flag.withLock { $0 = true } }

@@ -2901,8 +2901,9 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// sets it mid-recording with no user action, typically while the user
     /// is in a call, so it shows the window without activating Mila. One
     /// raised while a menu Start or Stop is still in flight (a refused
-    /// Start) counts as the user's and takes focus. Everything else here
-    /// follows something the user just did and keeps the activating reveal.
+    /// Start) counts as the user's and takes focus. The rename sheet after
+    /// a meeting's automatic stop is a background alert too. Everything else here follows
+    /// something the user just did and keeps the activating reveal.
     ///
     /// Only UI that waits for the user belongs here. `postRecording`'s
     /// activity banner is left out even when it is an error: `postStatus`
@@ -2927,7 +2928,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
             || actions.screenRecordingPermissionMissing
             || actions.sleepInterruption != nil
             || actions.noSoundWarningShown
-            || postRecording.pending != nil
+            || (postRecording.pending != nil && postRecording.pendingFollowsClick)
             || configImporter.pending != nil
             || configImporter.errorMessage != nil
             || shareImporter.pending != nil
@@ -2935,7 +2936,8 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
             || store.trimNotice != nil
             || actions.isAppPickerShown
         return MenuBarBlockingState(userPrompt: userPrompt,
-                                    backgroundAlert: transcription.lastError != nil)
+                                    backgroundAlert: transcription.lastError != nil
+                                        || (postRecording.pending != nil && !postRecording.pendingFollowsClick))
     }
 
     /// Subscribe to the events that affect a live recording:

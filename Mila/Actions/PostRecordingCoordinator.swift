@@ -15,6 +15,9 @@ private let postRecordingLog = Logger(subsystem: "io.island.whisper.IslandWhispe
 final class PostRecordingCoordinator: ObservableObject {
     /// The recording the rename sheet is currently bound to, if any.
     @Published var pending: Recording?
+    /// Whether `pending` follows a click. After an automatic stop it doesn't,
+    /// and the sheet must not take the keyboard from the app the user is in.
+    private(set) var pendingFollowsClick = true
 
     /// One-shot status messages from background LLM actions ("Sent to
     /// Claude", "Send to Cursor failed: …"). ContentView renders these as a
@@ -181,7 +184,7 @@ final class PostRecordingCoordinator: ObservableObject {
     /// title — so the guard cannot see the difference and the CLI suggestion
     /// would overwrite the typed name. Skip the job entirely in that case; the
     /// Suggest button in the sheet still offers it on demand.
-    func present(_ recording: Recording, titleWasUserProvided: Bool = false) {
+    func present(_ recording: Recording, titleWasUserProvided: Bool = false, userIsActing: Bool = true) {
         // UI-TEST: the record-while-finalizing E2E drives two back-to-back
         // recordings through the real `stopRecording`; a modal rename sheet
         // after each Stop would sit over Home and block the next Record tap
@@ -190,6 +193,7 @@ final class PostRecordingCoordinator: ObservableObject {
         // it just isn't surfaced for renaming. No effect on any real launch.
         if CommandLine.arguments.contains("--ui-test-finalize-regression") { return }
         guard pending == nil else { return }
+        pendingFollowsClick = userIsActing
         pending = recording
         guard !titleWasUserProvided else { return }
         armAutoSuggestTitle(for: recording)
