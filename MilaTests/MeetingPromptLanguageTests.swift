@@ -16,6 +16,8 @@ final class MeetingPromptLanguageTests: XCTestCase {
         var canStartMeetingRecording = true
         var meetingRecordingChanges: AnyPublisher<Void, Never> { Empty().eraseToAnyPublisher() }
         var languageSettings: RecordingLanguageSettings
+        /// Runs during the start, which then brings no recording.
+        var failure: (() -> Void)?
         /// The language in effect at each start.
         var starts: [RecordingLanguage] = []
 
@@ -23,6 +25,7 @@ final class MeetingPromptLanguageTests: XCTestCase {
 
         func startMeetingRecording(cancellation: CaptureStartCancellation) async -> URL? {
             starts.append(languageSettings.current)
+            if let failure { failure(); return nil }
             meetingRecordingURL = URL(fileURLWithPath: "/tmp/meeting.wav")
             return meetingRecordingURL
         }
@@ -181,11 +184,76 @@ final class MeetingPromptLanguageTests: XCTestCase {
         XCTAssertEqual(language.current, .english)
     }
 
+    /// The microphone can fail after the click, and an automatic start is taken
+    /// back when the call ends meanwhile. Nothing is recorded, so the next
+    /// recording is still made in the language it would have been.
+    func test_a_start_that_brings_no_recording_puts_the_language_back() async throws {
+        for (automatic, callEnds) in [(false, false), (true, false), (true, true)] {
+            let name = "automatic: \(automatic), call ends: \(callEnds)"
+            makeCoordinator()
+            settings.setMode(automatic ? .auto : .ask, forBundleID: zoom.bundleID)
+            recorder.failure = { if callEnds { self.endCall() } }
+            let card = try beginCall()
+            card.language = .english
+            await start(card)
+            XCTAssertEqual(recorder.starts, [.english], name)
+            XCTAssertEqual(language.current, .hebrew, name)
+            XCTAssertEqual(savedLanguage, .hebrew, name)
+            guard automatic, !callEnds else { XCTAssertNil(coordinator.card, name); continue }
+            let retry = try XCTUnwrap(coordinator.card)
+            XCTAssertEqual(retry.language, .english, "the pick waits for the next try")
+            recorder.failure = nil
+            await start(retry)
+            XCTAssertEqual(recorder.starts, [.english, .english])
+            XCTAssertEqual(savedLanguage, .english)
+            language.current = .hebrew
+        }
+    }
+
+    func test_a_language_set_elsewhere_during_a_failed_start_stays() async throws {
+        language.current = .english
+        recorder.failure = { self.language.current = .english }
+        let card = try beginCall()
+        card.language = .hebrew
+        await start(card)
+        XCTAssertEqual(recorder.starts, [.hebrew])
+        XCTAssertEqual(savedLanguage, .english)
+    }
+
     // MARK: - The prompt stays while the menu is used
 
-    private func setMenuOpen(_ open: Bool) {
+    private final class Menu: NSMenu {
+        var closed = false
+        override func cancelTracking() { closed = true }
+    }
+
+    @discardableResult
+    private func setMenuOpen(_ open: Bool) -> Menu {
+        let menu = Menu()
         NotificationCenter.default.post(
-            name: open ? NSMenu.didBeginTrackingNotification : NSMenu.didEndTrackingNotification, object: NSMenu())
+            name: open ? NSMenu.didBeginTrackingNotification : NSMenu.didEndTrackingNotification, object: menu)
+        return menu
+    }
+
+    /// A menu left open would set the language of a prompt that is gone.
+    func test_the_open_menu_closes_with_its_prompt() throws {
+        _ = try beginCall()
+        var menu = setMenuOpen(true)
+        XCTAssertFalse(menu.closed)
+        endCall()
+        XCTAssertNil(coordinator.card)
+        XCTAssertTrue(menu.closed)
+
+        let asking = try beginCall()
+        menu = setMenuOpen(true)
+        let other = MeetingDetector.supportedApps[1]
+        settings.setMode(.auto, forBundleID: other.bundleID)
+        detector.simulatePollForTesting(activeBundleIDs: [zoom.bundleID, other.bundleID])
+        let automatic = try XCTUnwrap(coordinator.card)
+        XCTAssertFalse(automatic === asking)
+        XCTAssertEqual(automatic.prompt.app, other)
+        XCTAssertTrue(menu.closed, "an automatic start took the place of the prompt that asks")
+        XCTAssertFalse(automatic.isPaused)
     }
 
     func test_the_prompt_waits_while_the_menu_is_open() throws {
