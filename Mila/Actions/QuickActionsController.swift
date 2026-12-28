@@ -823,18 +823,18 @@ final class QuickActionsController: ObservableObject {
     /// microphone; one cancelled later is taken down before it is published
     /// as a recording. Either way there is no recording, no file and no error.
     ///
-    /// `language` is what to record in, or nil for the current language. It
-    /// becomes the current one when the recording starts, and not before.
+    /// `language` is asked when capture is up, which can be seconds later: what
+    /// it returns becomes the current language then, and nil leaves that alone.
     ///
     /// Returns the file being recorded, or nil when nothing was started.
-    func startMeetingRecording(language: RecordingLanguage? = nil,
+    func startMeetingRecording(language: () -> RecordingLanguage? = { nil },
                                cancellation: CaptureStartCancellation) async -> URL? {
         guard canStartMeetingRecording, !cancellation.isCancelled else { return nil }
         await startRecording(withSystemAudio: true, language: language, cancellation: cancellation)
         return isRecording ? session.fileURL : nil
     }
 
-    private func startRecording(withSystemAudio: Bool, language: RecordingLanguage? = nil,
+    private func startRecording(withSystemAudio: Bool, language: () -> RecordingLanguage? = { nil },
                                 cancellation: CaptureStartCancellation = CaptureStartCancellation()) async {
         // Controller-side counterpart to HomeView's
         // `.disabled(... transcription.isPreparingModel)`. The button
@@ -856,7 +856,6 @@ final class QuickActionsController: ObservableObject {
         // button always captures the mic so the user can talk on top
         // of whatever's playing.
         let source: RecordingSource = withSystemAudio ? .meeting : .microphone
-        let languageAtClick = languageSettings.current
         // From here on the click is accepted: publish `.starting` BEFORE the
         // first `await`, so the button flips the instant the user lets go of
         // it rather than whenever CoreAudio gets round to finishing (#293).
@@ -887,8 +886,7 @@ final class QuickActionsController: ObservableObject {
             try await session.start(source: source, outputURL: url,
                                     cancellation: startCancellation) {
                 // The live transcription reads it when it sees `.recording`.
-                // A change in the main window since the click is newer.
-                if let language, languageSettings.current == languageAtClick { languageSettings.current = language }
+                if let language = language() { languageSettings.current = language }
             }
             // Sleep or lock arrived during the bring-up, too late for the
             // `startCancellation` check before capture opened: capture is up

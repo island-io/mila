@@ -25,10 +25,10 @@ final class MeetingPromptLanguageTests: XCTestCase {
 
         init(_ languageSettings: RecordingLanguageSettings) { self.languageSettings = languageSettings }
 
-        func startMeetingRecording(language: RecordingLanguage?, cancellation: CaptureStartCancellation) async -> URL? {
-            starts.append(language ?? languageSettings.current)
+        func startMeetingRecording(language: () -> RecordingLanguage?, cancellation: CaptureStartCancellation) async -> URL? {
+            starts.append(language() ?? languageSettings.current)
             if let failure { failure(); return nil }
-            if let language { languageSettings.current = language }
+            if let language = language() { languageSettings.current = language }
             meetingRecordingURL = URL(fileURLWithPath: "/tmp/meeting.wav")
             return meetingRecordingURL
         }
@@ -599,19 +599,25 @@ final class MeetingPromptLanguageTranscriptionTests: XCTestCase {
     }
 
     /// The user picks English in the prompt, changes their mind while the
-    /// microphone is opened, and uses the main window for it.
+    /// microphone is opened, and uses the main window for it. If that still says
+    /// Hebrew, they have to go to English and back.
     func test_a_change_in_the_main_window_during_the_start_wins() async throws {
-        let (controller, _) = makeController()
-        let language = controller.languageSettings
-        language.current = .english
-        controller.session.mic.bringUpOverride = { await MainActor.run { language.current = .hebrew } }
-        let coordinator = try startInEnglish(controller)
-        defer { coordinator.stop() }
-        let recording = await waitUntil { controller.isRecording }
-        XCTAssertTrue(recording)
-        XCTAssertEqual(language.current, .hebrew)
-        await controller.stopRecording()
-        await controller.awaitFinalizeTails()
+        for (current, changes) in [(RecordingLanguage.english, [RecordingLanguage.hebrew]),
+                                   (.hebrew, [.english, .hebrew])] {
+            let (controller, _) = makeController()
+            let language = controller.languageSettings
+            language.current = current
+            controller.session.mic.bringUpOverride = {
+                await MainActor.run { for change in changes { language.current = change } }
+            }
+            let coordinator = try startInEnglish(controller)
+            defer { coordinator.stop() }
+            let recording = await waitUntil { controller.isRecording }
+            XCTAssertTrue(recording)
+            XCTAssertEqual(language.current, .hebrew, "from \(current)")
+            await controller.stopRecording()
+            await controller.awaitFinalizeTails()
+        }
     }
 
     func test_the_call_is_transcribed_in_the_picked_language_with_its_model() async throws {

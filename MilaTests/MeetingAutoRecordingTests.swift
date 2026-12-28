@@ -28,7 +28,7 @@ final class MeetingAutoRecordingTests: XCTestCase {
         private(set) var startIsWaiting = false
         private var waiting: CheckedContinuation<Void, Never>?
 
-        func startMeetingRecording(language: RecordingLanguage?, cancellation: CaptureStartCancellation) async -> URL? {
+        func startMeetingRecording(language: () -> RecordingLanguage?, cancellation: CaptureStartCancellation) async -> URL? {
             starts += 1
             if delaysStart {
                 isStartingRecording = true

@@ -18,8 +18,9 @@ protocol MeetingRecordingActions: AnyObject {
     /// The language new recordings are made in, as set in the main window.
     var languageSettings: RecordingLanguageSettings { get }
     /// Returns the file being recorded, or nil when nothing was started.
-    /// `language` becomes the current one when the recording starts; nil leaves it.
-    func startMeetingRecording(language: RecordingLanguage?, cancellation: CaptureStartCancellation) async -> URL?
+    /// What `language` returns when the recording starts becomes the current one;
+    /// nil leaves it.
+    func startMeetingRecording(language: () -> RecordingLanguage?, cancellation: CaptureStartCancellation) async -> URL?
     /// `automatic`: nobody clicked just now.
     func stopMeetingRecording(expectedURL: URL, automatic: Bool) async
 }
@@ -193,6 +194,7 @@ final class MeetingPromptCoordinator: ObservableObject {
         let appID: String
         let automatic: Bool
         let cancellation: CaptureStartCancellation
+        var pickedLanguage: RecordingLanguage?
     }
     /// A call that comes back this soon may be the same one: some apps let go of
     /// the microphone in the middle of a call.
@@ -385,6 +387,7 @@ final class MeetingPromptCoordinator: ObservableObject {
 
     private func forgetPickedLanguages() {
         for index in meetings.indices { meetings[index].pickedLanguage = nil }
+        pendingStart?.pickedLanguage = nil
     }
 
     /// Every call that is on now is in the recording.
@@ -507,9 +510,10 @@ final class MeetingPromptCoordinator: ObservableObject {
         }
         updateMeeting(prompt.app) { $0.offer = .made; $0.mustAsk = true }
         let cancellation = CaptureStartCancellation(screenIsLocked: screenIsLocked)
-        pendingStart = Start(appID: prompt.app.bundleID, automatic: prompt.automatic, cancellation: cancellation)
+        pendingStart = Start(appID: prompt.app.bundleID, automatic: prompt.automatic, cancellation: cancellation,
+                             pickedLanguage: meeting.pickedLanguage)
         Task {
-            let url = await actions.startMeetingRecording(language: meeting.pickedLanguage,
+            let url = await actions.startMeetingRecording(language: { pendingStart?.pickedLanguage },
                                                           cancellation: cancellation)
             pendingStart = nil
             // A recording the user asked for is theirs to stop as well, and
