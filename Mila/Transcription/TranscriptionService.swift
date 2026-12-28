@@ -1422,7 +1422,11 @@ final class TranscriptionService: ObservableObject {
     /// Release the marker. Idempotent: the tail clears it the moment the
     /// labels (and the `.srt` that carries them) are written, and again from
     /// its `defer`, so a cancelled or failed tail cannot strand a send.
+    ///
+    /// Does nothing while Mila is quitting: that ends the pass early, and a
+    /// send released then would start an LLM process that outlives the app.
     func endSpeakerFinalization(_ recordingID: UUID) {
+        guard !isShuttingDown else { return }
         speakerFinalizationPendingIDs.remove(recordingID)
     }
 

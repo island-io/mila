@@ -733,6 +733,8 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         await summarizer.awaitInFlight(recording.id)
         XCTAssertNil(store.recordings.first { $0.id == recording.id }?.summary)
         XCTAssertEqual(store.recordings.first { $0.id == recording.id }?.audioFileName, "call.wav")
+        XCTAssertTrue(transcription.isAwaitingSpeakerFinalization(recording.id),
+                      "a \"Send to Claude\" waiting for the speakers must not start now")
     }
 
     /// Settings → Storage → "Compress existing recordings" replaces the WAV the
