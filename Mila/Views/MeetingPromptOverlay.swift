@@ -117,9 +117,10 @@ final class MeetingPromptCard: ObservableObject {
 /// by turning Auto off, by the call ending and by the user leaving.
 /// `pendingStart` holds the token that reaches the capture code for that.
 ///
-/// While the user is away (`Away`) nothing starts, and a call that is still on
-/// is asked about when they are back. Auto's recording goes on during its call
-/// and stops at the end of it without a prompt (`userLeft`).
+/// The user is away when the screen is locked, the Mac sleeps or another user's
+/// session is on screen. Nothing starts then, and a call that is still on is
+/// asked about when they are back. Auto's recording stops without a prompt when
+/// its call is over (`userLeft`).
 @MainActor
 final class MeetingPromptCoordinator: ObservableObject {
     /// A call in progress. It stays the same call while the detector loses and
@@ -145,8 +146,6 @@ final class MeetingPromptCoordinator: ObservableObject {
         /// user was away; or it may be such a call coming back (`askUntil`).
         var mustAsk = false
     }
-    /// Why nobody can see a prompt or answer it.
-    private enum Away { case locked, asleep, otherSession }
     /// A start that is under way, including one that is being taken back.
     private struct Start {
         let appID: String
@@ -168,7 +167,7 @@ final class MeetingPromptCoordinator: ObservableObject {
     private let now: () -> ContinuousClock.Instant
 
     private var running = false
-    private var away: Set<Away> = []
+    private var away = false
     private var subscriptions: Set<AnyCancellable> = []
     /// In the order they began.
     private var meetings: [Meeting] = []
@@ -234,15 +233,12 @@ final class MeetingPromptCoordinator: ObservableObject {
                 .sink { [weak self] _ in if let self { handler(self) } }
                 .store(in: &subscriptions)
         }
-        observe(Notification.Name("com.apple.screenIsLocked"), in: lockNotifications) { $0.userLeft(.locked) }
-        observe(Notification.Name("com.apple.screenIsUnlocked"), in: lockNotifications) { $0.userIsBack(from: [.locked]) }
-        observe(NSWorkspace.willSleepNotification, in: sleepNotifications) { $0.userLeft(.asleep) }
-        observe(NSWorkspace.didWakeNotification, in: sleepNotifications) { $0.userIsBack(from: [.asleep]) }
-        observe(NSWorkspace.sessionDidResignActiveNotification, in: sleepNotifications) { $0.userLeft(.otherSession) }
-        // macOS may not say that the screen is unlocked then.
-        observe(NSWorkspace.sessionDidBecomeActiveNotification, in: sleepNotifications) {
-            $0.userIsBack(from: [.otherSession, .locked])
-        }
+        observe(Notification.Name("com.apple.screenIsLocked"), in: lockNotifications) { $0.userLeft() }
+        observe(Notification.Name("com.apple.screenIsUnlocked"), in: lockNotifications) { $0.userMayBeBack() }
+        observe(NSWorkspace.willSleepNotification, in: sleepNotifications) { $0.userLeft() }
+        observe(NSWorkspace.didWakeNotification, in: sleepNotifications) { $0.userMayBeBack() }
+        observe(NSWorkspace.sessionDidResignActiveNotification, in: sleepNotifications) { $0.userLeft() }
+        observe(NSWorkspace.sessionDidBecomeActiveNotification, in: sleepNotifications) { $0.userMayBeBack() }
 
         settingsChanged()
     }
@@ -314,6 +310,7 @@ final class MeetingPromptCoordinator: ObservableObject {
             !meeting.mustAsk && settings.mode(forBundleID: meeting.app.bundleID) == .auto
         }
         guard let next = due.first(where: startsItself) ?? due.first else { return }
+        updateMeeting(next.app) { $0.offer = .due }
         present(MeetingPrompt(app: next.app, kind: .start, automatic: startsItself(next)))
     }
 
@@ -342,8 +339,9 @@ final class MeetingPromptCoordinator: ObservableObject {
     /// Every call that is on now is in the recording. One that begins while a
     /// recording is being saved isn't in it. And Auto's recording doesn't settle
     /// a call it wasn't meant for: that one is asked about when it is over.
+    /// While the user is away this waits (`userLeft`).
     private func noteRecording() {
-        guard actions.meetingRecordingURL != nil, !actions.isStoppingRecording else { return }
+        guard actions.meetingRecordingURL != nil, !actions.isStoppingRecording, userIsHere else { return }
         let automatic = automaticRecording != nil || pendingStart?.automatic == true
         for index in meetings.indices {
             meetings[index].mustAsk = true
@@ -389,18 +387,25 @@ final class MeetingPromptCoordinator: ObservableObject {
 
     /// The lock state is also asked for directly, because the notification for
     /// it can arrive after the last tick of a countdown.
-    private var userIsHere: Bool { away.isEmpty && !screenIsLocked() }
+    private var userIsHere: Bool { !away && !screenIsLocked() }
 
-    private func userLeft(_ reason: Away) {
-        away.insert(reason)
-        for index in meetings.indices { meetings[index].mustAsk = true }
+    private func userLeft() {
+        away = true
+        for index in meetings.indices {
+            meetings[index].mustAsk = true
+            // Mila stops recording when the screen is locked or the Mac sleeps.
+            // The user counts on Auto for the rest of the call, so ask then.
+            if automaticRecording != nil, isForAuto(meetings[index]) { meetings[index].offer = .due }
+        }
         hidePanel()
         cancelAutomaticStart()
         stopIfTheCallIsOver()
     }
 
-    private func userIsBack(from reasons: Set<Away>) {
-        away.subtract(reasons)
+    /// A Mac that wakes up can still be locked. `userIsHere` asks.
+    private func userMayBeBack() {
+        away = false
+        noteRecording()
         offerNextMeeting()
     }
 

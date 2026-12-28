@@ -609,6 +609,26 @@ final class MeetingAutoRecordingTests: XCTestCase {
     }
 
     /// A long import, for example.
+    /// Once Mila is free it asks once more, not every ten seconds.
+    func test_a_question_that_comes_back_after_mila_was_busy_can_be_ignored() async throws {
+        recorder.canStartMeetingRecording = false
+        beginCall(zoom)
+        try click(coordinator.performPrompt)
+        XCTAssertEqual(shown?.startFailed, true)
+        runOut()
+        recorder.canStartMeetingRecording = true
+        recorder.changes.send()
+        await settle()
+        XCTAssertEqual(shown?.kind, .start)
+        XCTAssertEqual(shown?.automatic, false)
+        runOut()
+        XCTAssertNil(shown)
+        recorder.changes.send()
+        await settle()
+        XCTAssertNil(shown)
+        XCTAssertEqual(recorder.starts, 0)
+    }
+
     func test_when_mila_is_free_again_the_call_gets_its_countdown() async throws {
         setMode(.auto)
         recorder.canStartMeetingRecording = false
@@ -1079,6 +1099,72 @@ final class MeetingAutoRecordingTests: XCTestCase {
                 XCTAssertNil(shown, "\(way), \(due): nothing is left to stop")
             }
         }
+    }
+
+    /// Mila stops recording when the screen is locked or the Mac sleeps. The
+    /// call goes on, and the user counts on Auto for it.
+    func test_a_call_auto_was_recording_is_asked_about_when_the_user_is_back() async throws {
+        for way in [Away.locked, .asleep] {
+            for savedBeforeTheReturn in [true, false] {
+                startOver()
+                _ = try await recordAutomatically()
+                await leave(way)
+                if savedBeforeTheReturn {
+                    recorder.endRecording()
+                    await settle()
+                    XCTAssertNil(shown, "\(way)")
+                    await comeBack(way)
+                } else {
+                    recorder.isStoppingRecording = true
+                    await comeBack(way)
+                    XCTAssertNil(shown, "\(way)")
+                    recorder.isStoppingRecording = false
+                    recorder.endRecording()
+                    await settle()
+                }
+                XCTAssertEqual(shown?.kind, .start, "\(way), \(savedBeforeTheReturn)")
+                XCTAssertEqual(shown?.automatic, false, "\(way), \(savedBeforeTheReturn)")
+                runOut()
+                await settle()
+                XCTAssertEqual(recorder.starts, 1, "\(way), \(savedBeforeTheReturn)")
+            }
+        }
+
+        // Another user's session doesn't stop the recording, so there is
+        // nothing to ask about, not even after the user stops it by hand.
+        startOver()
+        let url = try await recordAutomatically()
+        await leave(.otherSession)
+        await comeBack(.otherSession)
+        XCTAssertEqual(recorder.meetingRecordingURL, url)
+        recorder.endRecording()
+        await settle()
+        XCTAssertNil(shown)
+
+        // On Ask, coming back changes nothing: it was the user's recording.
+        startOver()
+        setMode(.ask)
+        beginCall(zoom)
+        try click(coordinator.performPrompt)
+        await settle()
+        await leave(.locked)
+        recorder.endRecording()
+        await settle()
+        await comeBack(.locked)
+        XCTAssertNil(shown)
+    }
+
+    /// The Mac wakes up to the lock screen.
+    func test_waking_up_locked_is_not_being_back() async throws {
+        setMode(.auto)
+        beginCall(zoom)
+        await leave(.locked)
+        await leave(.asleep)
+        await comeBack(.asleep)
+        XCTAssertNil(shown)
+        await comeBack(.locked)
+        XCTAssertEqual(shown?.kind, .start)
+        XCTAssertEqual(shown?.automatic, false)
     }
 
     /// Nothing was due, so leaving and coming back changes nothing.
@@ -1664,7 +1750,16 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         let takeBack: [(String, () -> Void)] = [
             ("Auto off", { self.settings.setMode(.off, forBundleID: self.zoom.bundleID) }),
             ("call over", { self.detector.meetingEnded.send(self.zoom) }),
-            ("screen locked", { self.screenLockState.withLock { $0 = true } })
+            ("screen locked", { self.screenLockState.withLock { $0 = true } }),
+            // The same, and the app's own guards were faster than the token.
+            ("lock guard", {
+                self.screenLockState.withLock { $0 = true }
+                self.controller.abandonStartingRecording(reason: .screenLock)
+            }),
+            ("sleep guard", {
+                self.screenLockState.withLock { $0 = true }
+                self.controller.abandonStartingRecording(reason: .systemSleep)
+            })
         ]
         for (name, action) in takeBack {
             screenLockState.withLock { $0 = false }

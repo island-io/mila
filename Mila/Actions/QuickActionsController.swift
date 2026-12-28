@@ -995,8 +995,8 @@ final class QuickActionsController: ObservableObject {
     /// (`abandonStartingRecording`), or did the caller of a meeting start
     /// cancel it? If not, nothing happens and this returns false. If so,
     /// whatever capture came up is torn down, the WAV the session opened is
-    /// deleted, the user is told why nothing is recording — unless they
-    /// cancelled it themselves — and the caller exits through its `defer`.
+    /// deleted, a user who clicked is told why nothing is recording — unless
+    /// they cancelled it themselves — and the caller exits through its `defer`.
     ///
     /// The WAV is deleted because nothing was recorded, yet it is not
     /// guaranteed to be empty: `RecordingSession.start` has the mic stream
@@ -1008,10 +1008,8 @@ final class QuickActionsController: ObservableObject {
     /// same call serves every point this is checked from.
     private func abandonStartIfRequested(discarding outputURL: URL?) async -> Bool {
         guard pendingStartAbandonReason != nil || startCancellation?.isCancelled == true else { return false }
-        // The token can see the lock before the notification for it arrives. A
-        // user who clicked is told either way. After an automatic start the
-        // meeting prompt asks again instead.
-        let foundLock = startFollowsClick && startCancellation?.foundScreenLocked == true
+        // The token can see the lock before the notification for it arrives.
+        let foundLock = startCancellation?.foundScreenLocked == true
         let reason = pendingStartAbandonReason ?? (foundLock ? .screenLock : nil)
         pendingStartAbandonReason = nil
         await session.cancelAll()
@@ -1029,8 +1027,9 @@ final class QuickActionsController: ObservableObject {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
         if let outputURL { try? FileManager.default.removeItem(at: outputURL) }
-        guard let reason else {
-            quickActionsLog.log("record start cancelled by its caller while capture was being set up")
+        // Nobody waits for an automatic start. The meeting prompt asks again.
+        guard let reason, startFollowsClick else {
+            quickActionsLog.log("meeting record start taken back while capture was being set up")
             return true
         }
         let cause: String
