@@ -24,19 +24,23 @@ final class CaptureStartCancellation: Sendable {
     private let flag = OSAllocatedUnfairLock(initialState: false)
     private let screenIsLocked: (@Sendable () -> Bool)?
 
+    /// `screenIsLocked`, when given, is asked at every check and trips the
+    /// token. A meeting start passes it: nobody clicked Record just now, so it
+    /// can't wait for macOS to deliver the lock notification.
     init(screenIsLocked: (@Sendable () -> Bool)? = nil) {
         self.screenIsLocked = screenIsLocked
     }
 
     var isCancelled: Bool {
         if flag.withLock({ $0 }) { return true }
-        guard let screenIsLocked else { return false }
-        // A meeting start must not depend on delivery of the lock notification.
-        // Query outside the lock so explicit cancellation never waits on it.
-        if screenIsLocked() { cancel() }
-        return flag.withLock { $0 }
+        // Asked outside the lock, so `cancel()` never waits for the answer.
+        guard let screenIsLocked, screenIsLocked() else { return false }
+        cancel()
+        return true
     }
 
+    /// Whether the screen is locked right now. With no login session to ask,
+    /// the answer is yes: nobody is there to be recorded.
     static func currentScreenIsLocked() -> Bool {
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
         return session["CGSSessionScreenIsLocked"] as? Bool ?? false

@@ -1,571 +1,760 @@
+import AppKit
 import XCTest
 import Combine
 import os
 import TranscriptionCore
 @testable import Mila
 
+/// When Mila asks about a meeting, when it records one by itself, and what
+/// stops it from doing so. The recorder is a stub and there is no panel, so the
+/// countdown is moved by hand.
 @MainActor
 final class MeetingAutoRecordingTests: XCTestCase {
     private final class Recorder: MeetingRecordingActions {
         var meetingRecordingURL: URL?
+        var isStartingRecording = false
         var canStartMeetingRecording = true
         let changes = PassthroughSubject<Void, Never>()
         var meetingRecordingChanges: AnyPublisher<Void, Never> { changes.eraseToAnyPublisher() }
         var starts = 0
         var stops = 0
-        var delayStart = false
-        var continuation: CheckedContinuation<Void, Never>?
-        func startMeetingRecording(isStillValid: @escaping () -> Bool) async -> URL? {
+        var failsToStart = false
+        /// Holds a start until the test calls `finishStart`.
+        var delaysStart = false
+        private(set) var startIsWaiting = false
+        private var waiting: CheckedContinuation<Void, Never>?
+
+        func startMeetingRecording(cancellation: CaptureStartCancellation) async -> URL? {
             starts += 1
-            if delayStart { await withCheckedContinuation { continuation = $0 } }
-            guard isStillValid(), meetingRecordingURL == nil else { return nil }
-            meetingRecordingURL = URL(fileURLWithPath: "/tmp/meeting-\(UUID()).wav")
-            changes.send()
-            return meetingRecordingURL
+            if delaysStart {
+                isStartingRecording = true
+                changes.send()
+                await withCheckedContinuation { waiting = $0; startIsWaiting = true }
+                isStartingRecording = false
+            }
+            guard !cancellation.isCancelled, !failsToStart else { return nil }
+            return record("meeting")
         }
-        func stopMeetingRecording(expectedURL: URL) async {
-            guard meetingRecordingURL == expectedURL else { return }
-            stops += 1
+
+        func finishStart() {
+            waiting?.resume()
+            waiting = nil
+        }
+
+        /// A recording begins, whoever started it.
+        @discardableResult
+        func record(_ name: String) -> URL {
+            let url = URL(fileURLWithPath: "/tmp/\(name)-\(UUID()).wav")
+            meetingRecordingURL = url
+            changes.send()
+            return url
+        }
+
+        /// The recording ends without the prompt: the Record button, the menu
+        /// bar, or Mila giving up on a recording it can't save.
+        func endRecording() {
             meetingRecordingURL = nil
             changes.send()
         }
+
+        func stopMeetingRecording(expectedURL: URL) async {
+            guard meetingRecordingURL == expectedURL else { return }
+            stops += 1
+            endRecording()
+        }
     }
+
     private var defaults: UserDefaults!
     private var suite: String!
     private var settings: MeetingDetectionSettings!
     private var detector: MeetingDetector!
-    private var screenLockNotifications: NotificationCenter!
-    private var screenLocked = false
+    private let lockNotifications = NotificationCenter()
+    private let sleepNotifications = NotificationCenter()
+    private let screenIsLocked = OSAllocatedUnfairLock(initialState: false)
     private var recorder: Recorder!
     private var coordinator: MeetingPromptCoordinator!
     private var zoom: MeetingDetector.App { MeetingDetector.supportedApps[0] }
-    private var other: MeetingDetector.App { MeetingDetector.supportedApps[1] }
+    private var teams: MeetingDetector.App { MeetingDetector.supportedApps[1] }
 
     override func setUp() async throws {
         suite = "MeetingAutoRecordingTests.\(UUID())"
         defaults = UserDefaults(suiteName: suite)!
-        settings = MeetingDetectionSettings(defaults: defaults)
-        detector = MeetingDetector(endConfirmationPolls: 1)
-        screenLockNotifications = NotificationCenter()
-        screenLocked = false
+        detector = MeetingDetector(endConfirmationPolls: 2)
         recorder = Recorder()
-        coordinator = MeetingPromptCoordinator(detector: detector, settings: settings,
-            actions: recorder, presentsPanels: false, pollsDetector: false,
-            screenLockNotifications: screenLockNotifications,
-            screenIsLocked: { [weak self] in self?.screenLocked ?? true })
-        coordinator.start()
+        makeCoordinator()
     }
+
     override func tearDown() async throws {
         coordinator.stop()
-        recorder.continuation?.resume()
-        recorder.continuation = nil
+        recorder.finishStart()
         defaults.removePersistentDomain(forName: suite)
     }
-    private func settle(until condition: () -> Bool) async {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while !condition(), ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        XCTAssertTrue(condition(), "Expected asynchronous transition did not occur")
+
+    private func makeCoordinator(managed: ManagedSettings = .empty) {
+        coordinator?.stop()
+        settings = MeetingDetectionSettings(defaults: defaults, managed: managed)
+        let screenIsLocked = self.screenIsLocked
+        coordinator = MeetingPromptCoordinator(
+            detector: detector, settings: settings, actions: recorder, headless: true,
+            lockNotifications: lockNotifications, sleepNotifications: sleepNotifications,
+            screenIsLocked: { screenIsLocked.withLock { $0 } })
+        coordinator.start()
     }
-    private func startAuto() async throws -> URL {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        let prompt = try XCTUnwrap(coordinator.pending)
-        XCTAssertTrue(prompt.automatic)
-        coordinator.performPrompt(id: prompt.id)
-        await settle { self.recorder.meetingRecordingURL != nil }
+
+    // MARK: Helpers
+
+    private var shown: MeetingPrompt? { coordinator.card?.prompt }
+
+    private func setMode(_ mode: MeetingDetectionSettings.AppMode, _ app: MeetingDetector.App? = nil) {
+        settings.setMode(mode, forBundleID: (app ?? zoom).bundleID)
+    }
+
+    /// What the detector reports for a call that goes on through a short
+    /// microphone drop: the start again, and no end.
+    private func dropMicrophoneBriefly(in app: MeetingDetector.App) {
+        var starts = 0
+        let observation = detector.meetingStarted.sink { _ in starts += 1 }
+        defer { observation.cancel() }
+        detector.simulatePollForTesting(activeBundleIDs: [])
+        detector.simulatePollForTesting(activeBundleIDs: [app.bundleID])
+        XCTAssertEqual(starts, 1, "the detector reports the same call as started again")
+    }
+
+    private func beginCall(_ apps: MeetingDetector.App...) {
+        detector.simulatePollForTesting(activeBundleIDs: Set(apps.map(\.bundleID)))
+    }
+
+    private func endCalls(leaving apps: MeetingDetector.App...) {
+        for _ in 0..<2 { detector.simulatePollForTesting(activeBundleIDs: Set(apps.map(\.bundleID))) }
+    }
+
+    /// Let the countdown of the prompt on screen run out.
+    private func runOut(file: StaticString = #filePath, line: UInt = #line) {
+        guard let id = shown?.id else { return XCTFail("no prompt on screen", file: file, line: line) }
+        for _ in 0..<10 where shown?.id == id { coordinator.advanceCountdown(by: 1) }
+        XCTAssertNotEqual(shown?.id, id, "ten seconds end the countdown", file: file, line: line)
+    }
+
+    private func click(_ action: (UUID) -> Void) throws {
+        action(try XCTUnwrap(shown).id)
+    }
+
+    /// Everything already queued for the main actor has run.
+    private func settle() async {
+        for _ in 0..<5 {
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            await Task.yield()
+        }
+    }
+
+    private func setScreenLocked(_ locked: Bool) async {
+        screenIsLocked.withLock { $0 = locked }
+        lockNotifications.post(name: .init(locked ? "com.apple.screenIsLocked" : "com.apple.screenIsUnlocked"),
+                               object: nil)
+        await settle()
+    }
+
+    /// A Zoom call that Auto is recording.
+    private func recordAutomatically() async throws -> URL {
+        setMode(.auto)
+        beginCall(zoom)
+        XCTAssertEqual(shown?.automatic, true)
+        runOut()
+        await settle()
         return try XCTUnwrap(recorder.meetingRecordingURL)
     }
 
-    private func deliverScreenLock(_ locked: Bool) async {
-        screenLocked = locked
-        screenLockNotifications.post(name: Notification.Name(
-            locked ? "com.apple.screenIsLocked" : "com.apple.screenIsUnlocked"), object: nil)
-        // Drain the delivery hop without posting a real system lock event.
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async { continuation.resume() }
+    // MARK: - Nothing records unless the user chose it
+
+    func test_every_app_asks_until_told_otherwise_and_no_answer_records_nothing() async throws {
+        for app in MeetingDetector.supportedApps {
+            beginCall(app)
+            let prompt = try XCTUnwrap(shown)
+            XCTAssertEqual(prompt.kind, .start)
+            XCTAssertFalse(prompt.automatic, "\(app.displayName) must ask")
+            runOut()
+            XCTAssertNil(shown)
+            endCalls()
         }
-    }
-
-    func test_screen_lock_cancels_auto_countdown_and_blocks_repeated_detection_until_unlock() async throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        let stale = try XCTUnwrap(coordinator.pending)
-        await deliverScreenLock(true)
-        XCTAssertNil(coordinator.pending)
-        coordinator.performPrompt(id: stale.id)
-        detector.meetingStarted.send(zoom)
-        XCTAssertNil(coordinator.pending)
-        XCTAssertEqual(recorder.starts, 0)
-        await deliverScreenLock(false)
-        XCTAssertNil(coordinator.pending, "Unlock alone must not restart an old countdown")
-        detector.meetingStarted.send(zoom)
-        let fresh = try XCTUnwrap(coordinator.pending)
-        XCTAssertNotEqual(fresh.id, stale.id)
-        XCTAssertTrue(fresh.automatic)
-        XCTAssertEqual(recorder.starts, 0, "A fresh countdown must precede capture")
-    }
-
-    func test_lock_state_recheck_blocks_timer_before_notification_delivery() throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        let stale = try XCTUnwrap(coordinator.pending)
-        screenLocked = true
-        // No event posted: validStart must query the current session state.
-        coordinator.performPrompt(id: stale.id)
-        XCTAssertNil(coordinator.pending)
+        await settle()
         XCTAssertEqual(recorder.starts, 0)
     }
 
-    func test_starting_coordinator_while_locked_never_arms_an_auto_countdown() {
-        coordinator.stop()
-        screenLocked = true
-        coordinator.start()
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        XCTAssertNil(coordinator.pending)
-        XCTAssertEqual(recorder.starts, 0)
+    func test_clicking_start_records() async throws {
+        beginCall(zoom)
+        try click(coordinator.performPrompt)
+        await settle()
+        XCTAssertEqual(recorder.starts, 1)
+        XCTAssertNotNil(recorder.meetingRecordingURL)
     }
 
-    func test_screen_lock_revokes_pending_auto_stop_callback() async throws {
-        let owned = try await startAuto()
-        detector.meetingEnded.send(zoom)
-        let stop = try XCTUnwrap(coordinator.pending)
-        XCTAssertTrue(stop.automatic)
-        await deliverScreenLock(true)
-        XCTAssertNil(coordinator.pending)
-        coordinator.performPrompt(id: stop.id)
-        XCTAssertEqual(recorder.stops, 0, "The app delegate stops active capture separately")
-        XCTAssertEqual(recorder.meetingRecordingURL, owned)
+    func test_off_shows_nothing_at_the_start_or_the_end() {
+        setMode(.off)
+        beginCall(zoom)
+        XCTAssertNil(shown)
+        recorder.record("manual")
+        endCalls()
+        XCTAssertNil(shown)
     }
 
-    func test_managed_disabled_detection_cannot_be_enabled_by_auto_mode() {
-        coordinator.stop()
-        var managed = ManagedSettings.empty
-        managed.meetingDetectionEnabled = false
-        settings = MeetingDetectionSettings(defaults: defaults, managed: managed)
-        coordinator = MeetingPromptCoordinator(detector: detector, settings: settings,
-            actions: recorder, presentsPanels: false, pollsDetector: false,
-            screenLockNotifications: screenLockNotifications,
-            screenIsLocked: { [weak self] in self?.screenLocked ?? true })
-        coordinator.start()
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
+    func test_detection_turned_off_shows_nothing_even_in_auto() {
+        setMode(.auto)
+        settings.enabled = false
+        beginCall(zoom)
+        XCTAssertNil(shown)
+    }
+
+    func test_detection_an_administrator_turned_off_stays_off() {
+        makeCoordinator(managed: .init(meetingDetectionEnabled: false))
+        setMode(.auto)
         settings.enabled = true
-        detector.meetingStarted.send(zoom)
-        XCTAssertFalse(settings.enabled)
-        XCTAssertNil(coordinator.pending)
-        XCTAssertEqual(recorder.starts, 0)
+        beginCall(zoom)
+        XCTAssertNil(shown)
     }
 
-    func test_enable_auto_requires_a_fresh_countdown_before_capture() throws {
-        detector.meetingStarted.send(zoom)
-        let ask = try XCTUnwrap(coordinator.pending)
-        coordinator.performPrompt(id: ask.id, enableAuto: true)
-        let automatic = try XCTUnwrap(coordinator.pending)
-        XCTAssertTrue(automatic.automatic)
-        XCTAssertNotEqual(automatic.id, ask.id)
-        XCTAssertEqual(settings.mode(forBundleID: zoom.bundleID), .auto)
-        XCTAssertEqual(recorder.starts, 0, "Preference change must not immediately capture")
-        coordinator.cancelPrompt(id: automatic.id)
-        XCTAssertEqual(recorder.starts, 0)
-    }
-    func test_long_delivery_gap_cancels_even_when_interaction_was_paused() {
-        var countdown = MeetingPromptCountdown()
-        XCTAssertEqual(countdown.advance(by: 60, paused: true, automatic: true), .dismiss,
-                       "Sleep or a long interruption cancels unattended automation")
+    func test_dont_show_this_turns_the_app_off() throws {
+        beginCall(zoom)
+        try click(coordinator.silenceApp)
+        XCTAssertNil(shown)
+        XCTAssertEqual(settings.mode(forBundleID: zoom.bundleID), .off)
     }
 
-    func test_default_ask_and_off_never_schedule_automatic_recording() throws {
-        detector.meetingStarted.send(zoom)
-        XCTAssertFalse(try XCTUnwrap(coordinator.pending).automatic)
-        coordinator.cancelPrompt(id: try XCTUnwrap(coordinator.pending).id)
-        settings.setMode(.off, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        XCTAssertNil(coordinator.pending)
-        XCTAssertEqual(recorder.starts, 0)
-    }
-    func test_start_and_owned_stop_are_exactly_once() async throws {
-        _ = try await startAuto()
-        detector.meetingEnded.send(zoom)
-        let prompt = try XCTUnwrap(coordinator.pending)
-        XCTAssertEqual(prompt.kind, .stop)
-        XCTAssertTrue(prompt.automatic)
-        coordinator.performPrompt(id: prompt.id)
-        coordinator.performPrompt(id: prompt.id)
-        await settle { self.recorder.stops == 1 }
+    // MARK: - Auto: the start
+
+    func test_auto_starts_only_when_the_countdown_is_over() async throws {
+        setMode(.auto)
+        beginCall(zoom)
+        for _ in 0..<9 { coordinator.advanceCountdown(by: 1) }
+        await settle()
+        XCTAssertEqual(recorder.starts, 0, "nine seconds in, the user can still cancel")
+        coordinator.advanceCountdown(by: 1)
+        await settle()
+        XCTAssertEqual(recorder.starts, 1)
+        coordinator.advanceCountdown(by: 1)
+        await settle()
         XCTAssertEqual(recorder.starts, 1)
     }
-    func test_cancelled_start_callback_cannot_record() throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        let id = try XCTUnwrap(coordinator.pending).id
-        coordinator.cancelPrompt(id: id)
+
+    /// Bugbot on #354: cancelling, then losing the microphone for a moment,
+    /// brought up a new countdown for the same call.
+    func test_a_cancelled_call_never_gets_another_countdown() async throws {
+        setMode(.auto)
+        beginCall(zoom)
+        let cancelled = try XCTUnwrap(shown)
+        coordinator.declinePrompt(id: cancelled.id)
+        dropMicrophoneBriefly(in: zoom)
+        XCTAssertNil(shown)
+        coordinator.performPrompt(id: cancelled.id)
+        await settle()
+        XCTAssertEqual(recorder.starts, 0)
+
+        endCalls()
+        beginCall(zoom)
+        XCTAssertEqual(shown?.automatic, true, "the next call counts down again")
+    }
+
+    func test_not_now_is_remembered_for_the_rest_of_the_call_too() throws {
+        beginCall(zoom)
+        try click(coordinator.declinePrompt)
+        dropMicrophoneBriefly(in: zoom)
+        XCTAssertNil(shown)
+    }
+
+    func test_cancelling_one_app_leaves_another_alone() throws {
+        setMode(.auto)
+        setMode(.auto, teams)
+        beginCall(zoom)
+        try click(coordinator.declinePrompt)
+        beginCall(zoom, teams)
+        XCTAssertEqual(shown?.app, teams)
+        XCTAssertEqual(shown?.automatic, true)
+    }
+
+    /// Bugbot on #354: locking the screen left the countdown running.
+    func test_locking_the_screen_ends_the_countdown() async throws {
+        setMode(.auto)
+        beginCall(zoom)
+        let id = try XCTUnwrap(shown).id
+        await setScreenLocked(true)
+        XCTAssertNil(shown)
         coordinator.performPrompt(id: id)
+        dropMicrophoneBriefly(in: zoom)
+        XCTAssertNil(shown, "nothing comes up behind a locked screen")
+
+        await setScreenLocked(false)
+        XCTAssertNil(shown, "unlocking alone starts nothing")
         XCTAssertEqual(recorder.starts, 0)
     }
-    func test_end_rejoin_invalidates_old_start_callback() throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        let old = try XCTUnwrap(coordinator.pending)
-        detector.meetingEnded.send(zoom)
-        detector.meetingStarted.send(zoom)
-        let current = try XCTUnwrap(coordinator.pending)
-        XCTAssertNotEqual(old.meetingID, current.meetingID)
-        coordinator.performPrompt(id: old.id)
+
+    /// macOS can deliver the lock notification after the last tick.
+    func test_a_countdown_that_ends_behind_a_locked_screen_records_nothing() async {
+        setMode(.auto)
+        beginCall(zoom)
+        screenIsLocked.withLock { $0 = true }
+        runOut()
+        await settle()
         XCTAssertEqual(recorder.starts, 0)
-        XCTAssertEqual(coordinator.pending?.id, current.id)
     }
-    func test_revoke_then_regrant_synchronously_does_not_revive_prompt() throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        let id = try XCTUnwrap(coordinator.pending).id
-        settings.setMode(.ask, forBundleID: zoom.bundleID)
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
+
+    func test_a_call_that_starts_behind_a_locked_screen_shows_nothing() {
+        screenIsLocked.withLock { $0 = true }
+        makeCoordinator()
+        setMode(.auto)
+        beginCall(zoom)
+        XCTAssertNil(shown)
+    }
+
+    func test_sleep_ends_the_countdown_and_nothing_starts_before_waking() async throws {
+        setMode(.auto)
+        beginCall(zoom)
+        sleepNotifications.post(name: NSWorkspace.willSleepNotification, object: nil)
+        await settle()
+        XCTAssertNil(shown)
+        dropMicrophoneBriefly(in: zoom)
+        XCTAssertNil(shown)
+        XCTAssertEqual(recorder.starts, 0)
+
+        sleepNotifications.post(name: NSWorkspace.didWakeNotification, object: nil)
+        await settle()
+        dropMicrophoneBriefly(in: zoom)
+        XCTAssertEqual(shown?.automatic, true, "after waking, the call gets a fresh countdown")
+    }
+
+    func test_turning_auto_off_ends_the_countdown() throws {
+        let turnOff: [() -> Void] = [
+            { self.setMode(.ask) }, { self.setMode(.off) }, { self.settings.enabled = false }
+        ]
+        for action in turnOff {
+            settings.enabled = true
+            setMode(.auto)
+            beginCall(zoom)
+            let id = try XCTUnwrap(shown).id
+            action()
+            XCTAssertNil(shown)
+            // Even turning it straight back on doesn't bring the old one back.
+            settings.enabled = true
+            setMode(.auto)
+            coordinator.performPrompt(id: id)
+            XCTAssertEqual(recorder.starts, 0)
+            endCalls()
+        }
+    }
+
+    func test_the_call_ending_ends_the_countdown() async throws {
+        setMode(.auto)
+        beginCall(zoom)
+        let id = try XCTUnwrap(shown).id
+        endCalls()
+        XCTAssertNil(shown)
         coordinator.performPrompt(id: id)
-        XCTAssertNil(coordinator.pending)
+        await settle()
         XCTAssertEqual(recorder.starts, 0)
     }
-    func test_manual_start_while_prompt_visible_cannot_be_toggled_off() async throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        let id = try XCTUnwrap(coordinator.pending).id
-        let manualURL = URL(fileURLWithPath: "/tmp/manual.wav")
-        recorder.meetingRecordingURL = manualURL
-        coordinator.performPrompt(id: id, enableAuto: true)
-        XCTAssertEqual(recorder.meetingRecordingURL, manualURL)
+
+    /// Bugbot on #354: turning Auto off while the recording was being set up
+    /// still opened the microphone.
+    func test_a_start_under_way_is_cancelled_by_everything_that_ends_a_countdown() async throws {
+        let cancel: [(String, () async -> Void)] = [
+            ("Ask", { self.setMode(.ask) }),
+            ("Off", { self.setMode(.off) }),
+            ("detection off", { self.settings.enabled = false }),
+            ("call over", { self.endCalls() }),
+            ("screen locked", { await self.setScreenLocked(true) }),
+            ("screen locked, no notification yet", { self.screenIsLocked.withLock { $0 = true } }),
+            ("sleep", {
+                self.sleepNotifications.post(name: NSWorkspace.willSleepNotification, object: nil)
+                await self.settle()
+            })
+        ]
+        for (name, action) in cancel {
+            recorder = Recorder()
+            recorder.delaysStart = true
+            detector = MeetingDetector(endConfirmationPolls: 2)
+            screenIsLocked.withLock { $0 = false }
+            makeCoordinator()
+            settings.enabled = true
+            setMode(.auto)
+            beginCall(zoom)
+            runOut()
+            await settle()
+            XCTAssertTrue(recorder.startIsWaiting, name)
+            await action()
+            recorder.finishStart()
+            await settle()
+            XCTAssertNil(recorder.meetingRecordingURL, name)
+            XCTAssertNil(shown, "\(name): a cancelled start is not a failed one")
+        }
+    }
+
+    /// The menu bar icon and the Record button work during a countdown.
+    func test_a_recording_the_user_starts_replaces_the_countdown() async throws {
+        setMode(.auto)
+        beginCall(zoom)
+        let id = try XCTUnwrap(shown).id
+        recorder.isStartingRecording = true
+        recorder.changes.send()
+        coordinator.performPrompt(id: id)
+        await settle()
+        XCTAssertNil(shown)
+        let manual = recorder.record("manual")
+        await settle()
         XCTAssertEqual(recorder.starts, 0)
+
+        recorder.isStartingRecording = false
+        endCalls()
+        XCTAssertEqual(shown?.automatic, false, "the user started it, so Mila asks")
+        XCTAssertEqual(recorder.meetingRecordingURL, manual)
+    }
+
+    /// #293: a Record click that is still opening the microphone.
+    func test_no_prompt_while_a_recording_is_being_set_up() {
+        recorder.isStartingRecording = true
+        beginCall(zoom)
+        XCTAssertNil(shown)
+    }
+
+    /// The user stopped it in the menu bar, or Mila stopped it because the
+    /// audio wasn't being saved (#484). The call goes on.
+    func test_a_recording_that_ended_during_the_call_is_offered_again_but_never_restarted() async throws {
+        _ = try await recordAutomatically()
+        recorder.endRecording()
+        await settle()
+        dropMicrophoneBriefly(in: zoom)
+        XCTAssertEqual(shown?.kind, .start)
+        XCTAssertEqual(shown?.automatic, false)
+        runOut()
+        await settle()
+        XCTAssertEqual(recorder.starts, 1)
+    }
+
+    func test_when_mila_is_busy_the_countdown_ends_in_a_question() async throws {
+        setMode(.auto)
+        recorder.canStartMeetingRecording = false
+        beginCall(zoom)
+        runOut()
+        let failed = try XCTUnwrap(shown)
+        XCTAssertTrue(failed.startFailed)
+        XCTAssertFalse(failed.automatic)
+
+        recorder.canStartMeetingRecording = true
+        coordinator.performPrompt(id: failed.id)
+        await settle()
+        XCTAssertNotNil(recorder.meetingRecordingURL)
+    }
+
+    func test_a_start_that_fails_says_so_and_is_not_retried() async throws {
+        setMode(.auto)
+        recorder.failsToStart = true
+        beginCall(zoom)
+        runOut()
+        await settle()
+        XCTAssertEqual(shown?.startFailed, true)
+        runOut()
+        dropMicrophoneBriefly(in: zoom)
+        XCTAssertEqual(shown?.automatic, false)
+        XCTAssertEqual(recorder.starts, 1)
+    }
+
+    /// Mila was too busy to draw, so the user couldn't have cancelled.
+    func test_a_pause_in_delivery_doesnt_use_up_the_countdown() async {
+        setMode(.auto)
+        beginCall(zoom)
+        coordinator.advanceCountdown(by: 60)
+        await settle()
+        XCTAssertNotNil(shown)
+        XCTAssertEqual(recorder.starts, 0)
+    }
+
+    func test_an_automatic_call_replaces_a_prompt_that_only_asks() {
+        setMode(.auto, teams)
+        beginCall(zoom)
+        XCTAssertEqual(shown?.app, zoom)
+        beginCall(zoom, teams)
+        XCTAssertEqual(shown?.app, teams)
+        XCTAssertEqual(shown?.automatic, true)
+    }
+
+    func test_the_same_call_does_not_restart_a_countdown_already_on_screen() throws {
+        setMode(.auto)
+        beginCall(zoom)
+        let id = try XCTUnwrap(shown).id
+        dropMicrophoneBriefly(in: zoom)
+        XCTAssertEqual(shown?.id, id)
+    }
+
+    // MARK: - The end of a call
+
+    func test_auto_stops_its_own_recording_after_a_countdown() async throws {
+        _ = try await recordAutomatically()
+        endCalls()
+        let stop = try XCTUnwrap(shown)
+        XCTAssertEqual(stop.kind, .stop)
+        XCTAssertTrue(stop.automatic)
+        await settle()
         XCTAssertEqual(recorder.stops, 0)
+        runOut()
+        coordinator.performPrompt(id: stop.id)
+        await settle()
+        XCTAssertEqual(recorder.stops, 1)
+        XCTAssertNil(recorder.meetingRecordingURL)
     }
-    func test_manual_recording_gets_explicit_stop_even_in_auto_mode() throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        recorder.meetingRecordingURL = URL(fileURLWithPath: "/tmp/manual.wav")
-        detector.meetingStarted.send(zoom)
-        detector.meetingEnded.send(zoom)
-        XCTAssertFalse(try XCTUnwrap(coordinator.pending).automatic)
-        XCTAssertEqual(recorder.stops, 0)
-    }
-    func test_keep_recording_cancels_automatic_stop() async throws {
-        let url = try await startAuto()
-        detector.meetingEnded.send(zoom)
-        let id = try XCTUnwrap(coordinator.pending).id
-        coordinator.cancelPrompt(id: id)
-        coordinator.performPrompt(id: id)
+
+    func test_keep_recording_keeps_it() async throws {
+        let url = try await recordAutomatically()
+        endCalls()
+        let stop = try XCTUnwrap(shown)
+        coordinator.declinePrompt(id: stop.id)
+        coordinator.performPrompt(id: stop.id)
+        await settle()
         XCTAssertEqual(recorder.meetingRecordingURL, url)
-        XCTAssertEqual(recorder.stops, 0)
     }
-    func test_revoking_auto_keeps_active_recording_and_releases_ownership() async throws {
-        let url = try await startAuto()
-        settings.setMode(.off, forBundleID: zoom.bundleID)
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingEnded.send(zoom)
+
+    func test_a_recording_the_user_started_is_only_asked_about() async throws {
+        setMode(.auto)
+        let manual = recorder.record("manual")
+        beginCall(zoom)
+        XCTAssertNil(shown)
+        endCalls()
+        XCTAssertEqual(shown?.automatic, false)
+        runOut()
+        await settle()
+        XCTAssertEqual(recorder.meetingRecordingURL, manual, "no answer keeps it running")
+
+        endCalls()
+        beginCall(zoom)
+        endCalls()
+        try click(coordinator.performPrompt)
+        await settle()
+        XCTAssertEqual(recorder.stops, 1)
+    }
+
+    /// Stopped and started again by hand while the call goes on.
+    func test_a_recording_that_replaced_the_automatic_one_is_only_asked_about() async throws {
+        _ = try await recordAutomatically()
+        recorder.endRecording()
+        await settle()
+        let manual = recorder.record("manual")
+        await settle()
+        endCalls()
+        XCTAssertEqual(shown?.automatic, false)
+        runOut()
+        await settle()
+        XCTAssertEqual(recorder.meetingRecordingURL, manual)
+    }
+
+    func test_another_call_still_on_turns_the_stop_into_a_question() async throws {
+        _ = try await recordAutomatically()
+        beginCall(zoom, teams)
+        endCalls(leaving: teams)
+        XCTAssertEqual(shown?.kind, .stop)
+        XCTAssertEqual(shown?.automatic, false)
+    }
+
+    func test_an_app_that_is_off_doesnt_count_as_another_call() async throws {
+        setMode(.off, teams)
+        _ = try await recordAutomatically()
+        beginCall(zoom, teams)
+        endCalls(leaving: teams)
+        XCTAssertEqual(shown?.automatic, true)
+        let id = shown?.id
+        dropMicrophoneBriefly(in: teams)
+        XCTAssertEqual(shown?.id, id)
+    }
+
+    func test_the_end_of_another_apps_call_only_asks() async throws {
+        setMode(.auto, teams)
+        _ = try await recordAutomatically()
+        beginCall(zoom, teams)
+        endCalls(leaving: zoom)
+        XCTAssertEqual(shown?.app, teams)
+        XCTAssertEqual(shown?.automatic, false)
+        // Then the call Mila is recording ends too: that one it handles itself.
+        endCalls()
+        XCTAssertEqual(shown?.app, zoom)
+        XCTAssertEqual(shown?.automatic, true)
+    }
+
+    func test_joining_again_keeps_recording_and_the_next_end_asks() async throws {
+        let url = try await recordAutomatically()
+        endCalls()
+        let id = try XCTUnwrap(shown).id
+        beginCall(zoom)
+        XCTAssertNil(shown)
+        coordinator.performPrompt(id: id)
+        await settle()
         XCTAssertEqual(recorder.meetingRecordingURL, url)
-        XCTAssertFalse(try XCTUnwrap(coordinator.pending).automatic)
-        XCTAssertEqual(recorder.stops, 0)
+        endCalls()
+        XCTAssertEqual(shown?.automatic, false)
     }
-    func test_global_disable_revokes_pending_stop_without_stopping() async throws {
-        let url = try await startAuto()
-        detector.meetingEnded.send(zoom)
-        let id = try XCTUnwrap(coordinator.pending).id
+
+    func test_turning_auto_off_keeps_the_recording_and_gives_up_stopping_it() async throws {
+        let url = try await recordAutomatically()
+        setMode(.off)
+        setMode(.auto)
+        endCalls()
+        XCTAssertEqual(shown?.automatic, false)
+        runOut()
+        await settle()
+        XCTAssertEqual(recorder.meetingRecordingURL, url)
+    }
+
+    func test_turning_detection_off_ends_the_stop_countdown() async throws {
+        let url = try await recordAutomatically()
+        endCalls()
+        let id = try XCTUnwrap(shown).id
         settings.enabled = false
+        XCTAssertNil(shown)
         settings.enabled = true
         coordinator.performPrompt(id: id)
-        XCTAssertNil(coordinator.pending)
-        XCTAssertEqual(recorder.meetingRecordingURL, url)
-        XCTAssertEqual(recorder.stops, 0)
-    }
-    func test_rejoin_cancels_stop_and_does_not_take_ownership_of_previous_call() async throws {
-        let url = try await startAuto()
-        detector.meetingEnded.send(zoom)
-        let id = try XCTUnwrap(coordinator.pending).id
-        detector.meetingStarted.send(zoom)
-        coordinator.performPrompt(id: id)
-        XCTAssertNil(coordinator.pending)
-        detector.meetingEnded.send(zoom)
-        XCTAssertFalse(try XCTUnwrap(coordinator.pending).automatic)
+        await settle()
         XCTAssertEqual(recorder.meetingRecordingURL, url)
     }
-    func test_other_active_call_prevents_automatic_stop() async throws {
-        _ = try await startAuto()
-        detector.meetingStarted.send(other)
-        detector.meetingEnded.send(zoom)
-        XCTAssertFalse(try XCTUnwrap(coordinator.pending).automatic)
-        XCTAssertEqual(recorder.stops, 0)
+
+    func test_the_stop_prompt_goes_away_when_the_recording_ends_elsewhere() async throws {
+        recorder.record("manual")
+        beginCall(zoom)
+        endCalls()
+        XCTAssertEqual(shown?.kind, .stop)
+        recorder.endRecording()
+        await settle()
+        XCTAssertNil(shown)
     }
-    func test_other_app_cannot_claim_recording() async throws {
-        _ = try await startAuto()
-        settings.setMode(.auto, forBundleID: other.bundleID)
-        detector.meetingStarted.send(other)
-        detector.meetingEnded.send(other)
-        XCTAssertFalse(try XCTUnwrap(coordinator.pending).automatic)
+
+    func test_nothing_to_stop_shows_nothing() throws {
+        beginCall(zoom)
+        try click(coordinator.declinePrompt)
+        endCalls()
+        XCTAssertNil(shown)
     }
-    func test_replaced_recording_is_not_stopped_by_stale_callback() async throws {
-        _ = try await startAuto()
-        detector.meetingEnded.send(zoom)
-        let id = try XCTUnwrap(coordinator.pending).id
-        let replacement = URL(fileURLWithPath: "/tmp/replacement.wav")
-        recorder.meetingRecordingURL = replacement
-        coordinator.performPrompt(id: id)
-        XCTAssertEqual(recorder.meetingRecordingURL, replacement)
-        XCTAssertEqual(recorder.stops, 0)
-    }
-    func test_revocation_during_delayed_start_prevents_capture() async throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        recorder.delayStart = true
-        detector.meetingStarted.send(zoom)
-        coordinator.performPrompt(id: try XCTUnwrap(coordinator.pending).id)
-        await settle { self.recorder.continuation != nil }
-        settings.setMode(.off, forBundleID: zoom.bundleID)
-        recorder.continuation?.resume()
-        recorder.continuation = nil
-        await Task.yield()
-        XCTAssertNil(recorder.meetingRecordingURL)
-        XCTAssertEqual(recorder.stops, 0)
-    }
-    func test_busy_start_falls_back_to_explicit_action() throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        recorder.canStartMeetingRecording = false
-        detector.meetingStarted.send(zoom)
-        let prompt = try XCTUnwrap(coordinator.pending)
-        XCTAssertFalse(prompt.automatic)
-        XCTAssertTrue(prompt.startUnavailable)
-        coordinator.performPrompt(id: prompt.id)
-        XCTAssertFalse(try XCTUnwrap(coordinator.pending).automatic)
-        XCTAssertEqual(recorder.starts, 0)
-    }
-    func test_coordinator_stop_revokes_callbacks_and_start_is_idempotent() throws {
-        coordinator.start()
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        let id = try XCTUnwrap(coordinator.pending).id
+
+    func test_after_stop_nothing_is_shown_and_old_prompts_do_nothing() async throws {
+        setMode(.auto)
+        beginCall(zoom)
+        let id = try XCTUnwrap(shown).id
         coordinator.stop()
         coordinator.performPrompt(id: id)
-        detector.meetingStarted.send(zoom)
-        XCTAssertNil(coordinator.pending)
+        beginCall(teams)
+        await settle()
+        XCTAssertNil(shown)
         XCTAssertEqual(recorder.starts, 0)
     }
-    func test_countdown_pause_cancel_and_exactly_once() {
-        var countdown = MeetingPromptCountdown()
-        for _ in 0..<9 { XCTAssertEqual(countdown.advance(by: 1, paused: false, automatic: true), .waiting) }
-        for _ in 0..<15 { XCTAssertEqual(countdown.advance(by: 1, paused: true, automatic: true), .waiting) }
-        XCTAssertEqual(countdown.elapsed, 9)
-        XCTAssertEqual(countdown.advance(by: 1, paused: false, automatic: true), .primary)
-        XCTAssertEqual(countdown.advance(by: 1, paused: false, automatic: true), .waiting)
-        var cancelled = MeetingPromptCountdown()
-        cancelled.cancel()
-        XCTAssertEqual(cancelled.advance(by: 10, paused: false, automatic: true), .waiting)
+
+    // MARK: - "Record next time by default"
+
+    func test_the_box_is_unticked_every_time() throws {
+        for _ in 0..<2 {
+            beginCall(zoom)
+            let card = try XCTUnwrap(coordinator.card)
+            XCTAssertTrue(card.offersRecordNextTime)
+            XCTAssertFalse(card.recordNextTime)
+            card.recordNextTime = true
+            try click(coordinator.declinePrompt)
+            endCalls()
+        }
     }
-    func test_ask_timeout_dismisses_and_automatic_delivery_gap_cancels() {
-        var ask = MeetingPromptCountdown()
-        XCTAssertEqual(ask.advance(by: 10, paused: false, automatic: false), .dismiss)
-        var auto = MeetingPromptCountdown()
-        XCTAssertEqual(auto.advance(by: 60, paused: false, automatic: true), .dismiss)
-        XCTAssertEqual(auto.advance(by: 1, paused: false, automatic: true), .waiting)
+
+    func test_ticked_and_started_switches_that_app_to_auto() async throws {
+        beginCall(zoom)
+        coordinator.card?.recordNextTime = true
+        XCTAssertEqual(settings.mode(forBundleID: zoom.bundleID), .ask, "ticking alone changes nothing")
+        try click(coordinator.performPrompt)
+        await settle()
+        XCTAssertEqual(MeetingDetectionSettings(defaults: defaults).mode(forBundleID: zoom.bundleID), .auto)
+        XCTAssertEqual(settings.mode(forBundleID: teams.bundleID), .ask)
+
+        // This recording was started by hand, so its end still asks.
+        endCalls()
+        XCTAssertEqual(shown?.kind, .stop)
+        XCTAssertEqual(shown?.automatic, false)
+        try click(coordinator.performPrompt)
+        await settle()
+
+        // The next call records by itself, with the countdown first.
+        beginCall(zoom)
+        XCTAssertEqual(shown?.automatic, true)
+        XCTAssertEqual(recorder.starts, 1)
     }
-    func test_modes_persist_and_off_cannot_leave_auto_authorized() {
+
+    func test_started_without_the_tick_changes_nothing() throws {
+        beginCall(zoom)
+        try click(coordinator.performPrompt)
         XCTAssertEqual(settings.mode(forBundleID: zoom.bundleID), .ask)
-        for mode in [MeetingDetectionSettings.AppMode.auto, .off, .ask] {
-            settings.setMode(mode, forBundleID: zoom.bundleID)
-            let reloaded = MeetingDetectionSettings(defaults: defaults)
-            XCTAssertEqual(reloaded.mode(forBundleID: zoom.bundleID), mode)
-            XCTAssertEqual(reloaded.isAutoStart(forBundleID: zoom.bundleID), mode == .auto)
+    }
+
+    func test_ticked_without_starting_changes_nothing() throws {
+        let leave: [() throws -> Void] = [
+            { try self.click(self.coordinator.declinePrompt) }, { self.runOut() }, { self.endCalls() }
+        ]
+        for action in leave {
+            beginCall(zoom)
+            coordinator.card?.recordNextTime = true
+            try action()
+            XCTAssertNil(shown)
+            XCTAssertEqual(settings.mode(forBundleID: zoom.bundleID), .ask)
+            endCalls()
         }
     }
 
-    // MARK: - Declined meeting generations (#354)
+    func test_the_box_is_only_in_the_prompt_that_asks_to_start() async throws {
+        setMode(.auto)
+        beginCall(zoom)
+        XCTAssertEqual(shown?.automatic, true)
+        XCTAssertEqual(coordinator.card?.offersRecordNextTime, false, "automatic start")
+        runOut()
+        await settle()
+        endCalls()
+        XCTAssertEqual(shown?.automatic, true)
+        XCTAssertEqual(coordinator.card?.offersRecordNextTime, false, "automatic stop")
+        try click(coordinator.declinePrompt)
 
-    /// The detector re-fires `meetingStarted` after any brief inactive poll,
-    /// with NO confirmed `meetingEnded`. A generation the user explicitly
-    /// cancelled must not re-present a countdown — or, in Auto, capture.
-    func test_cancelled_auto_start_suppresses_repeated_start_for_same_generation() throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        let prompt = try XCTUnwrap(coordinator.pending)
-        XCTAssertTrue(prompt.automatic)
-        coordinator.cancelPrompt(id: prompt.id)
-        XCTAssertNil(coordinator.pending)
-
-        // Same meeting identity, no confirmed end: must stay suppressed.
-        detector.meetingStarted.send(zoom)
-        XCTAssertNil(coordinator.pending, "a declined meeting generation must not re-present")
-        XCTAssertEqual(recorder.starts, 0, "a declined automatic start must never capture")
-
-        // A stale callback for the cancelled prompt is a no-op, too.
-        coordinator.performPrompt(id: prompt.id)
-        XCTAssertEqual(recorder.starts, 0)
+        setMode(.ask)
+        beginCall(zoom)
+        endCalls()
+        XCTAssertEqual(shown?.kind, .stop)
+        XCTAssertEqual(coordinator.card?.offersRecordNextTime, false, "stop?")
     }
 
-    /// A genuine end retires only that generation; rejoining mints a fresh
-    /// identity and gets a fresh, eligible countdown.
-    func test_confirmed_end_and_rejoin_permits_a_fresh_countdown() throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        let first = try XCTUnwrap(coordinator.pending)
-        coordinator.cancelPrompt(id: first.id)
-        XCTAssertNil(coordinator.pending)
-
-        detector.meetingEnded.send(zoom)
-        detector.meetingStarted.send(zoom)
-        let second = try XCTUnwrap(coordinator.pending)
-        XCTAssertNotEqual(second.meetingID, first.meetingID,
-                          "a rejoin is a new meeting generation")
-        XCTAssertTrue(second.automatic)
-        XCTAssertEqual(recorder.starts, 0)
-        coordinator.cancelPrompt(id: second.id)
+    func test_the_box_is_not_offered_when_a_profile_would_refuse_the_change() async throws {
+        makeCoordinator(managed: .init(meetingAppModesLocked: true))
+        beginCall(zoom)
+        let card = try XCTUnwrap(coordinator.card)
+        XCTAssertFalse(card.offersRecordNextTime)
+        XCTAssertFalse(card.canChangeMode, "nor is \"Don't show this\"")
+        card.recordNextTime = true
+        try click(coordinator.performPrompt)
+        XCTAssertEqual(settings.mode(forBundleID: zoom.bundleID), .ask)
     }
 
-    /// The countdown's own timeout is not a user decline: an unattended
-    /// prompt must not silence the generation.
-    func test_countdown_timeout_does_not_decline_the_generation() throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        let prompt = try XCTUnwrap(coordinator.pending)
-        XCTAssertTrue(prompt.automatic)
-        coordinator.expirePrompt(id: prompt.id)
-        XCTAssertNil(coordinator.pending)
-
-        detector.meetingStarted.send(zoom)
-        let again = try XCTUnwrap(coordinator.pending,
-                                  "an unattended timeout must not suppress the generation")
-        XCTAssertTrue(again.automatic)
-        XCTAssertEqual(recorder.starts, 0)
-        coordinator.cancelPrompt(id: again.id)
+    /// A profile that only forces detection on leaves the apps to the user.
+    func test_the_box_stays_when_a_profile_only_turns_detection_on() {
+        makeCoordinator(managed: .init(meetingDetectionEnabled: true))
+        beginCall(zoom)
+        XCTAssertEqual(coordinator.card?.offersRecordNextTime, true)
     }
 
-    /// Declining one app must not suppress another.
-    func test_declining_one_app_does_not_suppress_another() throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        settings.setMode(.auto, forBundleID: other.bundleID)
-        detector.meetingStarted.send(zoom)
-        coordinator.cancelPrompt(id: try XCTUnwrap(coordinator.pending).id)
-        XCTAssertNil(coordinator.pending)
-
-        detector.meetingStarted.send(other)
-        let next = try XCTUnwrap(coordinator.pending)
-        XCTAssertEqual(next.app.bundleID, other.bundleID)
-        XCTAssertTrue(next.automatic)
-        coordinator.cancelPrompt(id: next.id)
+    func test_using_the_box_keeps_the_prompt_open() throws {
+        beginCall(zoom)
+        let card = try XCTUnwrap(coordinator.card)
+        for _ in 0..<9 { coordinator.advanceCountdown(by: 1) }
+        card.recordNextTime = true
+        for _ in 0..<9 { coordinator.advanceCountdown(by: 1) }
+        XCTAssertNotNil(shown, "ticking gives the full ten seconds again")
+        card.hovering = true
+        for _ in 0..<60 { coordinator.advanceCountdown(by: 1) }
+        XCTAssertNotNil(shown, "the pointer on the card holds it")
+        card.hovering = false
+        card.hasKeyboardFocus = true
+        for _ in 0..<60 { coordinator.advanceCountdown(by: 1) }
+        XCTAssertNotNil(shown, "so does the keyboard")
+        card.hasKeyboardFocus = false
+        coordinator.advanceCountdown(by: 1)
+        XCTAssertNil(shown)
     }
-
-    func test_other_app_mode_changes_and_unchanged_auto_preserve_declined_generation() throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        let cancelled = try XCTUnwrap(coordinator.pending)
-        coordinator.cancelPrompt(id: cancelled.id)
-
-        for mode in [MeetingDetectionSettings.AppMode.auto, .ask, .off] {
-            settings.setMode(mode, forBundleID: other.bundleID)
-            detector.meetingStarted.send(zoom)
-            XCTAssertNil(coordinator.pending, "Changing another app must preserve this decline")
-        }
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        XCTAssertNil(coordinator.pending, "Republishing unchanged Auto must preserve this decline")
-        XCTAssertEqual(recorder.starts, 0)
-    }
-
-    func test_fresh_auto_opt_in_rearms_only_that_app() throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        let cancelled = try XCTUnwrap(coordinator.pending)
-        coordinator.cancelPrompt(id: cancelled.id)
-
-        settings.setMode(.ask, forBundleID: zoom.bundleID)
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        let fresh = try XCTUnwrap(coordinator.pending)
-        XCTAssertTrue(fresh.automatic)
-        XCTAssertEqual(fresh.meetingID, cancelled.meetingID)
-        XCTAssertNotEqual(fresh.id, cancelled.id)
-        XCTAssertEqual(recorder.starts, 0, "A fresh opt-in still requires its countdown")
-    }
-
-    /// A global disable is a true lifecycle reset: declined generations are
-    /// dropped, not turned into permanent app silence.
-    func test_global_disable_clears_declined_generations() throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        detector.meetingStarted.send(zoom)
-        coordinator.cancelPrompt(id: try XCTUnwrap(coordinator.pending).id)
-        XCTAssertNil(coordinator.pending)
-
-        settings.enabled = false
-        settings.enabled = true
-        detector.meetingStarted.send(zoom)
-        let again = try XCTUnwrap(coordinator.pending,
-                                  "global disable must reset declined state")
-        XCTAssertEqual(recorder.starts, 0)
-        coordinator.cancelPrompt(id: again.id)
-    }
-
-    func test_real_capture_rechecks_revocation_after_bringup_and_removes_partial_file() async throws {
-        let session = RecordingSession()
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("cancelled-\(UUID()).wav")
-        var valid = true
-        session.system.bringUpOverride = { valid = false }
-        do {
-            try await session.start(source: .systemAudio, outputURL: url, isStillValid: { valid })
-            XCTFail("Revoked start must not publish a recording")
-        } catch is RecordingSession.StartCancelled {
-            XCTAssertEqual(session.state, .idle)
-            XCTAssertNil(session.fileURL)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
-        }
-    }
-    func test_real_capture_reserves_startup_before_first_await() async throws {
-        let session = RecordingSession()
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("reserved-\(UUID()).wav")
-        let otherURL = FileManager.default.temporaryDirectory.appendingPathComponent("other-\(UUID()).wav")
-        var entered = false
-        var release: CheckedContinuation<Void, Never>?
-        session.system.bringUpOverride = {
-            entered = true
-            await withCheckedContinuation { release = $0 }
-        }
-        let first = Task { try await session.start(source: .systemAudio, outputURL: url) }
-        await settle { entered }
-        do {
-            try await session.start(source: .systemAudio, outputURL: otherURL)
-            XCTFail("Second startup must be rejected")
-        } catch is RecordingSession.StartCancelled {}
-        release?.resume()
-        try await first.value
-        XCTAssertEqual(session.fileURL, url)
-        XCTAssertEqual(session.state, .recording)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: otherURL.path))
-        await session.cancelAll()
-        try? FileManager.default.removeItem(at: url)
-    }
-
-    /// A token already tripped when `start` is entered must stop the bring-up
-    /// at its first check — no engine, no file, no recording. This is the
-    /// "already-cancelled entry" half of the controller's cancellation bridge
-    /// (#354).
-    func test_pre_cancelled_token_stops_the_bring_up_before_capture() async throws {
-        let session = RecordingSession()
-        session.mic.bringUpOverride = { }
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("pre-cancelled-\(UUID()).wav")
-        let token = CaptureStartCancellation()
-        token.cancel()
-
-        do {
-            try await session.start(source: .microphone, outputURL: url, cancellation: token)
-            XCTFail("A pre-cancelled token must stop the start")
-        } catch is CaptureStartCancellation.Cancelled {
-            XCTAssertEqual(session.mic.captureStartCount, 0)
-            XCTAssertFalse(session.mic.isRunning)
-            XCTAssertEqual(session.state, .idle)
-            XCTAssertNil(session.fileURL)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
-        }
-    }
-
 }
 
-/// Drives the coordinator through the REAL `QuickActionsController` +
-/// `RecordingSession` (only the permission gate and the capture bring-up are
-/// stubbed), so the automatic start/stop path is exercised on the seams the
-/// merge touched — not the `Recorder` stub above.
+/// The same coordinator with the real `QuickActionsController` and
+/// `RecordingSession`; only the permission question and the capture hardware
+/// are stubbed. This is where "the microphone never opened" can be checked.
 @MainActor
 final class MeetingAutoRecordingControllerTests: XCTestCase {
     private var tempRoot: URL!
@@ -575,12 +764,7 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
     private var session: RecordingSession!
     private var settings: MeetingDetectionSettings!
     private var detector: MeetingDetector!
-    private var screenLockNotifications: NotificationCenter!
     private let screenLockState = OSAllocatedUnfairLock(initialState: false)
-    private var screenLocked: Bool {
-        get { screenLockState.withLock { $0 } }
-        set { screenLockState.withLock { $0 = newValue } }
-    }
     private var controller: QuickActionsController!
     private var coordinator: MeetingPromptCoordinator!
     private var defaults: UserDefaults!
@@ -592,8 +776,6 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         defaults = UserDefaults(suiteName: suite)!
         settings = MeetingDetectionSettings(defaults: defaults)
         detector = MeetingDetector(endConfirmationPolls: 1)
-        screenLockNotifications = NotificationCenter()
-        screenLocked = false
 
         tempRoot = TestSupport.makeTempRoot(label: "MeetingAutoRecordingControllerTests")
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
@@ -623,15 +805,14 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
                 transcription: service,
                 llm: LLMSettings(defaults: UserDefaults(suiteName: "MeetingAutoRecordingControllerTests.llm")!)))
         controller.microphonePermissionOverride = { true }
-        let screenLockState = self.screenLockState
-        controller.meetingStartScreenIsLocked = { screenLockState.withLock { $0 } }
         session.mic.bringUpOverride = { }
         session.system.bringUpOverride = { }
 
-        coordinator = MeetingPromptCoordinator(detector: detector, settings: settings,
-            actions: controller, presentsPanels: false, pollsDetector: false,
-            screenLockNotifications: screenLockNotifications,
-            screenIsLocked: { [weak self] in self?.screenLocked ?? true })
+        let screenLockState = self.screenLockState
+        coordinator = MeetingPromptCoordinator(
+            detector: detector, settings: settings, actions: controller, headless: true,
+            lockNotifications: NotificationCenter(), sleepNotifications: NotificationCenter(),
+            screenIsLocked: { screenLockState.withLock { $0 } })
         coordinator.start()
     }
 
@@ -664,270 +845,304 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         return await gate.isEntered()
     }
 
-    func test_auto_mode_starts_and_stops_the_real_recording() async throws {
+    /// Zoom on Auto, in a call, and the countdown over.
+    private func startAutomatically() throws {
         settings.setMode(.auto, forBundleID: zoom.bundleID)
         detector.meetingStarted.send(zoom)
-        let start = try XCTUnwrap(coordinator.pending)
-        XCTAssertTrue(start.automatic)
-        coordinator.performPrompt(id: start.id)
+        let prompt = try XCTUnwrap(coordinator.card?.prompt)
+        XCTAssertTrue(prompt.automatic)
+        coordinator.performPrompt(id: prompt.id)
+    }
 
+    /// Nothing recorded, nothing saved, nothing left behind, no error.
+    private func assertNothingWasRecorded(_ message: String = "",
+                                          file: StaticString = #filePath, line: UInt = #line) async {
+        let finished = await waitUntil { !self.controller.isStartingRecording }
+        XCTAssertTrue(finished, message, file: file, line: line)
+        XCTAssertEqual(controller.activeJob, .none, message, file: file, line: line)
+        XCTAssertFalse(session.mic.isRunning, message, file: file, line: line)
+        XCTAssertFalse(session.system.isRunning, message, file: file, line: line)
+        XCTAssertNil(session.fileURL, message, file: file, line: line)
+        XCTAssertTrue(store.recordings.isEmpty, message, file: file, line: line)
+        XCTAssertNil(service.lastError, message, file: file, line: line)
+        XCTAssertNil(coordinator.card, message, file: file, line: line)
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: store.recordingsDirectory.path)) ?? []
+        XCTAssertEqual(files.filter { $0.hasSuffix(".wav") }, [], message, file: file, line: line)
+    }
+
+    private func finishTails() async {
+        await controller.awaitFinalizeTails()
+        await service.waitForIdle()
+    }
+
+    func test_auto_records_the_call_with_both_sides_and_stops_after_it() async throws {
+        try startAutomatically()
         let recording = await waitUntil { self.controller.isRecording }
-        XCTAssertTrue(recording, "the automatic start must bring the real session up")
-        XCTAssertEqual(session.source, .meeting)
+        XCTAssertTrue(recording)
+        XCTAssertEqual(session.source, .meeting, "the microphone and the other side")
 
         detector.meetingEnded.send(zoom)
-        let stop = try XCTUnwrap(coordinator.pending)
+        let stop = try XCTUnwrap(coordinator.card?.prompt)
         XCTAssertTrue(stop.automatic)
         coordinator.performPrompt(id: stop.id)
         let stopped = await waitUntil { !self.controller.isRecording }
         XCTAssertTrue(stopped)
-
-        await controller.awaitFinalizeTails()
-        await service.waitForIdle()
+        await finishTails()
     }
 
-    func test_screen_lock_during_real_bringup_never_opens_the_microphone() async throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        let gate = MeetingStartGate()
-        session.mic.bringUpOverride = { await gate.wait() }
-        session.mic.bringUpTimeout = 30
-        detector.meetingStarted.send(zoom)
-        coordinator.performPrompt(id: try XCTUnwrap(coordinator.pending).id)
-        let entered = await waitForGateEntry(gate)
-        XCTAssertTrue(entered)
-        screenLocked = true
-        screenLockNotifications.post(name: Notification.Name("com.apple.screenIsLocked"), object: nil)
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async { continuation.resume() }
+    /// Everything that takes a start back, while the microphone is being opened.
+    func test_a_start_taken_back_in_time_never_opens_the_microphone() async throws {
+        let takeBack: [(String, () -> Void)] = [
+            ("Auto off", { self.settings.setMode(.off, forBundleID: self.zoom.bundleID) }),
+            ("call over", { self.detector.meetingEnded.send(self.zoom) }),
+            ("screen locked", { self.screenLockState.withLock { $0 = true } })
+        ]
+        for (name, action) in takeBack {
+            screenLockState.withLock { $0 = false }
+            let gate = MeetingStartGate()
+            session.mic.bringUpOverride = { await gate.wait() }
+            session.mic.bringUpTimeout = 30
+            try startAutomatically()
+            let entered = await waitForGateEntry(gate)
+            XCTAssertTrue(entered, name)
+
+            action()
+            await gate.open()
+            await assertNothingWasRecorded(name)
+            XCTAssertEqual(session.mic.captureStartCount, 0, name)
+            detector.meetingEnded.send(zoom)
         }
-        await gate.open()
-        let finished = await waitUntil { !controller.isStartingRecording }
-        XCTAssertTrue(finished)
-        XCTAssertEqual(session.mic.captureStartCount, 0)
-        XCTAssertFalse(controller.isRecording)
-        XCTAssertNil(session.fileURL)
-        XCTAssertTrue(store.recordings.isEmpty)
-        XCTAssertNil(service.lastError)
+        await finishTails()
     }
 
-    func test_screen_lock_before_notification_delivery_keeps_microphone_closed() async throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        let gate = MeetingStartGate()
-        session.mic.bringUpOverride = { await gate.wait() }
-        session.mic.bringUpTimeout = 30
-        detector.meetingStarted.send(zoom)
-        coordinator.performPrompt(id: try XCTUnwrap(coordinator.pending).id)
-        let entered = await waitForGateEntry(gate)
-        XCTAssertTrue(entered)
-
-        screenLocked = true
-        await gate.open()
-
-        let finished = await waitUntil { !controller.isStartingRecording }
-        XCTAssertTrue(finished)
-        XCTAssertEqual(session.mic.captureStartCount, 0)
-        XCTAssertFalse(controller.isRecording)
-        XCTAssertNil(session.fileURL)
-        XCTAssertTrue(store.recordings.isEmpty)
-        XCTAssertNil(service.lastError)
-    }
-
-    func test_screen_lock_before_notification_delivery_keeps_system_capture_closed() async throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
+    /// The microphone is already open and the other side's audio isn't yet.
+    func test_a_start_taken_back_later_closes_the_microphone_again() async throws {
         let gate = MeetingStartGate()
         session.system.bringUpOverride = { await gate.wait() }
         var systemOpened = false
-        let observer = session.system.$isRunning.sink { if $0 { systemOpened = true } }
-        defer { observer.cancel() }
-        detector.meetingStarted.send(zoom)
-        coordinator.performPrompt(id: try XCTUnwrap(coordinator.pending).id)
+        var published = false
+        let observations = [
+            session.system.$isRunning.sink { if $0 { systemOpened = true } },
+            session.$state.sink { if $0 == .recording { published = true } }
+        ]
+        defer { observations.forEach { $0.cancel() } }
+        try startAutomatically()
         let entered = await waitForGateEntry(gate)
         XCTAssertTrue(entered)
         XCTAssertTrue(session.mic.isRunning)
 
-        screenLocked = true
+        settings.setMode(.off, forBundleID: zoom.bundleID)
         await gate.open()
-
-        let finished = await waitUntil { !controller.isStartingRecording }
-        XCTAssertTrue(finished)
+        await assertNothingWasRecorded()
         XCTAssertFalse(systemOpened)
-        XCTAssertFalse(session.mic.isRunning)
-        XCTAssertFalse(controller.isRecording)
-        XCTAssertNil(session.fileURL)
-        XCTAssertTrue(store.recordings.isEmpty)
-        XCTAssertNil(service.lastError)
+        XCTAssertFalse(published)
+        await finishTails()
     }
 
-    func test_meeting_end_during_a_real_startup_never_opens_the_microphone() async throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        let gate = MeetingStartGate()
-        session.mic.bringUpOverride = { await gate.wait() }
-        session.mic.bringUpTimeout = 30
-
-        detector.meetingStarted.send(zoom)
-        let start = try XCTUnwrap(coordinator.pending)
-        coordinator.performPrompt(id: start.id)
-        let entered = await waitForGateEntry(gate)
-        XCTAssertTrue(entered, "the microphone bring-up must be suspended inside the gate")
-        let starting = await waitUntil { self.controller.isStartingRecording }
-        XCTAssertTrue(starting)
-
-        // Consent revoked while capture is still coming up.
-        detector.meetingEnded.send(zoom)
-        await gate.open()
-        let finished = await waitUntil { !self.controller.isStartingRecording }
-        XCTAssertTrue(finished)
-
-        XCTAssertFalse(controller.isRecording)
-        XCTAssertEqual(session.mic.captureStartCount, 0,
-                       "a revoked start must never open the microphone, even transiently")
-        XCTAssertNil(session.fileURL)
-        XCTAssertEqual(controller.activeJob, .none)
-        XCTAssertTrue(store.recordings.isEmpty)
-        XCTAssertNil(service.lastError, "a cancelled automatic start must be silent")
-        await controller.awaitFinalizeTails()
-        await service.waitForIdle()
-    }
-
-    /// The fix's core claim: `startTask.cancel()` reaches the capture token
-    /// synchronously, while the microphone bring-up is still suspended, so the
-    /// engine never starts and no WAV/row/error survives.
-    func test_revoked_auto_start_never_opens_the_microphone() async throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        let gate = MeetingStartGate()
-        session.mic.bringUpOverride = { await gate.wait() }
-        session.mic.bringUpTimeout = 30
-        session.system.bringUpOverride = { }
-
-        detector.meetingStarted.send(zoom)
-        let start = try XCTUnwrap(coordinator.pending)
-        XCTAssertTrue(start.automatic)
-        coordinator.performPrompt(id: start.id)
-        let entered = await waitForGateEntry(gate)
-        XCTAssertTrue(entered, "the microphone bring-up must be suspended inside the gate")
-
-        settings.setMode(.off, forBundleID: zoom.bundleID)
-        await gate.open()
-
-        let finished = await waitUntil { !self.controller.isStartingRecording }
-        XCTAssertTrue(finished)
-        XCTAssertEqual(session.mic.captureStartCount, 0,
-                       "the revoked start must never have started the engine")
-        XCTAssertFalse(session.mic.isRunning)
-        XCTAssertFalse(controller.isRecording)
-        XCTAssertNil(session.fileURL)
-        XCTAssertEqual(controller.activeJob, .none)
-        XCTAssertTrue(store.recordings.isEmpty)
-        XCTAssertNil(service.lastError)
-        let leftovers = (try? FileManager.default.contentsOfDirectory(
-            at: store.recordingsDirectory, includingPropertiesForKeys: nil))?
-            .filter { $0.pathExtension == "wav" } ?? []
-        XCTAssertEqual(leftovers, [], "the never-used WAV must not survive")
-        await controller.awaitFinalizeTails()
-        await service.waitForIdle()
-    }
-
-    /// The microphone is already up and the revocation lands while the SYSTEM
-    /// leg is still being brought up. The system stream must never publish
-    /// `isRunning == true` — a final `false` alone would hide a transient
-    /// unauthorized capture — and the live mic must be torn down.
-    func test_revoked_auto_start_during_the_system_leg_never_opens_it() async throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
-        session.mic.bringUpOverride = { }
-        let gate = MeetingStartGate()
-        session.system.bringUpOverride = { await gate.wait() }
-        session.mic.bringUpTimeout = 30
-
-        var systemRunningValues: [Bool] = []
-        let systemRunning = session.system.$isRunning.sink { systemRunningValues.append($0) }
-        defer { systemRunning.cancel() }
-
-        detector.meetingStarted.send(zoom)
-        let start = try XCTUnwrap(coordinator.pending)
-        coordinator.performPrompt(id: start.id)
-
-        let micUp = await waitUntil { self.session.mic.isRunning }
-        XCTAssertTrue(micUp, "the microphone leg comes up first, then the system leg waits")
-        let entered = await waitForGateEntry(gate)
-        XCTAssertTrue(entered, "the system bring-up must be suspended inside the gate")
+    /// The last moment: all capture is open, and the start is taken back before
+    /// it counts as a recording.
+    func test_a_start_taken_back_at_the_last_moment_is_never_a_recording() async throws {
+        var takenBack = false
+        var published = false
+        let observations = [
+            session.system.$isRunning.sink { [self] in
+                guard $0 else { return }
+                settings.setMode(.off, forBundleID: zoom.bundleID)
+                takenBack = true
+            },
+            session.$state.sink { if $0 == .recording { published = true } }
+        ]
+        defer { observations.forEach { $0.cancel() } }
+        try startAutomatically()
+        let reached = await waitUntil { takenBack }
+        XCTAssertTrue(reached)
+        await assertNothingWasRecorded()
         XCTAssertEqual(session.mic.captureStartCount, 1)
-        XCTAssertTrue(controller.isStartingRecording)
-
-        settings.setMode(.off, forBundleID: zoom.bundleID)
-        await gate.open()
-
-        let finished = await waitUntil { !self.controller.isStartingRecording }
-        XCTAssertTrue(finished)
-        XCTAssertFalse(systemRunningValues.contains(true),
-                       "the system stream must never have started, saw \(systemRunningValues)")
-        XCTAssertFalse(session.system.isRunning)
-        XCTAssertFalse(session.mic.isRunning, "the mic that came up must be taken down again")
-        XCTAssertFalse(controller.isRecording)
-        XCTAssertNil(session.fileURL)
-        XCTAssertEqual(controller.activeJob, .none)
-        XCTAssertTrue(store.recordings.isEmpty)
-        XCTAssertNil(service.lastError)
-        await controller.awaitFinalizeTails()
-        await service.waitForIdle()
+        XCTAssertFalse(published)
+        await finishTails()
     }
 
-    func test_already_cancelled_caller_never_opens_capture_with_valid_consent() async throws {
-        let entry = MeetingStartGate()
-        let start = Task { @MainActor [self] in
-            await entry.wait()
-            return await controller.startMeetingRecording(isStillValid: { true })
-        }
-        let entered = await waitForGateEntry(entry)
-        XCTAssertTrue(entered)
-        start.cancel()
-        await entry.open()
-        let result = await start.value
-        XCTAssertNil(result)
-        XCTAssertEqual(session.mic.captureStartCount, 0)
-        XCTAssertFalse(session.mic.isRunning)
-        XCTAssertFalse(session.system.isRunning)
-        XCTAssertNil(session.fileURL)
-        XCTAssertEqual(controller.activeJob, .none)
-        XCTAssertTrue(store.recordings.isEmpty)
-        XCTAssertNil(service.lastError)
-    }
-
-    /// A cancelled automatic start must not wedge a later manual start: the
-    /// manual path runs in its own, uncancelled task.
-    func test_manual_start_still_succeeds_after_a_revoked_auto_start() async throws {
-        settings.setMode(.auto, forBundleID: zoom.bundleID)
+    func test_the_record_button_works_after_a_start_was_taken_back() async throws {
         let gate = MeetingStartGate()
         session.mic.bringUpOverride = { await gate.wait() }
         session.mic.bringUpTimeout = 30
-
-        detector.meetingStarted.send(zoom)
-        let start = try XCTUnwrap(coordinator.pending)
-        coordinator.performPrompt(id: start.id)
+        try startAutomatically()
         let entered = await waitForGateEntry(gate)
         XCTAssertTrue(entered)
         settings.setMode(.off, forBundleID: zoom.bundleID)
         await gate.open()
-        _ = await waitUntil {
-            !self.controller.isStartingRecording
-        }
+        await assertNothingWasRecorded()
 
-        // The prior attempt is gone; a manual start is its own task.
         session.mic.bringUpOverride = { }
         await controller.toggleRecord(withSystemAudio: false)
         XCTAssertEqual(controller.activeJob, .recording(withSystemAudio: false))
-        XCTAssertTrue(controller.isRecording)
-        XCTAssertNil(service.lastError)
-
         await controller.stopRecording()
-        await controller.awaitFinalizeTails()
-        await service.waitForIdle()
+        await finishTails()
+    }
+
+    /// The menu bar icon starts and stops recordings during a call. Mila must
+    /// not take the first one over, nor start another after it.
+    func test_a_recording_from_the_menu_bar_stays_the_users() async throws {
+        settings.setMode(.auto, forBundleID: zoom.bundleID)
+        detector.meetingStarted.send(zoom)
+        XCTAssertNotNil(coordinator.card)
+        await controller.toggleRecord(withSystemAudio: true)
+        let dismissed = await waitUntil { self.coordinator.card == nil }
+        XCTAssertTrue(dismissed)
+        let url = session.fileURL
+
+        let second = await controller.startMeetingRecording(cancellation: CaptureStartCancellation())
+        XCTAssertNil(second)
+        XCTAssertEqual(session.fileURL, url)
+
+        await controller.toggleRecord(withSystemAudio: true)
+        let stopped = await waitUntil { !self.controller.isRecording }
+        XCTAssertTrue(stopped)
+        detector.meetingStarted.send(zoom)
+        XCTAssertEqual(coordinator.card?.prompt.automatic, false)
+        await finishTails()
+    }
+
+    /// #484: Mila ends a recording it can't save. The call is still on, and
+    /// starting over would fail the same way.
+    func test_a_recording_mila_gave_up_on_is_not_started_again() async throws {
+        try startAutomatically()
+        let recording = await waitUntil { self.controller.isRecording }
+        XCTAssertTrue(recording)
+        session.onMustStop?(.diskFull)
+        let stopped = await waitUntil { self.controller.activeJob == .none }
+        XCTAssertTrue(stopped)
+        await finishTails()
+        detector.meetingStarted.send(zoom)
+        XCTAssertEqual(coordinator.card?.prompt.automatic, false)
+        XCTAssertEqual(session.mic.captureStartCount, 1)
+    }
+
+    /// #484 again: with no room on the disk the start is refused.
+    func test_no_room_to_record_is_reported_in_the_prompt() async throws {
+        session.freeSpaceReader = { _ in 0 }
+        try startAutomatically()
+        let reported = await waitUntil { self.coordinator.card?.prompt.startFailed == true }
+        XCTAssertTrue(reported)
+        XCTAssertFalse(controller.isRecording)
+        XCTAssertEqual(session.mic.captureStartCount, 0)
+        XCTAssertNotNil(service.lastError)
+    }
+
+    func test_no_meeting_start_while_a_recording_is_being_stopped() async {
+        controller.isStoppingRecording = true
+        XCTAssertFalse(controller.canStartMeetingRecording)
+        let url = await controller.startMeetingRecording(cancellation: CaptureStartCancellation())
+        XCTAssertNil(url)
+        XCTAssertEqual(controller.activeJob, .none)
+        controller.isStoppingRecording = false
+    }
+
+    /// The previous recording's transcript can still be finishing (#356).
+    func test_a_call_right_after_another_recording_still_records() async throws {
+        controller.isFinalizingRecording = true
+        try startAutomatically()
+        let recording = await waitUntil { self.controller.isRecording }
+        XCTAssertTrue(recording)
+        controller.isFinalizingRecording = false
+        await controller.stopRecording()
+        await finishTails()
     }
 }
 
-/// Holds a fake bring-up open until the test opens it, and reports when a
-/// bring-up has definitely ENTERED the override — so a test can revoke while
-/// capture is provably suspended rather than merely scheduled. File-scope so
-/// the bring-up task can suspend on it.
+/// The prompt as VoiceOver and the keyboard see it, in a panel that is never put
+/// on screen.
+@MainActor
+final class MeetingPromptViewTests: XCTestCase {
+    private struct Element {
+        let object: NSObject
+        private func string(_ name: String) -> String {
+            let selector = Selector((name))
+            guard object.responds(to: selector) else { return "" }
+            return object.perform(selector)?.takeUnretainedValue() as? String ?? ""
+        }
+        var identifier: String { string("accessibilityIdentifier") }
+        var role: String { string("accessibilityRole") }
+        var label: String { string("accessibilityLabel") }
+        var help: String { string("accessibilityHelp") }
+        func press() { _ = object.perform(Selector(("accessibilityPerformPress"))) }
+    }
+
+    private let zoom = MeetingDetector.supportedApps[0]
+    private var pressed: [String] = []
+
+    /// SwiftUI only describes its controls once an assistive app is around.
+    private func setAssistiveAppPresent(_ present: Bool) {
+        NSApplication.shared.accessibilitySetValue(present, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
+    }
+    override func setUp() async throws { setAssistiveAppPresent(true) }
+    override func tearDown() async throws { setAssistiveAppPresent(false) }
+
+    private func makePanel(_ kind: MeetingPrompt.Kind, automatic: Bool,
+                           app: MeetingDetector.App? = nil) -> (MeetingPromptCard, MeetingPromptPanel) {
+        let card = MeetingPromptCard(prompt: MeetingPrompt(app: app ?? zoom, kind: kind, automatic: automatic),
+                                     mode: automatic ? .auto : .ask, canChangeMode: true)
+        return (card, MeetingPromptPanel(rootView: MeetingPromptView(
+            card: card,
+            onPrimary: { [self] in pressed.append("primary") },
+            onDismiss: { [self] in pressed.append("dismiss") },
+            onSilenceApp: { [self] in pressed.append("silence") })))
+    }
+
+    private func elements(in panel: NSPanel) -> [Element] {
+        (panel.contentView?.accessibilityChildren() ?? []).compactMap { ($0 as? NSObject).map(Element.init) }
+    }
+
+    func test_the_box_is_a_checkbox_that_says_what_it_does() throws {
+        let (card, panel) = makePanel(.start, automatic: false)
+        let box = try XCTUnwrap(elements(in: panel).first { $0.identifier == "meetingPrompt.recordNextTime" })
+        XCTAssertEqual(box.role, "AXCheckBox")
+        XCTAssertEqual(box.label, "Record next time by default")
+        XCTAssertTrue(box.help.contains("your next Zoom meeting"), box.help)
+        XCTAssertTrue(box.help.contains("10-second countdown you can cancel"), box.help)
+        XCTAssertTrue(box.help.contains("Settings → Meetings"), box.help)
+        XCTAssertFalse(box.help.contains("browser"))
+
+        XCTAssertFalse(card.recordNextTime)
+        box.press()
+        XCTAssertTrue(card.recordNextTime)
+        XCTAssertEqual(pressed, [], "ticking answers nothing yet")
+    }
+
+    /// Mila can't tell a Google Meet call from another call in the browser.
+    func test_for_google_meet_the_box_mentions_other_browser_calls() throws {
+        let meet = try XCTUnwrap(MeetingDetector.supportedApps.first { $0.bundleID == "meet.google.com" })
+        let (_, panel) = makePanel(.start, automatic: false, app: meet)
+        let box = try XCTUnwrap(elements(in: panel).first { $0.identifier == "meetingPrompt.recordNextTime" })
+        XCTAssertTrue(box.help.contains("your next Google Meet meeting"), box.help)
+        XCTAssertTrue(box.help.contains("other calls in your browser"), box.help)
+    }
+
+    func test_the_other_prompts_have_their_buttons_and_no_box() {
+        for (kind, automatic) in [(MeetingPrompt.Kind.start, true), (.stop, true), (.stop, false)] {
+            let (_, panel) = makePanel(kind, automatic: automatic)
+            let shown = elements(in: panel)
+            let prefix = kind == .start ? "meetingPrompt" : "meetingStopPrompt"
+            XCTAssertTrue(shown.contains { $0.identifier == "\(prefix).primary" })
+            XCTAssertTrue(shown.contains { $0.identifier == "\(prefix).dismiss" })
+            XCTAssertFalse(shown.contains { $0.role == "AXCheckBox" }, "\(kind), automatic: \(automatic)")
+        }
+    }
+
+    func test_the_keyboard_can_reach_the_panel_and_escape_declines() throws {
+        let (_, panel) = makePanel(.start, automatic: true)
+        XCTAssertTrue(panel.canBecomeKey)
+        XCTAssertTrue(panel.collectionBehavior.contains(.participatesInCycle))
+        let escape = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber,
+            context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+        XCTAssertTrue(panel.performKeyEquivalent(with: escape))
+        XCTAssertEqual(pressed, ["dismiss"])
+    }
+}
+
+/// Holds a fake bring-up open until the test opens it, and says when the
+/// bring-up has reached it, so a test acts while capture is provably waiting.
 private actor MeetingStartGate {
     private var opened = false
     private var entered = false

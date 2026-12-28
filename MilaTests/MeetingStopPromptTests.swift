@@ -2,116 +2,11 @@ import XCTest
 import Combine
 @testable import Mila
 
-/// Unit tests for the inverse of the "meeting detected → start recording?"
-/// prompt: when a meeting goes inactive while Mila is recording, offer to
-/// STOP. Two layers are covered:
-///
-///   1. The pure decision (`MeetingPromptCoordinator.shouldShowStopPrompt`)
-///      — the four gates that decide whether the stop prompt appears.
-///   2. The detector's debounced active→inactive transition that emits
-///      `meetingEnded` (so a momentary mic drop doesn't fire a false stop).
+/// The detector's debounced active→inactive transition, which emits
+/// `meetingEnded` so a momentary mic drop doesn't read as the end of a call.
+/// What Mila does with it — the stop prompt — is in `MeetingAutoRecordingTests`.
 @MainActor
 final class MeetingStopPromptTests: XCTestCase {
-
-    // MARK: - Decision logic
-
-    func test_recording_and_meeting_ended_triggers_stop_prompt() {
-        XCTAssertTrue(
-            MeetingPromptCoordinator.shouldShowStopPrompt(
-                detectionEnabled: true,
-                appSilenced: false,
-                isRecording: true,
-                promptAlreadyShowing: false
-            ),
-            "Recording + meeting ended + enabled should offer to stop"
-        )
-    }
-
-    func test_not_recording_does_not_trigger_stop_prompt() {
-        XCTAssertFalse(
-            MeetingPromptCoordinator.shouldShowStopPrompt(
-                detectionEnabled: true,
-                appSilenced: false,
-                isRecording: false,
-                promptAlreadyShowing: false
-            ),
-            "No active recording → nothing to stop, so no prompt"
-        )
-    }
-
-    func test_feature_disabled_does_not_trigger_stop_prompt() {
-        XCTAssertFalse(
-            MeetingPromptCoordinator.shouldShowStopPrompt(
-                detectionEnabled: false,
-                appSilenced: false,
-                isRecording: true,
-                promptAlreadyShowing: false
-            ),
-            "Meeting detection disabled in Settings gates the whole feature"
-        )
-    }
-
-    func test_app_silenced_does_not_trigger_stop_prompt() {
-        XCTAssertFalse(
-            MeetingPromptCoordinator.shouldShowStopPrompt(
-                detectionEnabled: true,
-                appSilenced: true,
-                isRecording: true,
-                promptAlreadyShowing: false
-            ),
-            "A \"don't show for X\"-silenced app should not stop-prompt either"
-        )
-    }
-
-    func test_existing_prompt_blocks_a_second_stop_prompt() {
-        XCTAssertFalse(
-            MeetingPromptCoordinator.shouldShowStopPrompt(
-                detectionEnabled: true,
-                appSilenced: false,
-                isRecording: true,
-                promptAlreadyShowing: true
-            ),
-            "Never stack a second floating panel on top of an existing one"
-        )
-    }
-
-    // MARK: - Auto-dismiss when recording ends elsewhere
-
-    /// The bug this fixes: the stop prompt is up (≤10s countdown) and the
-    /// user stops recording through ANOTHER path (Record button, hotkey,
-    /// system sleep). The prompt must tear down rather than leave a dead
-    /// "Stop recording" button.
-    func test_stop_prompt_dismisses_when_recording_ends() {
-        XCTAssertTrue(
-            MeetingPromptCoordinator.shouldDismissStopPrompt(
-                stopPromptShowing: true,
-                isRecording: false
-            ),
-            "A showing stop prompt must auto-dismiss once recording is no longer active"
-        )
-    }
-
-    func test_stop_prompt_stays_while_recording_continues() {
-        XCTAssertFalse(
-            MeetingPromptCoordinator.shouldDismissStopPrompt(
-                stopPromptShowing: true,
-                isRecording: true
-            ),
-            "While recording is still active the stop prompt's button is live — keep it up"
-        )
-    }
-
-    /// The start prompt (and the no-prompt case) never set `stopPromptShowing`,
-    /// so recording-state changes must not dismiss anything through this path.
-    func test_no_dismiss_when_stop_prompt_not_showing() {
-        XCTAssertFalse(
-            MeetingPromptCoordinator.shouldDismissStopPrompt(
-                stopPromptShowing: false,
-                isRecording: false
-            ),
-            "With no stop prompt up (start prompt or nothing), recording-end must not dismiss"
-        )
-    }
 
     // MARK: - Detector transition (debounce)
 

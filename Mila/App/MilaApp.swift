@@ -899,38 +899,12 @@ struct MilaApp: App {
         // the user throws the recording away.
         coordinator.obsidianExporter = obsidian
         actions.liveSidecarWriter = sidecarWriter
-        var meetingDefaults = UserDefaults.standard
-        var meetingManagedSettings = managedSettings
-        #if DEBUG
-        if CommandLine.arguments.contains("--ui-test-meeting-auto"),
-           CommandLine.arguments.contains("--ui-test-clean-store") {
-            meetingManagedSettings = .empty
-            meetingDefaults = UserDefaults(suiteName: "Mila.MeetingAutoUITests")!
-            if CommandLine.arguments.contains("--ui-test-reset-meeting-auto") {
-                meetingDefaults.removePersistentDomain(forName: "Mila.MeetingAutoUITests")
-            }
-        }
-        #endif
-        let meetingSettings = MeetingDetectionSettings(defaults: meetingDefaults,
-                                                        managed: meetingManagedSettings)
+        let meetingSettings = MeetingDetectionSettings(managed: managedSettings)
         let detector = MeetingDetector()
-        var meetingActions: any MeetingRecordingActions = actions
-        var pollsMeetings = true
-        #if DEBUG
-        if CommandLine.arguments.contains("--ui-test-meeting-auto"),
-           CommandLine.arguments.contains("--ui-test-clean-store") {
-            let fixture = MeetingAutoRecordingTestHarness(detector: detector, settings: meetingSettings)
-            MeetingAutoRecordingTestHarness.retained = fixture
-            meetingSettings.enabled = true
-            meetingActions = fixture
-            pollsMeetings = false
-        }
-        #endif
         let promptCoordinator = MeetingPromptCoordinator(
             detector: detector,
             settings: meetingSettings,
-            actions: meetingActions,
-            pollsDetector: pollsMeetings
+            actions: actions
         )
         let silentMicPanel = SilentMicrophonePanelCoordinator(session: session, actions: actions)
         let warningPanel = RecordingWarningPanelCoordinator(session: session, actions: actions)
@@ -1406,18 +1380,12 @@ struct MilaApp: App {
         appDelegate.startWindowChromeObserversIfNeeded()
     }
 
-    /// Start the meeting-detection background poll + bind it to the
-    /// user's enabled toggle. Called once from the main `WindowGroup`
+    /// Start watching for meetings, as far as the user's settings allow.
+    /// Called from the main `WindowGroup`
     /// `.task` so the work is tied to the app's lifetime rather than
     /// to any single view.
     private func startMeetingDetectionIfNeeded() {
         meetingPrompt.start()
-        meetingPrompt.bindEnabledChanges()
-        #if DEBUG
-        if let fixture = MeetingAutoRecordingTestHarness.retained {
-            fixture.show()
-        }
-        #endif
     }
 
     /// CI/UI-test seam for the end-of-meeting STOP prompt. With
@@ -1425,7 +1393,7 @@ struct MilaApp: App {
     /// recording (no AVAudioEngine / no real Zoom) and then fire the
     /// detector's `meetingEnded` subject for Zoom, exercising the exact
     /// production path: `MeetingPromptCoordinator.handleMeetingEnd` →
-    /// `showStopPanel`. The UI test then asserts the stop prompt
+    /// `showPanel`. The UI test then asserts the stop prompt
     /// (`meetingStopPrompt.*`) appears. Mirrors the
     /// `--ui-test-inject-fixture-wav=` injection style used elsewhere.
     @MainActor

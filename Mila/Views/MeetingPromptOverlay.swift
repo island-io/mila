@@ -1,23 +1,25 @@
 import AppKit
 import SwiftUI
 import Combine
-import CoreGraphics
 
-/// The production coordinator uses this same interface in deterministic tests.
+/// What the meeting prompt needs from the recorder. A protocol so its rules
+/// can be tested without a microphone.
 @MainActor
 protocol MeetingRecordingActions: AnyObject {
+    /// The file being recorded, or nil when nothing is.
     var meetingRecordingURL: URL? { get }
+    /// A recording is being set up, by anyone.
+    var isStartingRecording: Bool { get }
     var canStartMeetingRecording: Bool { get }
+    /// Fires when any of the above may have changed.
     var meetingRecordingChanges: AnyPublisher<Void, Never> { get }
-    func startMeetingRecording(isStillValid: @escaping () -> Bool) async -> URL?
+    /// Returns the file being recorded, or nil when nothing was started.
+    func startMeetingRecording(cancellation: CaptureStartCancellation) async -> URL?
     func stopMeetingRecording(expectedURL: URL) async
 }
 
 extension QuickActionsController: MeetingRecordingActions {
     var meetingRecordingURL: URL? { isRecording ? session.fileURL : nil }
-    var canStartMeetingRecording: Bool {
-        activeJob == .none && !isStoppingRecording && !modelPreparationBlocksRecordStart
-    }
     var meetingRecordingChanges: AnyPublisher<Void, Never> {
         $activeJob.map { _ in () }.eraseToAnyPublisher()
     }
@@ -27,494 +29,477 @@ extension QuickActionsController: MeetingRecordingActions {
     }
 }
 
-enum MeetingPromptKind: Equatable { case start, stop }
+/// One prompt, as the coordinator decided it.
+struct MeetingPrompt: Identifiable {
+    enum Kind { case start, stop }
 
-/// A countdown belongs to one presented prompt. Large delivery gaps cancel an
-/// automatic action instead of spending the user's entire grace period asleep.
-struct MeetingPromptCountdown {
-    enum Outcome: Equatable { case waiting, primary, dismiss }
-    private(set) var elapsed: TimeInterval = 0
-    private(set) var finished = false
-    mutating func advance(by interval: TimeInterval, paused: Bool, automatic: Bool) -> Outcome {
-        guard !finished else { return .waiting }
-        guard interval.isFinite, interval >= 0 else { return .waiting }
-        if automatic && interval > 2 {
-            finished = true
-            return .dismiss
-        }
-        guard !paused else { return .waiting }
-        elapsed += interval
-        guard elapsed >= 10 else { return .waiting }
-        finished = true
-        return automatic ? .primary : .dismiss
-    }
-    mutating func cancel() { finished = true }
+    let id = UUID()
+    let app: MeetingDetector.App
+    let kind: Kind
+    /// The countdown does the action. Otherwise it only closes the prompt.
+    let automatic: Bool
+    /// The recording a stop prompt is about.
+    var recordingURL: URL?
+    /// A start was just tried and nothing is recording.
+    var startFailed = false
 }
 
+/// The prompt on screen: its countdown, and what the user is doing with it.
 @MainActor
-final class MeetingPromptInteraction: ObservableObject {
-    @Published var keyboardActive = false
+final class MeetingPromptCard: ObservableObject {
+    /// How long the prompt stays up if the user doesn't interact.
+    static let countdownSeconds: TimeInterval = 10
+
+    let prompt: MeetingPrompt
+    /// Whether the user can change what happens for this app. False when a
+    /// configuration profile would override the change.
+    let canChangeMode: Bool
+    let offersRecordNextTime: Bool
+
+    /// "Record next time by default". Counts only together with "Start
+    /// transcribing". Using it gives the user the full countdown again, so
+    /// ticking it without the mouse over the card doesn't race the clock.
+    @Published var recordNextTime = false {
+        didSet { elapsed = 0 }
+    }
+    @Published var hovering = false
+    @Published var hasKeyboardFocus = false
+    @Published private(set) var elapsed: TimeInterval = 0
+
+    init(prompt: MeetingPrompt, mode: MeetingDetectionSettings.AppMode, canChangeMode: Bool) {
+        self.prompt = prompt
+        self.canChangeMode = canChangeMode
+        self.offersRecordNextTime = prompt.kind == .start && !prompt.automatic
+            && mode == .ask && canChangeMode
+    }
+
+    /// The countdown waits while the user is on the card.
+    var isPaused: Bool { hovering || hasKeyboardFocus }
+    var remaining: TimeInterval { max(0, Self.countdownSeconds - elapsed) }
+
+    /// Move the countdown on. Returns true once the time is up.
+    ///
+    /// One step counts for at most a second. When Mila was too busy to draw,
+    /// the user didn't see that time pass and couldn't have cancelled in it.
+    func advance(by interval: TimeInterval) -> Bool {
+        guard !isPaused else { return false }
+        elapsed += min(max(0, interval), 1)
+        return remaining == 0
+    }
 }
 
-private final class MeetingPromptPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-}
-
-/// One prompt at a time. A callback must still own its generation before it can
-/// act; dismissing a panel revokes its callbacks even during the close animation.
+/// Decides when to ask about a meeting and when to record one, and shows the
+/// floating prompt for both.
+///
+/// Per app (`MeetingDetectionSettings.AppMode`):
+///   * **Ask** — a prompt offers to record when a call starts, and to stop when
+///     it ends. Ignoring it changes nothing: it closes after ten seconds.
+///   * **Auto** — the same prompts, but the countdown does the action. It stops
+///     only the recording it started itself for that same call; for any other
+///     recording it asks.
+///   * **Off** — nothing.
+///
+/// An automatic start can be cancelled until the microphone opens: by the user,
+/// by turning Auto off, by the call ending, by locking the screen and by sleep.
+/// `automaticStart` holds the token that reaches the capture code for that.
 @MainActor
 final class MeetingPromptCoordinator: ObservableObject {
-    struct Prompt {
+    /// A call in progress. It stays the same call while the detector loses and
+    /// finds it again (a short microphone drop), until its end is confirmed.
+    private struct Meeting {
         let id = UUID()
-        let app: MeetingDetector.App
-        let kind: MeetingPromptKind
-        let automatic: Bool
-        let meetingID: UUID?
-        let recordingURL: URL?
-        var startUnavailable = false
+        /// The user said no to recording this call, so it isn't offered again.
+        var declined = false
+        /// A recording ran, or was tried, during this call. If it stopped, the
+        /// user or Mila had a reason: a new one is offered, never started.
+        var recordingUsed = false
     }
-    private struct Ownership {
+    private struct AutomaticRecording {
         let appID: String
         let meetingID: UUID
-        let recordingURL: URL
+        let url: URL
     }
+
     private let detector: MeetingDetector
     private let settings: MeetingDetectionSettings
     private let actions: any MeetingRecordingActions
-    private let presentsPanels: Bool
-    private let pollsDetector: Bool
-    private let screenLockNotifications: NotificationCenter
-    private let screenIsLocked: () -> Bool
-    private var screenLocked = false
-    private var subscriptions: Set<AnyCancellable> = []
+    /// Tests: no panel, no countdown timer, no polling of the real Mac.
+    private let headless: Bool
+    private let lockNotifications: NotificationCenter
+    private let sleepNotifications: NotificationCenter
+    private let screenIsLocked: @Sendable () -> Bool
+
     private var running = false
-    private var meetings: [String: UUID] = [:]
+    private var screenLocked = false
+    private var asleep = false
+    private var subscriptions: Set<AnyCancellable> = []
+    private var meetings: [String: Meeting] = [:]
+    private var automaticStart: (appID: String, cancellation: CaptureStartCancellation)?
+    private var automaticRecording: AutomaticRecording?
 
-    /// Declines survive detector blips for this app/meeting identity. A confirmed
-    /// end, lifecycle reset, or fresh opt-in retires them.
-    private struct DeclinedStart: Hashable {
-        let appID: String
-        let meetingID: UUID
-    }
-    private var declinedStarts: Set<DeclinedStart> = []
-
-    private var owner: Ownership?
-    private var starting: Prompt?
-    private var startTask: Task<Void, Never>?
+    /// The prompt on screen, if any. Never more than one. Not `@Published`:
+    /// this object is an App-level `@StateObject`, and only the card's own view
+    /// needs to redraw.
+    private(set) var card: MeetingPromptCard?
     private var window: NSPanel?
-    @Published private(set) var pending: Prompt?
+    private var windowSubscriptions: Set<AnyCancellable> = []
 
-    init(detector: MeetingDetector, settings: MeetingDetectionSettings,
-         actions: any MeetingRecordingActions, presentsPanels: Bool = true,
-         pollsDetector: Bool = true,
-         screenLockNotifications: NotificationCenter = DistributedNotificationCenter.default(),
-         screenIsLocked: @escaping () -> Bool = {
-             CaptureStartCancellation.currentScreenIsLocked()
-         }) {
+    init(detector: MeetingDetector,
+         settings: MeetingDetectionSettings,
+         actions: any MeetingRecordingActions,
+         headless: Bool = false,
+         lockNotifications: NotificationCenter = DistributedNotificationCenter.default(),
+         sleepNotifications: NotificationCenter = NSWorkspace.shared.notificationCenter,
+         screenIsLocked: @escaping @Sendable () -> Bool = { CaptureStartCancellation.currentScreenIsLocked() }) {
         self.detector = detector
         self.settings = settings
         self.actions = actions
-        self.presentsPanels = presentsPanels
-        self.pollsDetector = pollsDetector
-        self.screenLockNotifications = screenLockNotifications
+        self.headless = headless
+        self.lockNotifications = lockNotifications
+        self.sleepNotifications = sleepNotifications
         self.screenIsLocked = screenIsLocked
     }
 
-    static func shouldShowStopPrompt(detectionEnabled: Bool, appSilenced: Bool,
-                                    isRecording: Bool, promptAlreadyShowing: Bool) -> Bool {
-        detectionEnabled && !appSilenced && isRecording && !promptAlreadyShowing
-    }
-    static func shouldDismissStopPrompt(stopPromptShowing: Bool, isRecording: Bool) -> Bool {
-        stopPromptShowing && !isRecording
-    }
-
+    /// Safe to call again: a scene that mounts twice changes nothing.
     func start() {
         guard !running else { return }
         running = true
         screenLocked = screenIsLocked()
-        // MeetingDetector and MeetingDetectionSettings are @MainActor;
-        // their polling/mutation paths deliver these subjects on this actor.
-        // Synchronous delivery prevents an ended/revoked request from firing
-        // between the event and a later dispatch-queue hop.
-        detector.meetingStarted.sink { [weak self] in self?.meetingStarted($0) }
+        // Delivered on the spot, not a run-loop turn later: a call that ended or
+        // a mode that was turned off must win over a countdown that is running
+        // out. The detector and the settings are main-actor objects too.
+        detector.meetingStarted.sink { [weak self] in self?.handleMeetingStart(app: $0) }
             .store(in: &subscriptions)
-        detector.meetingEnded.sink { [weak self] in self?.meetingEnded($0) }
+        detector.meetingEnded.sink { [weak self] in self?.handleMeetingEnd(app: $0) }
             .store(in: &subscriptions)
+        settings.changes.sink { [weak self] in self?.settingsChanged() }
+            .store(in: &subscriptions)
+        // This one fires before the new value is readable, hence the hop. It
+        // covers the Record button, the menu bar, hotkeys, sleep, and Mila
+        // stopping a recording it can't save.
         actions.meetingRecordingChanges.receive(on: DispatchQueue.main)
-            .sink { [weak self] in self?.recordingChanged() }.store(in: &subscriptions)
-        // Use the incoming @Published value synchronously for revocation;
-        // reading the property here would still see its pre-willSet value.
-        settings.enabledChanges.sink { [weak self] enabled in
-            guard let self, !enabled else { return }
-            self.invalidatePendingActions()
-            self.owner = nil
-            self.meetings.removeAll()
-            self.declinedStarts.removeAll()
-        }.store(in: &subscriptions)
-        settings.$autoStartBundleIDs.sink { [weak self] ids in
-            guard let self else { return }
-            // @Published delivers before willSet, so the stored value is the
-            // previous set. Re-arm only the app newly opted in; republishing
-            // unchanged IDs or changing another app must preserve declines.
-            let newlyEnabledIDs = ids.subtracting(self.settings.autoStartBundleIDs)
-            self.declinedStarts = Set(self.declinedStarts.filter { !newlyEnabledIDs.contains($0.appID) })
-            self.revokeAutomation(except: ids)
-        }.store(in: &subscriptions)
-        settings.$disabledBundleIDs.sink { [weak self] ids in
-            guard let self else { return }
-            if let pending = self.pending, ids.contains(pending.app.bundleID) { self.dismissPrompt() }
-            if let starting = self.starting, ids.contains(starting.app.bundleID) { self.cancelStarting() }
-            if let owner = self.owner, ids.contains(owner.appID) { self.owner = nil }
-        }.store(in: &subscriptions)
-        settings.objectWillChange.receive(on: DispatchQueue.main)
-            .sink { [weak self] in self?.settingsChanged() }.store(in: &subscriptions)
-        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.invalidatePendingActions() }.store(in: &subscriptions)
-        screenLockNotifications.publisher(for: Notification.Name("com.apple.screenIsLocked"))
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self else { return }
-                self.screenLocked = true
-                self.invalidatePendingActions()
-                self.owner = nil
-            }.store(in: &subscriptions)
-        screenLockNotifications.publisher(for: Notification.Name("com.apple.screenIsUnlocked"))
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.screenLocked = false }.store(in: &subscriptions)
+            .sink { [weak self] in self?.recordingChanged() }
+            .store(in: &subscriptions)
+
+        func observe(_ name: Notification.Name, in center: NotificationCenter,
+                     _ handler: @escaping (MeetingPromptCoordinator) -> Void) {
+            center.publisher(for: name).receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in if let self { handler(self) } }
+                .store(in: &subscriptions)
+        }
+        observe(Notification.Name("com.apple.screenIsLocked"), in: lockNotifications) {
+            $0.screenLocked = true
+            $0.cancelEverythingPending()
+        }
+        observe(Notification.Name("com.apple.screenIsUnlocked"), in: lockNotifications) {
+            $0.screenLocked = false
+        }
+        observe(NSWorkspace.willSleepNotification, in: sleepNotifications) {
+            $0.asleep = true
+            $0.cancelEverythingPending()
+        }
+        observe(NSWorkspace.didWakeNotification, in: sleepNotifications) { $0.asleep = false }
+
         settingsChanged()
     }
-
-    // Kept for the existing App call site; start() installs one cancellable
-    // settings subscription, even if a SwiftUI scene mounts a second time.
-    func bindEnabledChanges() { if !running { start() } }
 
     func stop() {
         running = false
         subscriptions.removeAll()
-        invalidatePendingActions()
+        cancelEverythingPending()
         meetings.removeAll()
-        declinedStarts.removeAll()
-        owner = nil
-        if pollsDetector { detector.stop() }
+        automaticRecording = nil
+        if !headless { detector.stop() }
     }
 
-    private func allowed(_ appID: String) -> Bool {
-        // Recheck at action/permission checkpoints: a timer must not win
-        // the delivery hop from the lock notification to the main queue.
-        running && !screenLocked && !screenIsLocked()
-            && settings.enabled && settings.mode(forBundleID: appID) != .off
-    }
-    private func validStart(_ prompt: Prompt) -> Bool {
-        allowed(prompt.app.bundleID)
-            && meetings[prompt.app.bundleID] == prompt.meetingID
-            && prompt.meetingID != nil
-            && (!prompt.automatic || settings.mode(forBundleID: prompt.app.bundleID) == .auto)
-    }
-    private func validStop(_ prompt: Prompt) -> Bool {
-        guard allowed(prompt.app.bundleID), let url = prompt.recordingURL,
-              actions.meetingRecordingURL == url else { return false }
-        if !prompt.automatic { return true }
-        return settings.mode(forBundleID: prompt.app.bundleID) == .auto
-            && meetings.isEmpty && owner?.appID == prompt.app.bundleID
-            && owner?.recordingURL == url
-    }
+    // MARK: - What happened
 
-    private func meetingStarted(_ app: MeetingDetector.App) {
-        guard running else { return }
-        // A brief inactive poll can re-fire start before a confirmed end. Keep
-        // the identity until the detector confirms that this meeting ended.
-        if meetings[app.bundleID] == nil {
-            meetings[app.bundleID] = UUID()
-            // A rejoined call is a new meeting; the previous recording is
-            // now controlled explicitly, even when it still has the same URL.
-            if owner?.appID == app.bundleID { owner = nil }
+    private func handleMeetingStart(app: MeetingDetector.App) {
+        let appID = app.bundleID
+        if meetings[appID] == nil {
+            meetings[appID] = Meeting()
+            // Someone joined again. The recording that is still running belongs
+            // to the call before, so this call's end only asks about it.
+            if automaticRecording?.appID == appID { automaticRecording = nil }
         }
-        if pending?.kind == .stop, pending?.automatic == true { dismissPrompt() }
-        guard pending == nil, starting == nil, actions.meetingRecordingURL == nil,
-              allowed(app.bundleID) else { return }
-        // The detector re-fires `meetingStarted` after any brief inactive poll,
-        // before it has confirmed an end, so the SAME `meetings` UUID can arrive
-        // again. A generation the user explicitly declined must not re-present a
-        // countdown (or, in Auto, capture) — only a confirmed end/rejoin may.
-        if let meetingID = meetings[app.bundleID],
-           declinedStarts.contains(DeclinedStart(appID: app.bundleID, meetingID: meetingID)) {
-            return
-        }
-        let wantsAuto = settings.mode(forBundleID: app.bundleID) == .auto
-        let automatic = wantsAuto && actions.canStartMeetingRecording
-        present(Prompt(app: app, kind: .start, automatic: automatic,
-                       meetingID: meetings[app.bundleID], recordingURL: nil,
-                       startUnavailable: wantsAuto && !automatic))
+        markRecordingUsed()
+        let mode = settings.mode(forBundleID: appID)
+        // A call is on again: keep recording it.
+        if mode != .off, let prompt = card?.prompt, prompt.kind == .stop, prompt.automatic { hidePanel() }
+        // A Record click that is still bringing capture up counts as
+        // recording here: the user has already chosen (#293).
+        guard actions.meetingRecordingURL == nil, !actions.isStartingRecording,
+              let meeting = meetings[appID], !meeting.declined else { return }
+        present(MeetingPrompt(app: app, kind: .start,
+                              automatic: mode == .auto && !meeting.recordingUsed))
     }
 
-    private func meetingEnded(_ app: MeetingDetector.App) {
-        let endedMeetingID = meetings.removeValue(forKey: app.bundleID)
-        // The generation is over: retire its decline so a genuine rejoin (which
-        // mints a fresh UUID anyway) and the bounded set both stay clean.
-        if let endedMeetingID {
-            declinedStarts.remove(DeclinedStart(appID: app.bundleID, meetingID: endedMeetingID))
-        }
-        if pending?.kind == .start, pending?.app.bundleID == app.bundleID { dismissPrompt() }
-        if starting?.app.bundleID == app.bundleID { cancelStarting() }
-        guard allowed(app.bundleID), pending == nil, let url = actions.meetingRecordingURL else { return }
-        let automatic = settings.mode(forBundleID: app.bundleID) == .auto
-            && owner?.appID == app.bundleID && owner?.meetingID == endedMeetingID
-            && owner?.recordingURL == url && meetings.isEmpty
-        present(Prompt(app: app, kind: .stop, automatic: automatic,
-                       meetingID: nil, recordingURL: url))
+    /// The inverse of `handleMeetingStart`: a meeting we were tracking went
+    /// inactive. If Mila is recording, however that recording was started,
+    /// offer to stop it — or stop it, when Auto started it for this meeting.
+    private func handleMeetingEnd(app: MeetingDetector.App) {
+        let appID = app.bundleID
+        let ended = meetings.removeValue(forKey: appID)
+        if let prompt = card?.prompt, prompt.kind == .start, prompt.app == app { hidePanel() }
+        if automaticStart?.appID == appID { cancelAutomaticStart() }
+        guard let url = actions.meetingRecordingURL else { return }
+        // Another call is still on, and this recording may be the only one of it.
+        let inAnotherCall = meetings.keys.contains { settings.mode(forBundleID: $0) != .off }
+        let ownsRecording = automaticRecording.map {
+            $0.appID == appID && $0.meetingID == ended?.id && $0.url == url
+        } ?? false
+        present(MeetingPrompt(app: app, kind: .stop, automatic: ownsRecording && !inAnotherCall,
+                              recordingURL: url))
     }
 
+    /// A recording started or stopped, through any path. A prompt whose button
+    /// would no longer do anything goes away.
     private func recordingChanged() {
+        markRecordingUsed()
         let url = actions.meetingRecordingURL
-        if owner?.recordingURL != url { owner = nil }
-        guard let prompt = pending else { return }
-        if (prompt.kind == .start && url != nil)
-            || (prompt.kind == .stop && prompt.recordingURL != url) { dismissPrompt() }
+        if automaticRecording?.url != url { automaticRecording = nil }
+        guard let prompt = card?.prompt else { return }
+        switch prompt.kind {
+        case .start: if url != nil || actions.isStartingRecording { hidePanel() }
+        case .stop: if url != prompt.recordingURL { hidePanel() }
+        }
     }
 
-    private func revokeAutomation(except allowedIDs: Set<String>) {
-        if let pending, pending.automatic, !allowedIDs.contains(pending.app.bundleID) { dismissPrompt() }
-        if let starting, starting.automatic, !allowedIDs.contains(starting.app.bundleID) { cancelStarting() }
-        if let owner, !allowedIDs.contains(owner.appID) { self.owner = nil }
+    private func markRecordingUsed() {
+        guard actions.meetingRecordingURL != nil || actions.isStartingRecording else { return }
+        for appID in meetings.keys { meetings[appID]?.recordingUsed = true }
     }
 
+    /// Turning something off takes back what was about to happen by itself. It
+    /// never stops a recording that is already running.
     private func settingsChanged() {
-        if let owner, !allowed(owner.appID) || settings.mode(forBundleID: owner.appID) != .auto {
-            self.owner = nil // revocation does not stop an already-active recording
+        func isAuto(_ appID: String) -> Bool { settings.enabled && settings.mode(forBundleID: appID) == .auto }
+        if let prompt = card?.prompt,
+           prompt.automatic ? !isAuto(prompt.app.bundleID) : !mayAct(for: prompt.app.bundleID) {
+            hidePanel()
         }
-        if let pending, !allowed(pending.app.bundleID)
-            || (pending.automatic && settings.mode(forBundleID: pending.app.bundleID) != .auto) {
-            dismissPrompt()
-        }
-        if let starting, !validStart(starting) { cancelStarting() }
+        if let start = automaticStart, !isAuto(start.appID) { cancelAutomaticStart() }
+        if let recording = automaticRecording, !isAuto(recording.appID) { automaticRecording = nil }
         if settings.enabled {
-            if pollsDetector { detector.start() }
+            if !headless { detector.start() }
         } else {
             meetings.removeAll()
-            declinedStarts.removeAll()
-            if pollsDetector { detector.stop() }
+            if !headless { detector.stop() }
         }
     }
 
-    /// Explicit user cancellation of the current prompt ("Cancel start",
-    /// "Not now", Escape, or "Keep recording"). Cancelling a START is
-    /// remembered as a declined generation so a flickering detector cannot
-    /// re-present it; cancelling a STOP ("Keep recording") is not, and never
-    /// touches the active recording.
-    func cancelPrompt(id: UUID) { cancelPrompt(id: id, userInitiated: true) }
+    /// The lock state is also asked for directly, because the notification for
+    /// it can arrive after the last tick of a countdown.
+    private func mayAct(for appID: String) -> Bool {
+        running && !asleep && !screenLocked && !screenIsLocked()
+            && settings.enabled && settings.mode(forBundleID: appID) != .off
+    }
 
-    /// The countdown's own dismissal — an unattended timeout or a long
-    /// delivery gap. Identical to a cancel except that it is NOT a user
-    /// decline: the generation stays eligible if the detector re-fires it.
-    func expirePrompt(id: UUID) { cancelPrompt(id: id, userInitiated: false) }
+    private func cancelEverythingPending() {
+        hidePanel()
+        cancelAutomaticStart()
+    }
 
-    private func cancelPrompt(id: UUID, userInitiated: Bool) {
-        guard let prompt = pending, prompt.id == id else { return }
-        if userInitiated, prompt.kind == .start, let meetingID = prompt.meetingID {
-            declinedStarts.insert(DeclinedStart(appID: prompt.app.bundleID, meetingID: meetingID))
-        }
-        if prompt.kind == .stop {
-            announce("Recording will continue.")
+    private func cancelAutomaticStart() {
+        automaticStart?.cancellation.cancel()
+        automaticStart = nil
+    }
+
+    // MARK: - What the prompt does
+
+    /// Called by the countdown timer.
+    func advanceCountdown(by interval: TimeInterval) {
+        guard let card, card.advance(by: interval) else { return }
+        if card.prompt.automatic {
+            performPrompt(id: card.prompt.id)
         } else {
-            announce(prompt.automatic ? "Automatic recording cancelled." : "Recording has not started.")
+            // Nobody answered. That is not a "no": the prompt may come back if
+            // the detector sees the same call start again.
+            hidePanel()
         }
-        dismissPrompt()
     }
 
-    /// Both timer expiry and explicit button clicks go through the current
-    /// prompt, not captured booleans from when the window was created.
-    func performPrompt(id: UUID, enableAuto: Bool = false) {
-        guard var prompt = pending, prompt.id == id else { return }
-        guard allowed(prompt.app.bundleID) else { dismissPrompt(); return }
-        if enableAuto {
-            guard prompt.kind == .start, validStart(prompt), actions.meetingRecordingURL == nil else {
-                dismissPrompt(); return
-            }
-            settings.setMode(.auto, forBundleID: prompt.app.bundleID)
-            prompt = Prompt(app: prompt.app, kind: .start, automatic: true,
-                            meetingID: prompt.meetingID, recordingURL: nil)
-            // Enabling a preference is not consent to capture immediately.
-            // Give the newly enabled action its own cancellable grace period.
-            present(prompt)
-            return
-        }
+    /// "Start transcribing" or "Stop recording": clicked, or reached by an
+    /// automatic countdown.
+    ///
+    /// The prompts pass their id because a card stays on screen while it fades
+    /// out, and a click on it then must not act on the next prompt.
+    func performPrompt(id: UUID) {
+        guard let card, card.prompt.id == id else { return }
+        let prompt = card.prompt
+        hidePanel()
+        guard mayAct(for: prompt.app.bundleID) else { return }
         switch prompt.kind {
         case .start:
-            guard validStart(prompt), actions.meetingRecordingURL == nil else { dismissPrompt(); return }
-            guard actions.canStartMeetingRecording else {
-                // Keep an explicit action available after a busy/preparing
-                // interval; do not repeatedly retry capture in the background.
-                present(Prompt(app: prompt.app, kind: .start, automatic: false,
-                               meetingID: prompt.meetingID, recordingURL: nil, startUnavailable: true))
-                return
-            }
-            dismissPrompt()
-            starting = prompt
-            let prompt = prompt
-            startTask = Task { @MainActor [weak self] in
-                guard let self else { return }
-                let result = await self.actions.startMeetingRecording { [weak self] in
-                    guard let self else { return false }
-                    return self.starting?.id == prompt.id && self.validStart(prompt) && !Task.isCancelled
-                }
-                if self.starting?.id == prompt.id {
-                    if let result, self.validStart(prompt), self.actions.meetingRecordingURL == result {
-                        if prompt.automatic, let meetingID = prompt.meetingID {
-                            self.owner = Ownership(appID: prompt.app.bundleID, meetingID: meetingID, recordingURL: result)
-                        }
-                        self.announce("Recording started for \(prompt.app.displayName).")
-                    }
-                    self.starting = nil
-                    self.startTask = nil
-                }
-            }
+            if card.recordNextTime { settings.setMode(.auto, forBundleID: prompt.app.bundleID) }
+            startRecording(prompt)
         case .stop:
-            guard validStop(prompt), let url = prompt.recordingURL else { dismissPrompt(); return }
-            dismissPrompt()
-            let prompt = prompt
-            Task { @MainActor [weak self] in
-                guard let self, self.validStop(prompt) else { return }
-                await self.actions.stopMeetingRecording(expectedURL: url)
-                self.owner = nil
-                self.announce("Recording stopped.")
+            guard let url = prompt.recordingURL else { return }
+            Task { await actions.stopMeetingRecording(expectedURL: url) }
+        }
+    }
+
+    /// "Not now", "Cancel", "Keep recording" or Escape.
+    func declinePrompt(id: UUID) {
+        guard let prompt = card?.prompt, prompt.id == id else { return }
+        if prompt.kind == .start { meetings[prompt.app.bundleID]?.declined = true }
+        hidePanel()
+    }
+
+    /// "Don't show this for X".
+    func silenceApp(id: UUID) {
+        guard let prompt = card?.prompt, prompt.id == id else { return }
+        hidePanel()
+        settings.setMode(.off, forBundleID: prompt.app.bundleID)
+    }
+
+    private func startRecording(_ prompt: MeetingPrompt) {
+        let appID = prompt.app.bundleID
+        // The user was faster, through the Record button or the menu bar.
+        guard actions.meetingRecordingURL == nil, !actions.isStartingRecording else { return }
+        let failed = MeetingPrompt(app: prompt.app, kind: .start, automatic: false, startFailed: true)
+        guard actions.canStartMeetingRecording else { return present(failed) }
+
+        let cancellation = CaptureStartCancellation(screenIsLocked: screenIsLocked)
+        guard prompt.automatic else {
+            // The user asked for this one, so it is theirs to stop as well.
+            Task { _ = await actions.startMeetingRecording(cancellation: cancellation) }
+            return
+        }
+        guard let meetingID = meetings[appID]?.id else { return }
+        meetings[appID]?.recordingUsed = true
+        automaticStart = (appID, cancellation)
+        Task {
+            let url = await actions.startMeetingRecording(cancellation: cancellation)
+            guard automaticStart?.cancellation === cancellation else { return }
+            automaticStart = nil
+            if let url {
+                automaticRecording = AutomaticRecording(appID: appID, meetingID: meetingID, url: url)
+            } else if !cancellation.isCancelled {
+                present(failed)
             }
         }
     }
 
-    private func cancelStarting() {
-        // Cancelling the in-flight start task does two things: the controller
-        // bridges the Swift task cancellation to the attempt's
-        // `CaptureStartCancellation` synchronously (see `startRecording`), so a
-        // capture leg still suspended stops short of opening; and the
-        // controller's `isStillValid` predicate returns false at its next
-        // checkpoint, covering a bring-up that has already passed its last
-        // in-leg check.
-        starting = nil
-        startTask?.cancel()
-        startTask = nil
-    }
-    private func invalidatePendingActions() {
-        dismissPrompt()
-        cancelStarting()
+    // MARK: - The panel
+
+    /// Show `prompt`, unless one is already up. Only an automatic prompt
+    /// replaces another, and only one that just asks: the user counts on it.
+    private func present(_ prompt: MeetingPrompt) {
+        guard mayAct(for: prompt.app.bundleID) else { return }
+        if let shown = card?.prompt {
+            guard prompt.automatic, !shown.automatic else { return }
+            hidePanel()
+        }
+        let card = MeetingPromptCard(prompt: prompt,
+                                     mode: settings.mode(forBundleID: prompt.app.bundleID),
+                                     canChangeMode: !settings.appModesAreManaged)
+        self.card = card
+        if !headless { showPanel(for: card) }
     }
 
-    private func present(_ prompt: Prompt) {
-        dismissPrompt()
-        pending = prompt
-        guard presentsPanels else { return }
-        let interaction = MeetingPromptInteraction()
-        let view = MeetingPromptView(app: prompt.app, kind: prompt.kind,
-            autoAct: prompt.automatic, startUnavailable: prompt.startUnavailable, interaction: interaction,
-            onPrimary: { [weak self] in self?.performPrompt(id: prompt.id) },
-            onDismiss: { [weak self] in self?.cancelPrompt(id: prompt.id) },
-            onTimeout: { [weak self] in self?.expirePrompt(id: prompt.id) },
-            onSilenceApp: { [weak self] in
-                guard let self, self.pending?.id == prompt.id else { return }
-                self.settings.setMode(.off, forBundleID: prompt.app.bundleID)
-                self.announce("Meeting recording is off for \(prompt.app.displayName).")
-                self.dismissPrompt()
-            },
-            onEnableAuto: prompt.kind == .start && !prompt.automatic ? { [weak self] in
-                self?.performPrompt(id: prompt.id, enableAuto: true)
-            } : nil,
-            onHeightChange: { [weak self] height in
-                guard let self, self.pending?.id == prompt.id, let panel = self.window else { return }
-                panel.setContentSize(NSSize(width: 360, height: height))
-                self.positionTopTrailing(panel)
-            })
-        let panel = MeetingPromptPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 180),
-                                      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.isFloatingPanel = true
-        panel.level = .statusBar
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .participatesInCycle]
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.hasShadow = true
-        panel.contentView = NSHostingView(rootView: view)
-        window = panel
-        for notification in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
-            NotificationCenter.default.publisher(for: notification, object: panel)
-                .sink { [weak panel, weak interaction] _ in interaction?.keyboardActive = panel?.isKeyWindow == true }
-                .store(in: &panelSubscriptions)
-        }
+    private func showPanel(for card: MeetingPromptCard) {
+        let id = card.prompt.id
+        let view = MeetingPromptView(
+            card: card,
+            onPrimary: { [weak self] in self?.performPrompt(id: id) },
+            onDismiss: { [weak self] in self?.declinePrompt(id: id) },
+            onSilenceApp: { [weak self] in self?.silenceApp(id: id) }
+        )
+        let panel = MeetingPromptPanel(rootView: view)
         positionTopTrailing(panel)
-        panel.orderFrontRegardless()
-        if prompt.startUnavailable {
-            announce("Recording has not started. Mila is busy; use Start transcribing when ready.")
-        } else if prompt.automatic {
-            announce("\(prompt.app.displayName): \(prompt.kind == .start ? "starting" : "stopping") recording in ten seconds. Focus the prompt to pause, or cancel.")
-        } else {
-            let question = prompt.kind == .start ? "Meeting detected. Start transcribing?" : "Meeting ended. Stop recording?"
-            announce("\(prompt.app.displayName): \(question) Focus the prompt to pause and respond.")
+        // The card grows when its menu opens. Keep its top edge in place.
+        NotificationCenter.default.publisher(for: NSWindow.didResizeNotification, object: panel)
+            .sink { [weak self, weak panel] _ in if let panel { self?.positionTopTrailing(panel) } }
+            .store(in: &windowSubscriptions)
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.publisher(for: name, object: panel)
+                .sink { [weak panel, weak card] _ in card?.hasKeyboardFocus = panel?.isKeyWindow == true }
+                .store(in: &windowSubscriptions)
         }
+        // 30 fps is smooth for the progress bar without being wasteful.
+        var lastTick = ContinuousClock.now
+        Timer.publish(every: 1.0 / 30.0, on: .main, in: .common).autoconnect()
+            .sink { [weak self] _ in
+                let now = ContinuousClock.now
+                self?.advanceCountdown(by: (now - lastTick) / .seconds(1))
+                lastTick = now
+            }
+            .store(in: &windowSubscriptions)
+
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            panel.animator().alphaValue = 1
+        }
+        window = panel
+        // VoiceOver doesn't notice a panel that opens in another app's space,
+        // and the user has ten seconds.
+        NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested, userInfo: [
+            .announcement: "\(view.titleText). \(view.subtitleText)",
+            .priority: NSAccessibilityPriorityLevel.high.rawValue
+        ])
     }
-    private var panelSubscriptions: Set<AnyCancellable> = []
-    private func dismissPrompt() {
-        pending = nil
-        panelSubscriptions.removeAll()
+
+    private func hidePanel() {
+        card = nil
+        windowSubscriptions.removeAll()
         guard let panel = window else { return }
         window = nil
-        panel.orderOut(nil)
-        panel.contentView = nil
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.14
+            panel.animator().alphaValue = 0
+        }, completionHandler: {
+            panel.orderOut(nil)
+        })
     }
-    private func announce(_ text: String) {
-        guard presentsPanels else { return }
-        NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested,
-                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
-    }
+
     private func positionTopTrailing(_ panel: NSPanel) {
         guard let screen = NSScreen.main else { return }
-        let frame = screen.visibleFrame
-        panel.setFrameTopLeftPoint(NSPoint(x: frame.maxX - panel.frame.width - 16, y: frame.maxY - 16))
+        let visible = screen.visibleFrame
+        panel.setFrameTopLeftPoint(NSPoint(x: visible.maxX - panel.frame.width - 16,
+                                           y: visible.maxY - 16))
     }
 }
 
-private struct MeetingPromptHeight: PreferenceKey {
-    static var defaultValue: CGFloat = 180
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+/// The floating window around the card.
+final class MeetingPromptPanel: NSPanel {
+    init(rootView: MeetingPromptView) {
+        super.init(contentRect: NSRect(origin: .zero, size: NSSize(width: 360, height: 168)),
+                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isFloatingPanel = true
+        level = .statusBar
+        // In the ⌃F6 window cycle, so the keyboard can reach it.
+        collectionBehavior = [.canJoinAllSpaces, .stationary, .participatesInCycle]
+        backgroundColor = .clear
+        isOpaque = false
+        hasShadow = true
+        isMovable = false
+        // Clicking a button leaves the keyboard with the app the user is in.
+        becomesKeyOnlyIfNeeded = true
+        let hosting = NSHostingView(rootView: rootView)
+        contentView = hosting
+        setContentSize(hosting.fittingSize)
+    }
+
+    /// A borderless window can't take the keyboard unless it says so.
+    override var canBecomeKey: Bool { true }
 }
 
-private struct MeetingPromptView: View {
-    /// Which prompt this is — start a recording (meeting detected) or stop
-    /// one (meeting ended). Drives all the copy, the primary button style,
-    /// and the accessibility identifiers so a single view body serves both.
-    typealias Kind = MeetingPromptKind
-
-    let app: MeetingDetector.App
-    let kind: Kind
-    /// When true, the timer auto-triggers `onPrimary` instead of
-    /// `onDismiss` — used for per-app auto-start/stop.
-    let autoAct: Bool
-    let startUnavailable: Bool
-    @ObservedObject var interaction: MeetingPromptInteraction
+/// The sleek body of the prompt, with the progress bar across the top acting as
+/// the countdown. The coordinator runs the countdown; `card` pauses it while the
+/// user is on the card.
+struct MeetingPromptView: View {
+    @ObservedObject var card: MeetingPromptCard
     let onPrimary: () -> Void
     let onDismiss: () -> Void
-    /// Countdown expiry for an unattended prompt. Kept separate from
-    /// `onDismiss` so the coordinator can tell an explicit user cancellation
-    /// (which must suppress the rest of this meeting generation) from the
-    /// timer's own dismissal, which must not.
-    var onTimeout: (() -> Void)? = nil
     let onSilenceApp: () -> Void
-    /// Enable auto-start/stop and present a fresh cancellable countdown.
-    var onEnableAuto: (() -> Void)? = nil
-    var onHeightChange: (CGFloat) -> Void = { _ in }
 
-    /// How long the prompt stays up if the user doesn't interact.
-    private let autoDismissSeconds: Double = 10
-    /// Granularity of the progress bar tick. 30 fps is smooth without
-    /// being wasteful.
-    private let tickInterval: Double = 1.0 / 30.0
-
-    @State private var countdown = MeetingPromptCountdown()
-    @State private var hovering = false
     @State private var expanded = false
-    @State private var dismissed = false
-    /// Monotonic anchor used to track elapsed time accurately even when
-    /// the system briefly throttles SwiftUI's timer callbacks.
-    @State private var lastTick = ContinuousClock.now
 
-    private let timer = Timer.publish(every: 1.0 / 30.0, on: .main, in: .common).autoconnect()
+    private var app: MeetingDetector.App { card.prompt.app }
+    private var kind: MeetingPrompt.Kind { card.prompt.kind }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -545,17 +530,8 @@ private struct MeetingPromptView: View {
         )
         .shadow(color: .black.opacity(0.18), radius: 14, y: 4)
         .frame(width: 360)
-        .onHover { hovering = $0 }
-        .onReceive(timer) { _ in tick() }
-        .fixedSize(horizontal: false, vertical: true)
-        .background(GeometryReader { proxy in
-            Color.clear.preference(key: MeetingPromptHeight.self, value: proxy.size.height)
-        })
-        .onPreferenceChange(MeetingPromptHeight.self, perform: onHeightChange)
-        .onAppear { lastTick = .now }
-        .onDisappear { dismissed = true; countdown.cancel() }
-        // Keep identifiers on individual controls; a SwiftUI container
-        // identifier propagates to children and masks their identifiers.
+        .onHover { card.hovering = $0 }
+        // No identifier here: it would replace those of the controls inside.
     }
 
     /// Accessibility-identifier prefix, distinct per kind so UI tests can
@@ -567,26 +543,20 @@ private struct MeetingPromptView: View {
         }
     }
 
-    private var titleText: String {
+    var titleText: String {
         switch kind {
         case .start: return "\(app.displayName) meeting detected"
         case .stop:  return "\(app.displayName) meeting ended"
         }
     }
 
-    private var subtitleText: String {
-        if isPaused {
-            return autoAct ? "Countdown paused — leave the prompt to continue."
-                : "Prompt stays open while you interact."
+    var subtitleText: String {
+        if card.prompt.automatic {
+            let action = kind == .start ? "Starting" : "Stopping"
+            let seconds = Int(card.remaining.rounded(.up))
+            return "\(action) recording in \(seconds)…\(card.isPaused ? " (paused)" : "")"
         }
-        if startUnavailable { return "Recording has not started. Mila is busy; try Start transcribing when ready." }
-        if autoAct {
-            let remaining = max(0, Int(ceil(autoDismissSeconds - countdown.elapsed)))
-            switch kind {
-            case .start: return "Starting recording in \(remaining)…"
-            case .stop:  return "Stopping recording in \(remaining)…"
-            }
-        }
+        if card.prompt.startFailed { return "Recording didn't start. You can try again." }
         switch kind {
         case .start: return "Want Mila to transcribe this call?"
         case .stop:  return "Stop recording now?"
@@ -595,15 +565,14 @@ private struct MeetingPromptView: View {
 
     private var primaryButtonText: String {
         switch kind {
-        case .start: return "Start transcribing"
-        case .stop:  return "Stop recording"
+        case .start: return card.prompt.automatic ? "Start now" : "Start transcribing"
+        case .stop:  return card.prompt.automatic ? "Stop now" : "Stop recording"
         }
     }
 
     private var dismissButtonText: String {
-        if autoAct { return kind == .start ? "Cancel start" : "Keep recording" }
         switch kind {
-        case .start: return "Not now"
+        case .start: return card.prompt.automatic ? "Cancel" : "Not now"
         case .stop:  return "Keep recording"
         }
     }
@@ -637,32 +606,43 @@ private struct MeetingPromptView: View {
                     Text(titleText)
                         .font(.callout.weight(.semibold))
                     Spacer()
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            expanded.toggle()
+                    // Its one item turns the app off, which a profile can forbid.
+                    if card.canChangeMode {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                expanded.toggle()
+                            }
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.caption.weight(.semibold))
+                                .rotationEffect(.degrees(expanded ? 180 : 0))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
                         }
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.caption.weight(.semibold))
-                            .rotationEffect(.degrees(expanded ? 180 : 0))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 22, height: 22)
-                            .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .help("More options")
+                        .accessibilityLabel("More options")
+                        .accessibilityIdentifier("\(identifierPrefix).chevron")
                     }
-                    .buttonStyle(.plain)
-                    .help("More options")
-                    .accessibilityLabel("More meeting recording options")
-                    .accessibilityIdentifier("\(identifierPrefix).chevron")
                 }
 
                 Text(subtitleText)
-                    .accessibilityIdentifier("\(identifierPrefix).countdown")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
+                if card.offersRecordNextTime {
+                    Toggle("Record next time by default", isOn: $card.recordNextTime)
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .help(recordNextTimeHelp)
+                        .accessibilityIdentifier("\(identifierPrefix).recordNextTime")
+                        .padding(.top, 2)
+                }
+
                 HStack(spacing: 8) {
-                    Button(action: triggerPrimary) {
+                    Button(action: onPrimary) {
                         Text(primaryButtonText)
                             .font(.callout.weight(.medium))
                     }
@@ -670,40 +650,31 @@ private struct MeetingPromptView: View {
                     .controlSize(.small)
                     .accessibilityIdentifier("\(identifierPrefix).primary")
 
-                    Button(action: triggerDismiss) {
+                    Button(action: onDismiss) {
                         Text(dismissButtonText)
                             .font(.callout)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .accessibilityIdentifier("\(identifierPrefix).dismiss")
                     .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("\(identifierPrefix).dismiss")
                 }
                 .padding(.top, 4)
             }
         }
     }
 
+    /// What ticking the box means, before the user agrees to it.
+    var recordNextTimeHelp: String {
+        var text = "Mila will start recording your next \(app.displayName) meeting by itself, "
+            + "after a \(Int(MeetingPromptCard.countdownSeconds))-second countdown you can cancel."
+        if app.isBrowserHosted { text += " This includes other calls in your browser." }
+        return text + " To change it back, go to Settings → Meetings."
+    }
+
     private var expandedActions: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let onEnableAuto, kind == .start, !autoAct {
-                Button {
-                    guard !dismissed else { return }
-                    dismissed = true
-                    onEnableAuto()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "play.circle")
-                            .font(.caption)
-                        Text("Enable automatic start and stop for \(app.displayName)")
-                            .font(.callout)
-                    }
-                    .foregroundStyle(.primary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("\(identifierPrefix).enableAuto")
-            }
-            Button(action: triggerSilence) {
+            Button(action: onSilenceApp) {
                 HStack(spacing: 6) {
                     Image(systemName: "bell.slash")
                         .font(.caption)
@@ -727,9 +698,9 @@ private struct MeetingPromptView: View {
                 Rectangle()
                     .fill(Color.primary.opacity(0.08))
                 Rectangle()
-                    .fill(isPaused ? Color.secondary : Color.accentColor)
+                    .fill(card.isPaused ? Color.secondary : Color.accentColor)
                     .frame(width: geo.size.width * CGFloat(progressFraction))
-                    .animation(.linear(duration: tickInterval), value: progressFraction)
+                    .animation(.linear(duration: 1.0 / 30.0), value: progressFraction)
             }
         }
         .frame(height: 3)
@@ -739,49 +710,6 @@ private struct MeetingPromptView: View {
     }
 
     private var progressFraction: Double {
-        let remaining = max(0, autoDismissSeconds - countdown.elapsed)
-        return max(0, min(1, remaining / autoDismissSeconds))
-    }
-
-    private var isPaused: Bool { hovering || expanded || interaction.keyboardActive }
-
-    private func tick() {
-        guard !dismissed else { return }
-        let now = ContinuousClock.now
-        let duration = lastTick.duration(to: now).components
-        lastTick = now
-        let dt = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
-        switch countdown.advance(by: dt, paused: isPaused, automatic: autoAct) {
-        case .waiting: break
-        case .primary: triggerPrimary()
-        case .dismiss: triggerTimeout()
-        }
-    }
-
-    private func triggerPrimary() {
-        guard !dismissed else { return }
-        dismissed = true
-        onPrimary()
-    }
-
-    /// The timer's own dismissal — distinct from a user clicking the dismiss
-    /// button, so the coordinator does not record a declined generation for a
-    /// prompt the user never touched.
-    private func triggerTimeout() {
-        guard !dismissed else { return }
-        dismissed = true
-        (onTimeout ?? onDismiss)()
-    }
-
-    private func triggerDismiss() {
-        guard !dismissed else { return }
-        dismissed = true
-        onDismiss()
-    }
-
-    private func triggerSilence() {
-        guard !dismissed else { return }
-        dismissed = true
-        onSilenceApp()
+        card.remaining / MeetingPromptCard.countdownSeconds
     }
 }

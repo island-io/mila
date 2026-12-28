@@ -178,6 +178,12 @@ struct ManagedSettings: Equatable, Sendable {
     /// as unmanaged would show an editable control whose edits never stick.
     /// The setting keeps the value it already had; writes are refused.
     var lockedWithoutValue: Set<ManagedField> = []
+    /// A profile forces one of the keys Mila stores the per-app meeting modes
+    /// under (`MeetingDetectionSettings.appModeKeys`). There is no `.milaconfig`
+    /// field for these, so this is not a `ManagedField` and no value is taken
+    /// from it — but a forced key overrides whatever the user saves, so the
+    /// modes have to be locked rather than look editable.
+    var meetingAppModesLocked = false
 
     /// Nothing managed — the default for every settings object, so tests and
     /// previews behave exactly as before unless they opt in.
@@ -302,6 +308,8 @@ extension ManagedSettings {
                 settings.lockedWithoutValue.insert(field)
             }
         }
+        settings.meetingAppModesLocked = MeetingDetectionSettings.appModeKeys
+            .contains { source.forcedValue(forKey: $0) != nil }
         return (settings, ignored)
     }
 
@@ -370,9 +378,11 @@ extension ManagedSettings {
     static func loadFromSystem() -> ManagedSettings {
         let managed = ManagedSettings(source: SystemManagedPreferences())
         if !managed.isEmpty {
+            var names = managed.managedFields.map(\.rawValue)
+            if managed.meetingAppModesLocked { names.append("per-app meeting modes") }
             log.log("""
                 managed by configuration profile: \
-                \(managed.managedFields.map(\.rawValue).joined(separator: ", "), privacy: .public)
+                \(names.joined(separator: ", "), privacy: .public)
                 """)
         }
         return managed
