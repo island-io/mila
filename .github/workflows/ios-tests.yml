@@ -92,6 +92,10 @@ jobs:
           # so a delivery regression cannot hide behind a green job.
           MILA_APP_CHURN_E2E: "1"
           TEST_RUNNER_MILA_APP_CHURN_E2E: "1"
+          # Opts in the tests that open a real menu (SummaryContextMenuTests).
+          # CI-only: on a developer's Mac the menu would take over the mouse.
+          MILA_MENU_E2E: "1"
+          TEST_RUNNER_MILA_MENU_E2E: "1"
         run: |
           set -o pipefail
           # `-retry-tests-on-failure -test-iterations 3`: the subprocess-spawning
@@ -152,6 +156,15 @@ jobs:
             *"' passed"*) ;;
             *) echo "::error::AppSceneChurnTests did not pass (skipped or missing) — is MILA_APP_CHURN_E2E reaching the test host?"; exit 1 ;;
           esac
+
+      # Same reason as above: a skipped test leaves the job green.
+      - name: Verify the context-menu tests ran
+        run: |
+          if grep -E "^Test Case '-\[MilaTests\.SummaryContextMenuTests .*\]' skipped" build/unit-tests.log; then
+            echo "::error::SummaryContextMenuTests skipped a test — is MILA_MENU_E2E reaching the test host?"
+            exit 1
+          fi
+          grep -qE "^Test Case '-\[MilaTests\.SummaryContextMenuTests .*\]' passed" build/unit-tests.log
 
       # Issue #208: with `-retry-tests-on-failure`, a green job can sit on top
       # of a pile of failed executions — one run logged

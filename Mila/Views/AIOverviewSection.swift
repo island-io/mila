@@ -41,8 +41,8 @@ struct AIOverviewSection: View {
     /// header buttons are shown. The rename sheet keeps them (default
     /// `true`); the detail view hides them — it consolidates copy into
     /// two location-based buttons (Summary+Action-items up top, the
-    /// transcript copy in the transcript area). The blocks' right-click
-    /// copy entries stay in both places either way.
+    /// transcript copy in the transcript area). The block's native
+    /// right-click "Copy" stays in both places either way.
     var showsBlockCopyButtons: Bool = true
     /// Per-recording summary language, for the "Summary language" submenu
     /// next to "Regenerate summary". The submenu is shown only when
@@ -146,9 +146,7 @@ struct AIOverviewSection: View {
             }
             // Selectable + right-clickable so users can grab the summary
             // into another doc / chat. `textSelection(.enabled)` gives
-            // drag-select; the context menu (`selectableTextContextMenu`,
-            // because a plain `.contextMenu` loses to the text's own menu)
-            // mirrors the macOS-native
+            // drag-select; the context menu mirrors the macOS-native
             // "Copy" affordance plus a labelled "Copy summary" option,
             // and — when the caller wired it — a "Regenerate summary"
             // entry that re-runs the LLM against the current transcript.
@@ -166,7 +164,7 @@ struct AIOverviewSection: View {
                     .multilineTextAlignment(.leading)
                     .environment(\.layoutDirection, sectionIsRTL ? .rightToLeft : .leftToRight)
                     .textSelection(.enabled)
-                    .selectableTextContextMenu {
+                    .contextMenu {
                         Button("Copy summary") {
                             AIOverviewSection.copyToPasteboard(text)
                         }
@@ -242,8 +240,8 @@ struct AIOverviewSection: View {
                 .multilineTextAlignment(.leading)
                 .textSelection(.enabled)
                 .environment(\.layoutDirection, sectionIsRTL ? .rightToLeft : .leftToRight)
-                .selectableTextContextMenu {
-                    Button("Copy action items") {
+                .contextMenu {
+                    Button("Copy") {
                         AIOverviewSection.copyToPasteboard(Self.actionItemsText(items))
                     }
                 }
