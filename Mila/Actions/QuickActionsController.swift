@@ -1972,7 +1972,8 @@ final class QuickActionsController: ObservableObject {
                             self.finalizeTail(for: repaired,
                                               liveTranscriptIsAuthoritative: liveTranscriptIsAuthoritative,
                                               liveDiarizerTimedOut: liveDiarizerTimedOut,
-                                              speakersWereCorrected: repaired.segments != recording.segments)
+                                              speakersWereCorrected: !Self.speakersAreUntouched(
+                                                in: repaired.segments, since: recording.segments))
                             return
                         }
                     }
@@ -2212,6 +2213,13 @@ final class QuickActionsController: ObservableObject {
                 // and the m4a transcode below, neither of which touches the
                 // transcript's speakers. (Issue #211.)
                 self.transcription.endSpeakerFinalization(id)
+                // From here on the text goes to an LLM and to Obsidian: not
+                // when the recording was moved to Recently Deleted during the
+                // pass.
+                if self.store.recordings.first(where: { $0.id == id })?.isTrashed == true {
+                    await self.store.compressRecordingAudio(id: id)
+                    return
+                }
                 // Mark this fresh completion pending for Obsidian export (if
                 // enabled) BEFORE kicking the summarizer, since a skip fires
                 // the completion hook synchronously.
@@ -2250,7 +2258,7 @@ final class QuickActionsController: ObservableObject {
         }
     }
 
-    /// Whether every line that was there before the speaker pass is as it was.
+    /// Whether every line that was there `before` is as it was.
     /// "Retry missing parts" can have added some, still without a speaker.
     private static func speakersAreUntouched(in current: [TranscriptSegment],
                                              since before: [TranscriptSegment]) -> Bool {

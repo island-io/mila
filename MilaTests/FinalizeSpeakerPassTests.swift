@@ -262,6 +262,39 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", nil, "SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
     }
 
+    /// Turns the summary on, with an LLM that answers "summary".
+    private func summarizeEveryRecording() throws -> RecordingSummarizer {
+        let settings = LLMSettings(defaults: UserDefaults(suiteName: "\(Self.suite).llm")!)
+        settings.tool = .claude
+        let live = try XCTUnwrap(controller.liveAISettings)
+        live.enabled = true
+        let summarizer = RecordingSummarizer(store: store, llmSettings: settings, liveAISettings: live,
+                                             runLLM: { _, _, _, _, _, _, _, _, _, _, _ in "summary" })
+        controller.llmSettings = settings
+        controller.summarizer = summarizer
+        return summarizer
+    }
+
+    /// Nothing in Recently Deleted goes to an LLM, including one deleted while
+    /// the pass was running.
+    func test_a_recording_moved_to_the_trash_during_the_pass_is_not_summarized() async throws {
+        let recording = try addRecording()
+        let summarizer = try summarizeEveryRecording()
+        controller.speakerPassForTesting = { [self] in
+            store.softDelete($0)
+            return labelled($0, ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
+        }
+
+        controller.finalizeTail(for: recording, liveTranscriptIsAuthoritative: true, liveDiarizerTimedOut: true)
+        await controller.awaitFinalizeTails()
+
+        XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"], "ready for a restore")
+        await summarizer.awaitInFlight(recording.id)
+        let row = try XCTUnwrap(store.recordings.first { $0.id == recording.id })
+        XCTAssertNil(row.summary)
+        XCTAssertEqual(row.audioFileName, "call.m4a", "compressed all the same")
+    }
+
     func test_a_name_given_during_a_pass_that_fails_stays_in_the_subtitles() async throws {
         let recording = try addRecording()
         controller.speakerPassForTesting = { [self] in
@@ -294,6 +327,27 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         }
         XCTAssertFalse(transcription.isAwaitingSpeakerFinalization(recording.id), "timed out")
         XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", "SPEAKER_01", "SPEAKER_00"])
+    }
+
+    /// A line added by "Retry missing parts" is no correction, so the ordinary
+    /// pass still joins the speakers.
+    func test_a_line_added_while_the_drive_is_away_does_not_cancel_the_ordinary_pass() async throws {
+        let recording = try addRecording((0..<4).map { ("SPEAKER_0\($0)", 2) })
+        controller.speakerPassForTesting = { [self] in
+            labelled($0, ["SPEAKER_00", "SPEAKER_00", "SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
+        }
+
+        controller.finalizeTailWhenAudioIsBack(for: recording, liveTranscriptIsAuthoritative: true,
+                                               driveWasGone: true)
+        var row = recording
+        row.segments.insert(TranscriptSegment(start: 1.9, end: 2, text: "recovered"), at: 1)
+        store.update(row)
+
+        try await waitUntil("the pass is done") { [self] in
+            !transcription.isAwaitingSpeakerFinalization(recording.id)
+        }
+        XCTAssertEqual(speakers(recording.id),
+                       ["SPEAKER_00", "SPEAKER_00", "SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
     }
 
     // MARK: - Names
@@ -560,19 +614,6 @@ final class FinalizeSpeakerPassTests: XCTestCase {
     }
 
     // MARK: - Quitting during the pass
-
-    /// Turns the summary on, with an LLM that answers "summary".
-    private func summarizeEveryRecording() throws -> RecordingSummarizer {
-        let settings = LLMSettings(defaults: UserDefaults(suiteName: "\(Self.suite).llm")!)
-        settings.tool = .claude
-        let live = try XCTUnwrap(controller.liveAISettings)
-        live.enabled = true
-        let summarizer = RecordingSummarizer(store: store, llmSettings: settings, liveAISettings: live,
-                                             runLLM: { _, _, _, _, _, _, _, _, _, _, _ in "summary" })
-        controller.llmSettings = settings
-        controller.summarizer = summarizer
-        return summarizer
-    }
 
     /// The missing labels are not made up for: transcribing the recording again
     /// adds them. Everything else is as after quitting at any other time.
