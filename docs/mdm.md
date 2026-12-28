@@ -173,8 +173,8 @@ just the keys:
 - In **Settings**, each managed control is disabled and captioned **Managed by
   your organization** (Models → backend, endpoint, model, English model, API
   key; AI Features → Live AI and its model; Speakers → diarization; Meetings →
-  Detect meetings). A managed recording language disables the toolbar's
-  language picker.
+  Detect meetings). A managed recording language disables the language
+  menus in the toolbar and in the meeting prompt.
 - Opening a `.milaconfig` still works for everything that isn't managed; the
   confirmation sheet lists the managed fields it will leave alone.
 - Profile changes take effect the **next time Mila launches**. Quit and reopen

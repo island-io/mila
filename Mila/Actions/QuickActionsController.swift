@@ -852,15 +852,20 @@ final class QuickActionsController: ObservableObject {
     /// microphone; one cancelled later is taken down before it is published
     /// as a recording. Either way there is no recording, no file and no error.
     ///
+    /// `language` is asked when capture is up, which can be seconds later: what
+    /// it returns becomes the current language then, and nil leaves that alone.
+    ///
     /// `automatic`: the countdown started it, not a click. Returns the file
     /// being recorded, or nil when nothing was started.
-    func startMeetingRecording(cancellation: CaptureStartCancellation, automatic: Bool) async -> URL? {
+    func startMeetingRecording(language: () -> RecordingLanguage? = { nil },
+                               cancellation: CaptureStartCancellation, automatic: Bool) async -> URL? {
         guard canStartMeetingRecording, !cancellation.isCancelled else { return nil }
-        await startRecording(withSystemAudio: true, cancellation: cancellation, automatic: automatic)
+        await startRecording(withSystemAudio: true, language: language, cancellation: cancellation,
+                             automatic: automatic)
         return isRecording ? session.fileURL : nil
     }
 
-    private func startRecording(withSystemAudio: Bool,
+    private func startRecording(withSystemAudio: Bool, language: () -> RecordingLanguage? = { nil },
                                 cancellation: CaptureStartCancellation = CaptureStartCancellation(),
                                 automatic: Bool = false) async {
         // Controller-side counterpart to HomeView's
@@ -911,7 +916,10 @@ final class QuickActionsController: ObservableObject {
         prepareLivePipeline(startingLiveAISession: true)
         do {
             try await session.start(source: source, outputURL: url,
-                                    cancellation: startCancellation)
+                                    cancellation: startCancellation) {
+                // The live transcription reads it when it sees `.recording`.
+                if let language = language(), startCancellation?.isCancelled != true { languageSettings.current = language }
+            }
             // Sleep or lock arrived during the bring-up, too late for the
             // `startCancellation` check before capture opened: capture is up
             // now and the user is gone, so take it down again rather than
