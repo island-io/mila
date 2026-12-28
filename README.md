@@ -26,7 +26,8 @@ running through `whisper.cpp` (GPU via Metal).
   entry also covers voice and video messages. Before macOS 14.4 Mila can't tell
   reliably when a call ends, so Auto only asks there.
   The prompt also has the recording language. A change there counts once the
-  recording starts, and stays for the next recordings.
+  prompt starts the recording, and stays for the next recordings. The Record
+  button and its shortcuts use the language of the main window.
 - **Keep recording from the menu bar** — closing the main window (X) hides it
   rather than stopping Mila. The Mila icon in the menu bar shows the current
   state (Recording, Recording Paused, Processing, and so on), and offers

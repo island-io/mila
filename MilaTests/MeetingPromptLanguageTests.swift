@@ -638,12 +638,15 @@ final class MeetingPromptLanguageTranscriptionTests: XCTestCase {
     /// `live`: whether the call is transcribed while it is recorded. If not, it
     /// all happens after Stop. Returns the saved recording.
     private func recordEnglishCall(live: Bool,
-                                   configureRemote: ((RemoteTranscriptionSettings) -> Void)? = nil) async throws -> Recording {
+                                   configureRemote: ((RemoteTranscriptionSettings) -> Void)? = nil,
+                                   duringCall: ((RecordingSession, LiveTranscriber) async throws -> Void)? = nil)
+        async throws -> Recording {
         let (controller, service) = makeController(configureRemote: configureRemote)
         let session = controller.session, language = controller.languageSettings
 
         // What `MilaApp.wireLiveAIPipeline` does the moment capture is up.
         let transcriber = LiveTranscriber(transcription: service)
+        transcriber.useVAD = true
         controller.liveTranscriber = transcriber
         let wiring = session.$state.filter { $0 == .recording }.sink { _ in
             guard live else { return }
@@ -657,19 +660,20 @@ final class MeetingPromptLanguageTranscriptionTests: XCTestCase {
         let recording = await waitUntil { controller.isRecording }
         XCTAssertTrue(recording)
 
-        await session.consumeMic(try twoSecondsOfSound())
+        await session.consumeMic(try twoSeconds(of: 0.3))
+        try await duringCall?(session, transcriber)
         await controller.stopRecording()
         await controller.awaitFinalizeTails()
         await service.waitForIdle()
         return try XCTUnwrap(store.recordings.first)
     }
 
-    private func twoSecondsOfSound() throws -> AVAudioPCMBuffer {
+    private func twoSeconds(of volume: Float) throws -> AVAudioPCMBuffer {
         let format = WhisperAudioFormat.pcmFloat32
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 32_000))
         buffer.frameLength = 32_000
         let samples = try XCTUnwrap(buffer.floatChannelData?[0])
-        for i in 0..<32_000 { samples[i] = 0.3 * Float(sin(2 * Double.pi * 440 * Double(i) / 16_000)) }
+        for i in 0..<32_000 { samples[i] = volume * Float(sin(2 * Double.pi * 440 * Double(i) / 16_000)) }
         return buffer
     }
 
@@ -737,6 +741,29 @@ final class MeetingPromptLanguageTranscriptionTests: XCTestCase {
             XCTAssertEqual(model, models.url(for: .openaiTurbo), "live: \(live)")
             XCTAssertEqual(recording.language, "en")
             XCTAssertEqual(recording.status, .completed)
+        }
+    }
+
+    /// The model for the picked language is only loaded once the call is being
+    /// recorded, which can take seconds. The live transcript then comes later,
+    /// with everything that was said meanwhile.
+    func test_what_is_said_while_that_languages_model_loads_is_not_lost() async throws {
+        try TestSupport.installFakeModel(into: models, model: .openaiTurbo)
+        try TestSupport.installFakeModel(into: models, model: .ivritLarge)
+        await local.closeLoadGate()
+        _ = try await recordEnglishCall(live: true) { session, transcriber in
+            await session.consumeMic(try self.twoSeconds(of: 0))
+            await session.consumeMic(try self.twoSeconds(of: 0.3))
+            await session.consumeMic(try self.twoSeconds(of: 0))
+            try await Task.sleep(nanoseconds: 200_000_000)
+            let loads = await self.local.loadRequestCount
+            XCTAssertEqual(loads, 1)
+            XCTAssertEqual(transcriber.segments.count, 0, "the model is still loading")
+            await self.local.openLoadGate()
+            let caughtUp = await self.waitUntil { transcriber.segments.count == 2 }
+            XCTAssertTrue(caughtUp, "\(transcriber.segments)")
+            let languages = await self.local.transcribeCalls.map(\.language)
+            XCTAssertEqual(languages, ["en", "en"])
         }
     }
 
