@@ -1,0 +1,21 @@
+# TEMPORARY, removed again before review: prints how selectable text behaves
+# on the macOS versions we can't try locally (#488).
+name: Probe text selection
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 .github/probe/*.swift -o /tmp/probe
+          /tmp/probe & P=$!; sleep 40; kill $P 2>/dev/null || true; wait $P || true
