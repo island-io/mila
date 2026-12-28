@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import os
 
@@ -20,13 +21,43 @@ final class CaptureStartCancellation: Sendable {
     /// Thrown by the bring-up in place of opening capture.
     struct Cancelled: Error, Equatable {}
 
-    private let flag = OSAllocatedUnfairLock(initialState: false)
+    private enum State { case open, cancelled, screenLocked }
+    private let state = OSAllocatedUnfairLock(initialState: State.open)
+    private let screenIsLocked: (@Sendable () -> Bool)?
 
-    init() {}
+    /// `screenIsLocked`, when given, is asked at every check and trips the
+    /// token. A meeting start passes it: nobody clicked Record just now, so it
+    /// can't wait for macOS to deliver the lock notification.
+    init(screenIsLocked: (@Sendable () -> Bool)? = nil) {
+        self.screenIsLocked = screenIsLocked
+    }
 
-    var isCancelled: Bool { flag.withLock { $0 } }
+    var isCancelled: Bool {
+        if state.withLock({ $0 != .open }) { return true }
+        // Asked outside the lock, so `cancel()` never waits for the answer.
+        guard let screenIsLocked, screenIsLocked() else { return false }
+        state.withLock { if $0 == .open { $0 = .screenLocked } }
+        return true
+    }
 
-    func cancel() { flag.withLock { $0 = true } }
+    /// The token tripped itself because the screen was locked. Nobody called
+    /// `cancel()` before that.
+    var foundScreenLocked: Bool { state.withLock { $0 == .screenLocked } }
+
+    /// Whether the screen is locked right now, or shows another user's session.
+    /// With no login session to ask, the answer is yes: nobody is there to be
+    /// recorded.
+    static func currentScreenIsLocked() -> Bool {
+        screenIsLocked(session: CGSessionCopyCurrentDictionary() as? [String: Any])
+    }
+
+    static func screenIsLocked(session: [String: Any]?) -> Bool {
+        guard let session else { return true }
+        return session["CGSSessionScreenIsLocked"] as? Bool == true
+            || session[kCGSessionOnConsoleKey as String] as? Bool == false
+    }
+
+    func cancel() { state.withLock { if $0 == .open { $0 = .cancelled } } }
 
     func throwIfCancelled() throws {
         if isCancelled { throw Cancelled() }

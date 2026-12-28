@@ -158,10 +158,16 @@ final class QuickActionsController: ObservableObject {
     /// The token the start in flight hands to `session.start`, tripped by
     /// `abandonStartingRecording` alongside `pendingStartAbandonReason` so the
     /// bring-up stops short of opening capture — the microphone and its
-    /// orange indicator never come on for an abandoned start (#328). Minted
-    /// fresh by `beginStarting` and dropped by `endStartingWithoutRecording`,
-    /// so one start's cancel can never reach the next.
+    /// orange indicator never come on for an abandoned start (#328). Fresh for
+    /// every start and dropped by `endStartingWithoutRecording`, so one
+    /// start's cancel can never reach the next. A meeting start brings its
+    /// own, which its caller can trip too (`startMeetingRecording`).
     private var startCancellation: CaptureStartCancellation?
+
+    /// Whether the latest start followed a click. When Auto started it, nobody
+    /// did anything in Mila just now, and an alert about it must not take the
+    /// keyboard from the app the user is in (`MilaAppDelegate.blockingUIState`).
+    private(set) var startFollowsClick = true
 
     /// Silence-watch tunables — exposed on the type so tests can override
     /// (we don't want the test suite to sleep for 10 seconds).
@@ -816,7 +822,31 @@ final class QuickActionsController: ObservableObject {
         isPreparingModel && nextRecordingRunsLivePipeline
     }
 
-    private func startRecording(withSystemAudio: Bool) async {
+    /// Whether `startMeetingRecording` would be accepted right now.
+    var canStartMeetingRecording: Bool {
+        activeJob == .none && !isStoppingRecording && !modelPreparationBlocksRecordStart
+    }
+
+    /// Record a detected meeting: the microphone plus system audio. Unlike
+    /// `toggleRecord` this never stops a recording that is already running.
+    ///
+    /// The caller keeps `cancellation` and trips it when the user no longer
+    /// wants this start (they turned Auto off, the meeting ended). It reaches
+    /// the bring-up itself, so a start cancelled in time never opens the
+    /// microphone; one cancelled later is taken down before it is published
+    /// as a recording. Either way there is no recording, no file and no error.
+    ///
+    /// `automatic`: the countdown started it, not a click. Returns the file
+    /// being recorded, or nil when nothing was started.
+    func startMeetingRecording(cancellation: CaptureStartCancellation, automatic: Bool) async -> URL? {
+        guard canStartMeetingRecording, !cancellation.isCancelled else { return nil }
+        await startRecording(withSystemAudio: true, cancellation: cancellation, automatic: automatic)
+        return isRecording ? session.fileURL : nil
+    }
+
+    private func startRecording(withSystemAudio: Bool,
+                                cancellation: CaptureStartCancellation = CaptureStartCancellation(),
+                                automatic: Bool = false) async {
         // Controller-side counterpart to HomeView's
         // `.disabled(... transcription.isPreparingModel)`. The button
         // greys out during the first-time Neural Engine compile, but
@@ -840,7 +870,7 @@ final class QuickActionsController: ObservableObject {
         // From here on the click is accepted: publish `.starting` BEFORE the
         // first `await`, so the button flips the instant the user lets go of
         // it rather than whenever CoreAudio gets round to finishing (#293).
-        guard beginStarting(source: source) else { return }
+        guard beginStarting(source: source, cancellation: cancellation, automatic: automatic) else { return }
         // Every exit below that is not the success path must take `.starting`
         // back to `.none`, or the Record button and ⌘N stay on "Starting…"
         // for good. `endStartingWithoutRecording` is a no-op once `activeJob`
@@ -924,13 +954,16 @@ final class QuickActionsController: ObservableObject {
     /// `source` is what this start is about to bring up; it rides on the
     /// published state so the UI can describe the wait (see
     /// `ActiveJob.starting`).
-    private func beginStarting(source: RecordingSource) -> Bool {
+    private func beginStarting(source: RecordingSource,
+                               cancellation: CaptureStartCancellation = CaptureStartCancellation(),
+                               automatic: Bool = false) -> Bool {
         guard activeJob == .none else {
             quickActionsLog.log("record start ignored — another job already owns activeJob")
             return false
         }
         pendingStartAbandonReason = nil
-        startCancellation = CaptureStartCancellation()
+        startCancellation = cancellation
+        startFollowsClick = !automatic
         // Provisional live decision for the recording being started.
         // `prepareLivePipeline` takes the real snapshot after the permission
         // check, which can wait on a system prompt; until then
@@ -967,10 +1000,11 @@ final class QuickActionsController: ObservableObject {
 
     /// The check every start path runs when it regains control after an
     /// `await`: did sleep or lock abandon this start in the meantime
-    /// (`abandonStartingRecording`)? If not, nothing happens and this returns
-    /// false. If so, whatever capture came up is torn down, the WAV the
-    /// session opened is deleted, the user is told why nothing is recording,
-    /// and the caller exits through its `defer`.
+    /// (`abandonStartingRecording`), or did the caller of a meeting start
+    /// cancel it? If not, nothing happens and this returns false. If so,
+    /// whatever capture came up is torn down, the WAV the session opened is
+    /// deleted, a user who clicked is told why nothing is recording — unless
+    /// they cancelled it themselves — and the caller exits through its `defer`.
     ///
     /// The WAV is deleted because nothing was recorded, yet it is not
     /// guaranteed to be empty: `RecordingSession.start` has the mic stream
@@ -981,7 +1015,10 @@ final class QuickActionsController: ObservableObject {
     /// session is still `.idle` (the bring-up threw, or never began), so the
     /// same call serves every point this is checked from.
     private func abandonStartIfRequested(discarding outputURL: URL?) async -> Bool {
-        guard let reason = pendingStartAbandonReason else { return false }
+        guard pendingStartAbandonReason != nil || startCancellation?.isCancelled == true else { return false }
+        // The token can see the lock before the notification for it arrives.
+        let foundLock = startCancellation?.foundScreenLocked == true
+        let reason = pendingStartAbandonReason ?? (foundLock ? .screenLock : nil)
         pendingStartAbandonReason = nil
         await session.cancelAll()
         // A bring-up that succeeded had already published `.recording`, so
@@ -998,6 +1035,11 @@ final class QuickActionsController: ObservableObject {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
         if let outputURL { try? FileManager.default.removeItem(at: outputURL) }
+        // Nobody waits for an automatic start. The meeting prompt asks again.
+        guard let reason, startFollowsClick else {
+            quickActionsLog.log("meeting record start taken back while capture was being set up")
+            return true
+        }
         let cause: String
         switch reason {
         case .systemSleep: cause = "the Mac went to sleep"
@@ -1164,7 +1206,8 @@ final class QuickActionsController: ObservableObject {
 
     // MARK: - Stop & finalize any active recording
 
-    func stopRecording() async {
+    /// `automatic`: a meeting's countdown ran out, nobody clicked.
+    func stopRecording(automatic: Bool = false) async {
         // Nothing to stop yet: capture is still being brought up, and
         // `session.state` is still `.idle` while that runs. Letting this
         // through would be worse than a no-op — `session.stop()` returns the
@@ -1513,7 +1556,8 @@ final class QuickActionsController: ObservableObject {
             )
         }
         if sleepReason == nil {
-            postRecording.present(recording, titleWasUserProvided: titleWasUserProvided)
+            postRecording.present(recording, titleWasUserProvided: titleWasUserProvided,
+                                  userIsActing: !automatic)
         }
 
         // A recording that never had the live pipeline has nothing to drain,

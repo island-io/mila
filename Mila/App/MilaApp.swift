@@ -999,6 +999,7 @@ struct MilaApp: App {
         appDelegate.transcription = svc
         appDelegate.session = session
         appDelegate.dictation = dictationController
+        appDelegate.meetingPrompt = promptCoordinator
         appDelegate.modelManager = mgr
         appDelegate.actions = actions
 
@@ -1380,13 +1381,12 @@ struct MilaApp: App {
         appDelegate.startWindowChromeObserversIfNeeded()
     }
 
-    /// Start the meeting-detection background poll + bind it to the
-    /// user's enabled toggle. Called once from the main `WindowGroup`
+    /// Start watching for meetings, as far as the user's settings allow.
+    /// Called from the main `WindowGroup`
     /// `.task` so the work is tied to the app's lifetime rather than
     /// to any single view.
     private func startMeetingDetectionIfNeeded() {
         meetingPrompt.start()
-        meetingPrompt.bindEnabledChanges()
     }
 
     /// CI/UI-test seam for the end-of-meeting STOP prompt. With
@@ -1394,7 +1394,7 @@ struct MilaApp: App {
     /// recording (no AVAudioEngine / no real Zoom) and then fire the
     /// detector's `meetingEnded` subject for Zoom, exercising the exact
     /// production path: `MeetingPromptCoordinator.handleMeetingEnd` →
-    /// `showStopPanel`. The UI test then asserts the stop prompt
+    /// `showPanel`. The UI test then asserts the stop prompt
     /// (`meetingStopPrompt.*`) appears. Mirrors the
     /// `--ui-test-inject-fixture-wav=` injection style used elsewhere.
     @MainActor
@@ -2645,6 +2645,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     weak var transcription: TranscriptionService?
     weak var session: RecordingSession?
     weak var dictation: DictationController?
+    weak var meetingPrompt: MeetingPromptCoordinator?
     weak var modelManager: ModelManager?
     weak var actions: QuickActionsController?
     weak var configImporter: MilaConfigImporter?
@@ -2900,8 +2901,11 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// sets it mid-recording with no user action, typically while the user
     /// is in a call, so it shows the window without activating Mila. One
     /// raised while a menu Start or Stop is still in flight (a refused
-    /// Start) counts as the user's and takes focus. Everything else here
-    /// follows something the user just did and keeps the activating reveal.
+    /// Start) counts as the user's and takes focus. When Auto records a
+    /// meeting nobody clicked either, so a permission missing at the start
+    /// and the rename sheet after the stop are background alerts too.
+    /// Everything else here follows something the user just did and keeps the
+    /// activating reveal.
     ///
     /// Only UI that waits for the user belongs here. `postRecording`'s
     /// activity banner is left out even when it is an error: `postStatus`
@@ -2922,11 +2926,12 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                                 shareImporter: RecordingShareImporter,
                                 configImporter: MilaConfigImporter,
                                 store: RecordingStore) -> MenuBarBlockingState {
-        let userPrompt = actions.microphonePermissionMissing
+        let permissionMissing = actions.microphonePermissionMissing
             || actions.screenRecordingPermissionMissing
+        let userPrompt = (permissionMissing && actions.startFollowsClick)
             || actions.sleepInterruption != nil
             || actions.noSoundWarningShown
-            || postRecording.pending != nil
+            || (postRecording.pending != nil && postRecording.pendingFollowsClick)
             || configImporter.pending != nil
             || configImporter.errorMessage != nil
             || shareImporter.pending != nil
@@ -2934,7 +2939,9 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
             || store.trimNotice != nil
             || actions.isAppPickerShown
         return MenuBarBlockingState(userPrompt: userPrompt,
-                                    backgroundAlert: transcription.lastError != nil)
+                                    backgroundAlert: transcription.lastError != nil
+                                        || (permissionMissing && !actions.startFollowsClick)
+                                        || (postRecording.pending != nil && !postRecording.pendingFollowsClick))
     }
 
     /// Subscribe to the events that affect a live recording:
@@ -3261,11 +3268,18 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         await dictationTeardown?.value
     }
 
-    private func gracefulShutdown() async {
-        // Before the first await: from here on a dictation hotkey does
-        // nothing. A dictation started in one of the suspensions below would
-        // come after the dictation cancel, and nothing would stop it.
+    /// From here on nothing starts recording: a dictation hotkey does nothing,
+    /// and a meeting countdown is gone. One that ran out during the suspensions
+    /// in `gracefulShutdown` would come after its cancels, and nothing would
+    /// stop it.
+    func beginShutdown() {
+        meetingPrompt?.stop()
         dictation?.beginShutdown()
+    }
+
+    private func gracefulShutdown() async {
+        // Before the first await.
+        beginShutdown()
         // Stop any active recording / dictation cleanly so AVAudioEngine and
         // SCStream release the user's mic / screen-recording grant.
         await session?.cancelAll()

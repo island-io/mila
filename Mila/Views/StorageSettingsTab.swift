@@ -275,6 +275,12 @@ struct StorageSettingsTab: View {
         applyChosenDirectory(url)
     }
 
+    /// A recording's file is placed when its start begins, before `isRecording`.
+    /// Auto can start one while the folder panel is open.
+    static func recordingUsesFolder(_ actions: QuickActionsController) -> Bool {
+        actions.isRecording || actions.isStartingRecording
+    }
+
     private func applyChosenDirectory(_ url: URL) {
         // Refuse to relocate while a recording is in progress. The
         // in-flight WAV is being written to the OLD
@@ -285,7 +291,7 @@ struct StorageSettingsTab: View {
         // recording whose audio file physically lives at a stale
         // path. Playback and transcription would both fail with the
         // file missing. Bugbot finding on PR #26.
-        if actions.isRecording {
+        if Self.recordingUsesFolder(actions) {
             lastError = "A recording is in progress. Stop the recording before changing the storage location."
             return
         }
@@ -325,7 +331,7 @@ struct StorageSettingsTab: View {
         // resetting also calls `store.relocateRecordings(to:)`, which
         // would orphan an in-flight WAV at the previous custom
         // location.
-        if actions.isRecording {
+        if Self.recordingUsesFolder(actions) {
             lastError = "A recording is in progress. Stop the recording before resetting the storage location."
             return
         }

@@ -227,6 +227,9 @@ final class RecordingSession: ObservableObject {
                     }
                 }
             }
+            // A cancel can arrive while capture is opening, too late for the
+            // checks before it. Never publish that start as a recording.
+            try cancellation?.throwIfCancelled()
         } catch {
             // A partial bring-up must not leak. Without this teardown, a
             // meeting-mode start whose system leg throws (typically Screen

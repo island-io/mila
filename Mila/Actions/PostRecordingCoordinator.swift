@@ -15,6 +15,9 @@ private let postRecordingLog = Logger(subsystem: "io.island.whisper.IslandWhispe
 final class PostRecordingCoordinator: ObservableObject {
     /// The recording the rename sheet is currently bound to, if any.
     @Published var pending: Recording?
+    /// Whether `pending` follows a click. After an automatic stop it doesn't,
+    /// and the sheet must not take the keyboard from the app the user is in.
+    private(set) var pendingFollowsClick = true
 
     /// One-shot status messages from background LLM actions ("Sent to
     /// Claude", "Send to Cursor failed: …"). ContentView renders these as a
@@ -170,9 +173,11 @@ final class PostRecordingCoordinator: ObservableObject {
 
     /// Open the rename sheet for a freshly-added recording. Called by
     /// QuickActionsController right after `store.add(...)`. Idempotent: if
-    /// the sheet is already showing a different recording the new one is
-    /// dropped (we don't queue — concurrent voice memos are rare and a
-    /// stack of sheets is worse UX than just naming the first one).
+    /// the sheet is already showing a different recording the new one gets
+    /// no sheet (we don't queue — concurrent voice memos are rare and a
+    /// stack of sheets is worse UX than just naming the first one). It still
+    /// gets its suggested title: after an automatic stop nobody may be there
+    /// to close the first sheet before the next call is over.
     ///
     /// `titleWasUserProvided` reports that the recording was saved under a
     /// meeting name the user typed before / during recording. The background
@@ -181,7 +186,7 @@ final class PostRecordingCoordinator: ObservableObject {
     /// title — so the guard cannot see the difference and the CLI suggestion
     /// would overwrite the typed name. Skip the job entirely in that case; the
     /// Suggest button in the sheet still offers it on demand.
-    func present(_ recording: Recording, titleWasUserProvided: Bool = false) {
+    func present(_ recording: Recording, titleWasUserProvided: Bool = false, userIsActing: Bool = true) {
         // UI-TEST: the record-while-finalizing E2E drives two back-to-back
         // recordings through the real `stopRecording`; a modal rename sheet
         // after each Stop would sit over Home and block the next Record tap
@@ -189,8 +194,10 @@ final class PostRecordingCoordinator: ObservableObject {
         // the recording is still added to the store (the assertion target),
         // it just isn't surfaced for renaming. No effect on any real launch.
         if CommandLine.arguments.contains("--ui-test-finalize-regression") { return }
-        guard pending == nil else { return }
-        pending = recording
+        if pending == nil {
+            pendingFollowsClick = userIsActing
+            pending = recording
+        }
         guard !titleWasUserProvided else { return }
         armAutoSuggestTitle(for: recording)
     }
