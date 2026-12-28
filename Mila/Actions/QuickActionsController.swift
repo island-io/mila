@@ -1936,6 +1936,9 @@ final class QuickActionsController: ObservableObject {
                                      liveTranscriptIsAuthoritative: Bool,
                                      driveWasGone: Bool,
                                      liveDiarizerTimedOut: Bool = false) {
+        // The text is final. The speaker pass still to come can take many
+        // minutes, and keeps what the user changes until then.
+        if liveTranscriptIsAuthoritative { transcription.endPreparingTranscript(recording.id) }
         let url = store.audioURL(for: recording)
         let folder = url.deletingLastPathComponent()
         guard driveWasGone || !FileManager.default.fileExists(atPath: folder.path) else {
@@ -2237,7 +2240,6 @@ final class QuickActionsController: ObservableObject {
                 // and the m4a transcode below, neither of which touches the
                 // transcript's speakers. (Issue #211.)
                 self.transcription.endSpeakerFinalization(id)
-                self.transcription.endPreparingTranscript(id)
                 // From here on the text goes to an LLM and to Obsidian: not
                 // when the recording was moved to Recently Deleted during the
                 // pass.

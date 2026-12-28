@@ -171,51 +171,6 @@ final class SkipNamingSheetTests: XCTestCase {
         }
     }
 
-    /// With more than three live speakers, their labels are worked out again
-    /// after Stop, from the transcript as it is now. A merge made meanwhile
-    /// would be undone.
-    func test_the_page_stays_locked_until_the_speakers_are_final() async throws {
-        let python = tempRoot.appendingPathComponent("python3")
-        try "#!/bin/sh\nexit 1\n".write(to: python, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: python.path)
-        // Looks installed, but the pass itself fails and keeps the labels.
-        for package in ["torch", "torchaudio"] {
-            let folder = tempRoot.appendingPathComponent(package)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try Data().write(to: folder.appendingPathComponent("__init__.py"))
-        }
-        let defaults = isolatedDefaults()
-        defaults.set(true, forKey: "diarization.enabled")
-        defaults.set(python.path, forKey: "diarization.pythonPath")
-        let service = TranscriptionService(
-            store: store, modelManager: ModelManager(modelsDirectory: tempRoot.appendingPathComponent("Models"),
-                                                     defaults: isolatedDefaults()),
-            diarizationSettings: DiarizationSettings(defaults: defaults, bootstrap: DiarizationBootstrap(
-                bundledPython: python.path, sitePackages: tempRoot)),
-            remoteSettings: RemoteTranscriptionSettings(defaults: isolatedDefaults()), engine: stub)
-        XCTAssertTrue(service.isDiarizationConfigured)
-        let controller = QuickActionsController(
-            session: RecordingSession(), store: store, transcription: service,
-            languageSettings: RecordingLanguageSettings(defaults: isolatedDefaults()),
-            postRecording: coordinator)
-        let url = store.freshAudioURL(suggestedName: "speakers")
-        try TestSupport.writeStereo48kSineWav(at: url, durationSeconds: 0.4)
-        let recording = Recording(
-            title: "New", source: .meeting, audioFileName: url.lastPathComponent, status: .completed,
-            segments: (0..<4).map {
-                TranscriptSegment(start: Double($0), end: Double($0 + 1), text: "line", speaker: "SPEAKER_0\($0)")
-            }, fullText: "line line line line")
-        store.add(recording)
-        service.beginPreparingTranscript(recording.id)
-
-        controller.finalizeTail(for: recording, liveTranscriptIsAuthoritative: true)
-        XCTAssertTrue(service.isAwaitingSpeakerFinalization(recording.id))
-        XCTAssertTrue(service.preparingTranscriptIDs.contains(recording.id))
-        await controller.awaitFinalizeTails()
-        XCTAssertFalse(service.isAwaitingSpeakerFinalization(recording.id))
-        XCTAssertTrue(service.preparingTranscriptIDs.isEmpty)
-    }
-
     /// Compares pictures: the two pages differ only in what Transcribe being
     /// off changes.
     func test_the_page_turns_transcribe_off_while_the_transcript_is_prepared() throws {
