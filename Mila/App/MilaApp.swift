@@ -999,6 +999,7 @@ struct MilaApp: App {
         appDelegate.transcription = svc
         appDelegate.session = session
         appDelegate.dictation = dictationController
+        appDelegate.meetingPrompt = promptCoordinator
         appDelegate.modelManager = mgr
         appDelegate.actions = actions
 
@@ -2644,6 +2645,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     weak var transcription: TranscriptionService?
     weak var session: RecordingSession?
     weak var dictation: DictationController?
+    weak var meetingPrompt: MeetingPromptCoordinator?
     weak var modelManager: ModelManager?
     weak var actions: QuickActionsController?
     weak var configImporter: MilaConfigImporter?
@@ -3260,11 +3262,18 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         await dictationTeardown?.value
     }
 
-    private func gracefulShutdown() async {
-        // Before the first await: from here on a dictation hotkey does
-        // nothing. A dictation started in one of the suspensions below would
-        // come after the dictation cancel, and nothing would stop it.
+    /// From here on nothing starts recording: a dictation hotkey does nothing,
+    /// and a meeting countdown is gone. One that ran out during the suspensions
+    /// in `gracefulShutdown` would come after its cancels, and nothing would
+    /// stop it.
+    func beginShutdown() {
+        meetingPrompt?.stop()
         dictation?.beginShutdown()
+    }
+
+    private func gracefulShutdown() async {
+        // Before the first await.
+        beginShutdown()
         // Stop any active recording / dictation cleanly so AVAudioEngine and
         // SCStream release the user's mic / screen-recording grant.
         await session?.cancelAll()

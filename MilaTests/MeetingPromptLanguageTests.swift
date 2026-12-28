@@ -13,8 +13,10 @@ final class MeetingPromptLanguageTests: XCTestCase {
     private final class Recorder: MeetingRecordingActions {
         var meetingRecordingURL: URL?
         var isStartingRecording = false
+        var isStoppingRecording = false
         var canStartMeetingRecording = true
-        var meetingRecordingChanges: AnyPublisher<Void, Never> { Empty().eraseToAnyPublisher() }
+        let changes = PassthroughSubject<Void, Never>()
+        var meetingRecordingChanges: AnyPublisher<Void, Never> { changes.eraseToAnyPublisher() }
         var languageSettings: RecordingLanguageSettings
         /// Runs during the start, which then brings no recording.
         var failure: (() -> Void)?
@@ -149,20 +151,19 @@ final class MeetingPromptLanguageTests: XCTestCase {
         ]
         for automatic in [false, true] {
             for (name, action) in leave where !(automatic && name == "no answer") {
+                makeCoordinator()
                 settings.setMode(automatic ? .auto : .ask, forBundleID: zoom.bundleID)
                 let card = try beginCall()
                 XCTAssertEqual(card.prompt.automatic, automatic)
-                XCTAssertEqual(card.language, .hebrew, "nothing is left of the pick before")
                 card.language = .english
                 action(card)
                 await settle()
                 XCTAssertNil(coordinator.card, name)
                 XCTAssertEqual(language.current, .hebrew, name)
                 XCTAssertEqual(savedLanguage, .hebrew, name)
-                endCall()
+                XCTAssertEqual(recorder.starts, [], name)
             }
         }
-        XCTAssertEqual(recorder.starts, [])
     }
 
     /// Mila can be busy saving the recording before this one, and saves it in
@@ -211,13 +212,66 @@ final class MeetingPromptLanguageTests: XCTestCase {
     }
 
     func test_a_language_set_elsewhere_during_a_failed_start_stays() async throws {
-        language.current = .english
         recorder.failure = { self.language.current = .english }
         let card = try beginCall()
         card.language = .hebrew
         await start(card)
         XCTAssertEqual(recorder.starts, [.hebrew])
         XCTAssertEqual(savedLanguage, .english)
+    }
+
+    /// Mila is still saving another recording when the countdown ends, so this
+    /// call gets a second countdown later. Nobody may be looking by then.
+    func test_a_call_that_is_offered_again_later_keeps_the_pick() async throws {
+        settings.setMode(.auto, forBundleID: zoom.bundleID)
+        recorder.canStartMeetingRecording = false
+        try beginCall().language = .english
+        wait(seconds: 10)
+        XCTAssertEqual(coordinator.card?.prompt.startFailed, true)
+        wait(seconds: 10)
+        XCTAssertNil(coordinator.card)
+        XCTAssertEqual(savedLanguage, .hebrew)
+
+        recorder.canStartMeetingRecording = true
+        recorder.changes.send()
+        await settle()
+        let card = try XCTUnwrap(coordinator.card)
+        XCTAssertTrue(card.prompt.automatic)
+        XCTAssertEqual(card.language, .english)
+        wait(seconds: 10)
+        await settle()
+        XCTAssertEqual(recorder.starts, [.english])
+    }
+
+    func test_an_automatic_start_turned_into_a_question_keeps_the_pick() async throws {
+        settings.setMode(.auto, forBundleID: zoom.bundleID)
+        recorder.failure = { self.settings.setMode(.ask, forBundleID: self.zoom.bundleID) }
+        let card = try beginCall()
+        card.language = .english
+        await start(card)
+        let question = try XCTUnwrap(coordinator.card)
+        XCTAssertFalse(question.prompt.automatic)
+        XCTAssertEqual(question.language, .english)
+        XCTAssertEqual(savedLanguage, .hebrew)
+    }
+
+    /// The user recorded the call with the Record button instead, in the
+    /// language of the main window.
+    func test_a_pick_is_forgotten_once_the_call_was_recorded() async throws {
+        recorder.canStartMeetingRecording = false
+        let card = try beginCall()
+        card.language = .english
+        await start(card)
+        XCTAssertEqual(coordinator.card?.language, .english)
+        for url in [URL(fileURLWithPath: "/tmp/other.wav"), nil] {
+            recorder.meetingRecordingURL = url
+            recorder.changes.send()
+            await settle()
+        }
+        recorder.canStartMeetingRecording = true
+        XCTAssertNil(coordinator.card)
+        detector.meetingStarted.send(zoom)
+        XCTAssertEqual(coordinator.card?.language, .hebrew)
     }
 
     // MARK: - The prompt stays while the menu is used
@@ -266,6 +320,18 @@ final class MeetingPromptLanguageTests: XCTestCase {
         XCTAssertFalse(card.isPaused)
         wait(seconds: 1)
         XCTAssertNil(coordinator.card, "closed without a pick, the countdown goes on where it was")
+    }
+
+    /// A pointer that doesn't move holds an automatic start for 30 seconds only.
+    /// Time spent in the menu isn't part of that.
+    func test_using_the_menu_counts_as_moving_the_pointer() throws {
+        settings.setMode(.auto, forBundleID: zoom.bundleID)
+        let card = try beginCall()
+        card.hovering = true
+        setMenuOpen(true)
+        wait(seconds: 60)
+        setMenuOpen(false)
+        XCTAssertTrue(card.isPaused)
     }
 
     func test_picking_gives_the_full_ten_seconds_again() throws {
