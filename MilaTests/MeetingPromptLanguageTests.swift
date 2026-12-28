@@ -330,6 +330,41 @@ final class MeetingPromptLanguageTests: XCTestCase {
         XCTAssertEqual(coordinator.card?.language, .english)
     }
 
+    /// Nor does the language picked for that other call, although it becomes
+    /// the current one. The call may also have ended for a moment meanwhile.
+    func test_the_pick_stays_while_another_call_is_recorded_in_another_language() async throws {
+        for callDropsOut in [false, true] {
+            makeCoordinator()
+            language.current = .hebrew
+            settings.setMode(.auto, forBundleID: otherApp.bundleID)
+            let card = try beginCall()
+            card.language = .english
+            card.language = .hebrew
+            detector.simulatePollForTesting(activeBundleIDs: [zoom.bundleID, otherApp.bundleID])
+            XCTAssertEqual(coordinator.card?.prompt.app, otherApp)
+            coordinator.card?.language = .english
+            if callDropsOut { detector.simulatePollForTesting(activeBundleIDs: [otherApp.bundleID]) }
+            wait(seconds: 10)
+            await settle()
+            XCTAssertEqual(recorder.starts, [.english])
+            XCTAssertEqual(language.current, .english)
+            recorder.changes.send()
+            await settle()
+
+            detector.simulatePollForTesting(activeBundleIDs: [zoom.bundleID])
+            recorder.meetingRecordingURL = nil
+            recorder.changes.send()
+            await settle()
+            XCTAssertEqual(coordinator.card?.prompt.app, zoom)
+            XCTAssertEqual(coordinator.card?.prompt.kind, .start)
+            XCTAssertEqual(coordinator.card?.language, .hebrew, "drops out: \(callDropsOut)")
+
+            language.current = .hebrew
+            language.current = .english
+            XCTAssertEqual(coordinator.card?.language, .english, "the main window still counts")
+        }
+    }
+
     func test_the_pick_is_still_there_after_the_screen_was_locked() async throws {
         settings.setMode(.auto, forBundleID: zoom.bundleID)
         try beginCall().language = .english

@@ -245,6 +245,9 @@ final class MeetingPromptCoordinator: ObservableObject {
     /// still be on when it is turned on again.
     private var inCallWhenTurnedOff: Set<String> = []
     private var pendingStart: Start?
+    /// The recorder is making a start's language the current one. That is no
+    /// newer choice for the other calls.
+    private var isUsingPick = false
     /// The recording Auto started and may stop. No longer set once the user
     /// chose to keep it.
     private var automaticRecording: (app: MeetingDetector.App, url: URL)?
@@ -406,6 +409,7 @@ final class MeetingPromptCoordinator: ObservableObject {
 
     /// A newer choice was made somewhere else.
     private func forgetPickedLanguages() {
+        guard !isUsingPick else { return }
         for index in meetings.indices { meetings[index].pick = nil }
         picksOfEndedCalls.removeAll()
         pendingStart?.pickedLanguage = nil
@@ -579,7 +583,7 @@ final class MeetingPromptCoordinator: ObservableObject {
         pendingStart = Start(appID: prompt.app.bundleID, automatic: prompt.automatic, cancellation: cancellation,
                              pickedLanguage: meeting.pick?.language)
         Task {
-            let url = await actions.startMeetingRecording(language: { pendingStart?.pickedLanguage },
+            let url = await actions.startMeetingRecording(language: { languageForStart() },
                                                           cancellation: cancellation, automatic: !clicked)
             pendingStart = nil
             // A recording the user asked for is theirs to stop as well, and
@@ -597,6 +601,14 @@ final class MeetingPromptCoordinator: ObservableObject {
             }
             offerNextMeeting()
         }
+    }
+
+    /// Asked when capture is up. The recorder makes it current right away, in
+    /// the same main-queue turn.
+    private func languageForStart() -> RecordingLanguage? {
+        isUsingPick = true
+        DispatchQueue.main.async { [weak self] in self?.isUsingPick = false }
+        return pendingStart?.pickedLanguage
     }
 
     private func updateMeeting(_ app: MeetingDetector.App, _ change: (inout Meeting) -> Void) {
