@@ -3282,11 +3282,11 @@ private struct VoiceRecognitionSection: View {
 
 // MARK: - Meetings
 
-/// Settings → Meetings. Toggles the floating "Zoom meeting detected" prompt
-/// and surfaces the per-app silence list so a user who clicked
-/// "Don't show this for Zoom" inside the prompt can undo that without
-/// hunting through UserDefaults.
-private struct MeetingsSettingsTab: View {
+/// Settings → Meetings. Turns meeting detection on or off, and picks what Mila
+/// does for each app: ask, record by itself, or nothing. "Don't show this for
+/// Zoom" and "Record next time by default" in the prompt change the same
+/// per-app choice, so this is where the user changes them back.
+struct MeetingsSettingsTab: View {
     @EnvironmentObject private var settings: MeetingDetectionSettings
 
     var body: some View {
@@ -3295,9 +3295,9 @@ private struct MeetingsSettingsTab: View {
                 header
                 Toggle(isOn: $settings.enabled) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Prompt when a meeting starts or ends")
+                        Text("Detect meetings")
                             .font(.body)
-                        Text("Mila shows a small prompt in the top-right when it sees you join a meeting in a supported app — and, while it's recording, when that meeting ends, it offers to stop.")
+                        Text("Mila notices when a call starts or ends in one of the apps below, and shows a small prompt in the top-right.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -3315,7 +3315,6 @@ private struct MeetingsSettingsTab: View {
                 Divider()
 
                 supportedAppsBlock
-                silencedAppsBlock
 
                 Spacer(minLength: 0)
             }
@@ -3328,7 +3327,7 @@ private struct MeetingsSettingsTab: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Meetings")
                 .font(.title3.weight(.semibold))
-            Text("Auto-prompt when Mila notices you're in a call so you don't have to remember to start recording.")
+            Text("Let Mila notice you're in a call, so you don't have to remember to start recording.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3345,50 +3344,41 @@ private struct MeetingsSettingsTab: View {
                         .foregroundStyle(.tint)
                     Text(app.displayName)
                     Spacer()
-                    if settings.isDisabled(forBundleID: app.bundleID) {
-                        Text("Silenced")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else if !settings.enabled {
-                        Text("Off")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                    } else {
-                        Text("On")
-                            .font(.caption)
-                            .foregroundStyle(.green)
+                    Picker("\(app.displayName) meetings", selection: modeBinding(for: app.bundleID)) {
+                        ForEach(MeetingDetectionSettings.AppMode.allCases, id: \.self) {
+                            Text($0.displayName)
+                        }
                     }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    .disabled(!settings.enabled || settings.appModesAreManaged)
+                    .accessibilityIdentifier("meetings.mode.\(app.bundleID)")
                 }
                 .padding(.vertical, 4)
             }
+            if settings.appModesAreManaged {
+                ManagedSettingNote(path: "meetingDetection.appModes")
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("**Ask:** Mila asks before it starts or stops recording.")
+                Text("**Auto:** Mila starts recording after a 10-second countdown you can cancel, and stops the same way when the call ends. It asks before it stops a recording you started yourself.")
+                if #unavailable(macOS 14.4) {
+                    Text("Auto needs macOS 14.4 or later. On this Mac, Mila may ask instead.")
+                }
+                Text("**Off:** Mila ignores this app.")
+                ForEach(MeetingDetector.supportedApps, id: \.bundleID) { app in
+                    if let more = app.alsoCovers { Text("\(app.displayName) also covers \(more).") }
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    @ViewBuilder
-    private var silencedAppsBlock: some View {
-        let silenced = MeetingDetector.supportedApps.filter {
-            settings.isDisabled(forBundleID: $0.bundleID)
-        }
-        if !silenced.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Silenced from inside the prompt")
-                    .font(.callout.weight(.semibold))
-                Text("You clicked \"Don't show this for X\" on one of these. Re-enable the prompt for them here.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                ForEach(silenced, id: \.bundleID) { app in
-                    HStack {
-                        Text(app.displayName)
-                        Spacer()
-                        Button("Re-enable") {
-                            settings.reenable(bundleID: app.bundleID)
-                        }
-                        .controlSize(.small)
-                    }
-                    .padding(.vertical, 4)
-                }
-            }
-        }
+    private func modeBinding(for bundleID: String) -> Binding<MeetingDetectionSettings.AppMode> {
+        Binding(get: { settings.mode(forBundleID: bundleID) },
+                set: { settings.setMode($0, forBundleID: bundleID) })
     }
 }

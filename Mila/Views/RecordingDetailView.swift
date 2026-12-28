@@ -1456,7 +1456,7 @@ private struct AIOverviewBanner: View {
             // The detail view consolidates copy into two location-based
             // buttons (Summary+Action-items up top, transcript in the
             // transcript area), so the per-block header copy buttons are
-            // hidden here. The block's native right-click "Copy" stays.
+            // hidden here. The blocks' right-click copy entries stay.
             showsBlockCopyButtons: false,
             summaryLanguage: summaryLanguage,
             globalOutputLanguage: globalOutputLanguage,

@@ -15,6 +15,16 @@ running through `whisper.cpp` (GPU via Metal).
 - **Record system audio** from a single app (Zoom, Google Meet in Chrome,
   Slack, etc.) via `ScreenCaptureKit` — no virtual audio device required.
 - **Record meetings** = mic + system audio mixed into one mono 16 kHz WAV file.
+- **Notice meetings** — when a call starts in Zoom, Microsoft Teams, Google Meet
+  or a Slack huddle, a small prompt offers to record it, and offers to stop when
+  the call ends. In **Settings → Meetings** you choose per app: **Ask** (the
+  default), **Auto** or **Off**. On Auto, Mila starts recording after a
+  10-second countdown you can cancel, and stops its own recording the same way.
+  Ticking **Record next time by default** before you click **Start transcribing**
+  switches that app to Auto. Mila detects Google Meet by the browser using the
+  microphone, so that entry covers other calls in the browser too. The Slack
+  entry also covers voice and video messages. Before macOS 14.4 Mila can't tell
+  reliably when a call ends, so Auto only asks there.
 - **Keep recording from the menu bar** — closing the main window (X) hides it
   rather than stopping Mila. The Mila icon in the menu bar shows the current
   state (Recording, Recording Paused, Processing, and so on), and offers

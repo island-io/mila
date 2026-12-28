@@ -112,6 +112,13 @@ final class MeetingDetector: ObservableObject {
         /// meeting window is its own, so the narrower on-screen-only search
         /// stays for those (unchanged behaviour for Zoom).
         var isBrowserHosted: Bool { captureBundlePrefixes.isEmpty }
+
+        /// What else Mila takes for a meeting in this app, because it uses the
+        /// microphone too. Said wherever the user can choose Auto.
+        var alsoCovers: String? {
+            if isBrowserHosted { return "other calls in your browser" }
+            return bundleID == "com.tinyspeck.slackmacgap" ? "voice and video messages" : nil
+        }
     }
 
     /// Supported meeting apps. Adding a new app (e.g. Google Meet) is just
@@ -253,6 +260,10 @@ final class MeetingDetector: ObservableObject {
     /// `endArmed`. Reset to zero on any active poll; once it reaches
     /// `endConfirmationPolls` we emit `meetingEnded` and disarm.
     private var inactiveStreak: [String: Int] = [:]
+    /// The last poll had only window titles to go by. They say less than the
+    /// microphone: minimizing a Zoom window or switching browser tabs reads as
+    /// the call ending. Good enough to ask, not to record or stop by itself.
+    private(set) var readsWindowTitles = false
     /// Logged once so we know which detection path is live in the field.
     private var loggedMode = false
 
@@ -290,6 +301,7 @@ final class MeetingDetector: ObservableObject {
         // Primary path: which bundle IDs are capturing the mic right now?
         // nil ⇒ the per-process audio API isn't available (older macOS).
         let capturing = bundleIDsCapturingMicInput()
+        readsWindowTitles = capturing == nil
         if !loggedMode {
             loggedMode = true
             Self.log.notice("detection mode: \(capturing == nil ? "window-title (fallback)" : "mic-capture", privacy: .public)")
@@ -361,7 +373,8 @@ final class MeetingDetector: ObservableObject {
     /// meeting" bundle IDs, bypassing Core Audio. Lets unit tests exercise
     /// the start/end transitions (and the end-debounce) deterministically
     /// without a real Zoom or any audio hardware.
-    func simulatePollForTesting(activeBundleIDs: Set<String>) {
+    func simulatePollForTesting(activeBundleIDs: Set<String>, readsWindowTitles: Bool = false) {
+        self.readsWindowTitles = readsWindowTitles
         processActiveMeetings(activeBundleIDs)
     }
 

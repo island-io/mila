@@ -1,18 +1,19 @@
 import Foundation
 import Combine
 
-/// User-facing toggle + per-app silencing for the meeting auto-prompt.
-///
-/// The prompt asks "Start transcribing?" when a meeting app (Zoom for
-/// now — Google Meet / Teams are easy to add later) is detected in a live
-/// meeting. Two pieces of state are persisted:
+/// What Mila does when it notices a call: on or off as a whole, and per app
+/// Ask, Auto or Off.
 ///
 ///   * `enabled` — global on/off. ON by default; the toggle lives in
 ///     Settings → Meetings.
-///   * `disabledBundleIDs` — apps the user said "stop asking for this"
-///     about, via the prompt's overflow chevron. Stored as a comma-
-///     separated string in UserDefaults so it survives launches without
-///     a custom Codable property list.
+///   * `mode(forBundleID:)` — per app. Every app starts on **Ask**: Mila asks
+///     before it records. **Auto** records after a countdown and is only ever
+///     the user's own choice, made in Settings or with "Record next time by
+///     default" in the prompt. **Off** ignores the app.
+///
+/// The modes are stored as two comma-separated lists of app IDs. The Off list
+/// is the one older versions wrote for "Don't show this for X", so an app
+/// silenced there stays off after an update, and every other app stays on Ask.
 ///
 /// There used to be a 60-minute per-app *snooze* on dismiss — a workaround
 /// for the old window-title detector that couldn't tell one meeting from
@@ -21,34 +22,35 @@ import Combine
 /// and the next one prompts again; no app-wide snooze is needed.
 @MainActor
 final class MeetingDetectionSettings: ObservableObject {
+    enum AppMode: String, CaseIterable {
+        case ask, auto, off
+
+        var displayName: String {
+            switch self {
+            case .ask: return "Ask"
+            case .auto: return "Auto"
+            case .off: return "Off"
+            }
+        }
+    }
+
     @Published private var storedEnabled: Bool
+    @Published private var offBundleIDs: Set<String>
+    @Published private var autoBundleIDs: Set<String>
 
-    /// When a configuration profile locks it (`ManagedSettings`), every write
-    /// is refused before anything is stored, published or persisted.
-    var enabled: Bool {
-        get { storedEnabled }
-        set {
-            guard !isManaged(.meetingDetectionEnabled) else { return }
-            storedEnabled = newValue
-            defaults.set(newValue, forKey: Keys.enabled)
-        }
-    }
-    @Published private(set) var disabledBundleIDs: Set<String> {
-        didSet {
-            let joined = disabledBundleIDs.sorted().joined(separator: ",")
-            defaults.set(joined, forKey: Keys.disabledBundleIDs)
-        }
-    }
+    /// Fires after a change, on the caller's stack, with the new values already
+    /// readable. `objectWillChange` fires before them, and a countdown has to
+    /// stop the moment the user turns Auto off, not one run-loop turn later.
+    let changes = PassthroughSubject<Void, Never>()
 
-    /// The administrator-forced fields, if any. Empty (`ManagedSettings.empty`) unless
-    /// `MilaApp` passes the system's managed preferences. Only `enabled` is
-    /// manageable; the per-app silence list stays the user's.
+    /// The administrator-forced fields, if any. Empty (`ManagedSettings.empty`)
+    /// unless `MilaApp` passes the system's managed preferences.
     private let managed: ManagedSettings
-
-    /// Whether a configuration profile locks `field` (see `ManagedSettings`).
-    func isManaged(_ field: ManagedField) -> Bool { managed.isManaged(field) }
-
     private let defaults: UserDefaults
+
+    /// The keys the per-app modes are stored under. `ManagedSettings` looks for
+    /// them, because a profile that forces one overrides what the user picks.
+    nonisolated static let appModeKeys = [Keys.offBundleIDs, Keys.autoBundleIDs]
 
     init(defaults: UserDefaults = .standard, managed: ManagedSettings = .empty) {
         self.defaults = defaults
@@ -59,36 +61,53 @@ final class MeetingDetectionSettings: ObservableObject {
             defaults.set(true, forKey: Keys.enabled)
         }
         self.storedEnabled = managed.meetingDetectionEnabled ?? defaults.bool(forKey: Keys.enabled)
-        let raw = defaults.string(forKey: Keys.disabledBundleIDs) ?? ""
-        self.disabledBundleIDs = Set(
-            raw.split(separator: ",").map(String.init).filter { !$0.isEmpty }
-        )
+        self.offBundleIDs = Self.list(Keys.offBundleIDs, in: defaults)
+        // With the modes locked this list may be the profile's, and the user
+        // couldn't turn an app off again. Neither is the user choosing to be
+        // recorded, so nothing is on Auto.
+        self.autoBundleIDs = managed.meetingAppModesLocked ? [] : Self.list(Keys.autoBundleIDs, in: defaults)
     }
 
-    func isDisabled(forBundleID bundleID: String) -> Bool {
-        disabledBundleIDs.contains(bundleID)
+    /// When a configuration profile locks it (`ManagedSettings`), every write
+    /// is refused before anything is stored, published or persisted.
+    var enabled: Bool {
+        get { storedEnabled }
+        set {
+            guard !isManaged(.meetingDetectionEnabled) else { return }
+            storedEnabled = newValue
+            defaults.set(newValue, forKey: Keys.enabled)
+            changes.send()
+        }
     }
 
-    /// Permanently silence the prompt for `bundleID`. Used by the
-    /// "Don't show this for X" affordance inside the prompt overlay.
-    func disable(bundleID: String) {
-        guard !bundleID.isEmpty else { return }
-        var copy = disabledBundleIDs
-        copy.insert(bundleID)
-        disabledBundleIDs = copy
+    /// Whether a configuration profile locks `field` (see `ManagedSettings`).
+    func isManaged(_ field: ManagedField) -> Bool { managed.isManaged(field) }
+
+    /// Whether a configuration profile stops `setMode` from having an effect.
+    var appModesAreManaged: Bool { managed.meetingAppModesLocked }
+
+    func mode(forBundleID bundleID: String) -> AppMode {
+        if offBundleIDs.contains(bundleID) { return .off }
+        if autoBundleIDs.contains(bundleID) { return .auto }
+        return .ask
     }
 
-    /// Undo a silence — reverse of `disable(bundleID:)`. Surfaced from
-    /// Settings → Meetings so the user can re-enable a previously-
-    /// silenced app without digging into defaults.
-    func reenable(bundleID: String) {
-        var copy = disabledBundleIDs
-        copy.remove(bundleID)
-        disabledBundleIDs = copy
+    func setMode(_ mode: AppMode, forBundleID bundleID: String) {
+        guard !appModesAreManaged, !bundleID.isEmpty else { return }
+        offBundleIDs = mode == .off ? offBundleIDs.union([bundleID]) : offBundleIDs.subtracting([bundleID])
+        autoBundleIDs = mode == .auto ? autoBundleIDs.union([bundleID]) : autoBundleIDs.subtracting([bundleID])
+        defaults.set(offBundleIDs.sorted().joined(separator: ","), forKey: Keys.offBundleIDs)
+        defaults.set(autoBundleIDs.sorted().joined(separator: ","), forKey: Keys.autoBundleIDs)
+        changes.send()
+    }
+
+    private static func list(_ key: String, in defaults: UserDefaults) -> Set<String> {
+        Set((defaults.string(forKey: key) ?? "").split(separator: ",").map(String.init))
     }
 
     private enum Keys {
         static let enabled = "meetingDetection.enabled"
-        static let disabledBundleIDs = "meetingDetection.disabledBundleIDs"
+        static let offBundleIDs = "meetingDetection.disabledBundleIDs"
+        static let autoBundleIDs = "meetingDetection.autoStartBundleIDs"
     }
 }

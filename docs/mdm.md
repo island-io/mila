@@ -54,7 +54,7 @@ liveAI                     dictionary
 diarization                dictionary
 └─ enabled                 boolean      speaker diarization on/off
 meetingDetection           dictionary
-└─ enabled                 boolean      the "meeting detected — start transcribing?" prompt on/off
+└─ enabled                 boolean      noticing meetings (the prompt and automatic recording) on/off
 ```
 
 | Top-level key | Type | Keys inside it |
@@ -76,6 +76,13 @@ Notes on individual keys:
   user already had. **Locking it disables the language
   picker in the toolbar**, so users can no longer switch language per recording
   — leave it out unless that is what you want.
+- `meetingDetection.enabled`: `false` turns off everything Mila does when a call
+  starts, automatic recording included. `true` keeps noticing meetings on, and
+  each user still picks **Ask**, **Auto** or **Off** per app. A profile cannot
+  put an app on Auto: only the user can choose to be recorded automatically. If
+  a profile forces one of Mila's internal keys for that choice
+  (`meetingDetection.autoStartBundleIDs`, `meetingDetection.disabledBundleIDs`),
+  the per-app choices are locked and no app is on Auto.
 
 > **Flat keys.** Some MDM consoles make it easy to enter a key like
 > `diarization.enabled` as a single flat key. That name happens to be the key
@@ -166,7 +173,7 @@ just the keys:
 - In **Settings**, each managed control is disabled and captioned **Managed by
   your organization** (Models → backend, endpoint, model, English model, API
   key; AI Features → Live AI and its model; Speakers → diarization; Meetings →
-  the meeting prompt). A managed recording language disables the toolbar's
+  Detect meetings). A managed recording language disables the toolbar's
   language picker.
 - Opening a `.milaconfig` still works for everything that isn't managed; the
   confirmation sheet lists the managed fields it will leave alone.
