@@ -62,7 +62,7 @@ struct SilentMicrophoneBanner: View {
     }
 }
 
-/// The floating recording chip's half of the warning: shown everywhere except
+/// The toolbar recording chip's half of the warning: shown everywhere except
 /// Home, where the banner is.
 struct SilentMicrophoneIndicator: View {
     @EnvironmentObject private var meters: RecordingMeters

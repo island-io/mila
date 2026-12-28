@@ -31,10 +31,14 @@ private let writerSignposter = OSSignposter(logger: writerLog)
 /// through `persistNow()`; the list of callers, and why each one needs it,
 /// is kept there.
 ///
+/// **Confirmation.** `whenWritten` runs a callback once the file holds
+/// everything handed off so far. Voice recognition uses it to learn that a
+/// speaker's name is on disk (#433).
+///
 /// **Quit.** On `NSApplication.willTerminateNotification` the writer waits
-/// for queued writes to finish, so a change made just before quitting is
-/// not lost. A crash or a kill is not covered: a change handed off less
-/// than one encode before it is lost.
+/// for queued writes to finish and runs the callbacks they satisfy, so a
+/// change made just before quitting is not lost. A crash or a kill is not
+/// covered: a change handed off less than one encode before it is lost.
 final class RecordingLibraryWriter: @unchecked Sendable {
     /// The one the app uses. The ordering above holds only between stores
     /// that share a writer, and `BundleRelocator` drains this one before
@@ -51,7 +55,7 @@ final class RecordingLibraryWriter: @unchecked Sendable {
 
     private let encode: Encode
     private let queue = DispatchQueue(label: "io.island.mila.recordings-writer", qos: .userInitiated)
-    /// Guards `nextGeneration`, `queued` and `keys`. Held only for that
+    /// Guards every property below down to `waiters`. Held only for that
     /// bookkeeping, so `enqueue` (on the main actor) never waits for a file
     /// write.
     private let stateLock = NSLock()
@@ -61,6 +65,13 @@ final class RecordingLibraryWriter: @unchecked Sendable {
     /// which on a slow or unresponsive volume would stall the main actor on
     /// every mutation, and a cached key stays the same for the session.
     private var keys: [URL: String] = [:]
+    /// The newest generation handed off for each file, and the newest known
+    /// to be on disk. `lastWritten` below says the latter too, but its lock
+    /// is held across a file write, which the main actor must not wait for.
+    private var handedOff: [String: UInt64] = [:]
+    private var confirmed: [String: UInt64] = [:]
+    /// `whenWritten` callbacks, with the generation each one waits for.
+    private var waiters: [String: [(generation: UInt64, body: @MainActor () -> Void)]] = [:]
     /// Guards `lastWritten`, and is held across each file write so a
     /// generation check and its write are one step. Never held across an
     /// encode.
@@ -75,7 +86,8 @@ final class RecordingLibraryWriter: @unchecked Sendable {
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: nil
         ) { [weak self] _ in
-            self?.drain()
+            // AppKit posts it from `terminate`, on the main thread.
+            MainActor.assumeIsolated { self?.drain() }
         }
     }
 
@@ -92,6 +104,7 @@ final class RecordingLibraryWriter: @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         nextGeneration += 1
+        handedOff[key] = nextGeneration
         let alreadyScheduled = queued[key] != nil
         queued[key] = Job(generation: nextGeneration, recordings: recordings)
         if !alreadyScheduled {
@@ -104,8 +117,8 @@ final class RecordingLibraryWriter: @unchecked Sendable {
         let job = queued.removeValue(forKey: key)
         stateLock.unlock()
         // `nil`: a `writeNow` wrote something newer after this was scheduled.
-        guard let job else { return }
-        _ = encodeAndWrite(job, key: key, to: url, synchronous: false)
+        guard let job, encodeAndWrite(job, key: key, to: url, synchronous: false) else { return }
+        confirm(job.generation, key: key)
     }
 
     /// Encode `recordings` and write them to `url` on the calling thread.
@@ -115,6 +128,7 @@ final class RecordingLibraryWriter: @unchecked Sendable {
         let key = key(for: url)
         stateLock.lock()
         nextGeneration += 1
+        handedOff[key] = nextGeneration
         let job = Job(generation: nextGeneration, recordings: recordings)
         stateLock.unlock()
         // On failure a snapshot still queued stays queued: it holds changes
@@ -126,17 +140,63 @@ final class RecordingLibraryWriter: @unchecked Sendable {
             queued[key] = nil
         }
         stateLock.unlock()
+        confirm(job.generation, key: key)
         return true
     }
 
-    /// Blocks until every write handed off before the call has finished.
+    /// Run `body` once `url` holds everything handed off for it so far, or
+    /// something newer: at once if it already does. A write that fails
+    /// confirms nothing, so `body` then waits for the next one that succeeds
+    /// (which holds the same changes), and never runs if none does.
+    ///
+    /// Apart from that immediate case `body` runs in a main-actor turn of its
+    /// own, or inside `drain()`; never inside `enqueue` or `writeNow`, whose
+    /// callers may be half-way through a change of their own.
+    @MainActor
+    func whenWritten(_ url: URL, _ body: @escaping @MainActor () -> Void) {
+        let key = key(for: url)
+        stateLock.lock()
+        waiters[key, default: []].append((handedOff[key, default: 0], body))
+        stateLock.unlock()
+        runSatisfiedWaiters()
+    }
+
+    /// `generation` (or something newer) is on disk.
+    private func confirm(_ generation: UInt64, key: String) {
+        stateLock.lock()
+        confirmed[key] = max(confirmed[key, default: 0], generation)
+        let someoneWaits = waiters[key]?.isEmpty == false
+        stateLock.unlock()
+        guard someoneWaits else { return }
+        Task { @MainActor [weak self] in self?.runSatisfiedWaiters() }
+    }
+
+    @MainActor
+    private func runSatisfiedWaiters() {
+        var ready: [@MainActor () -> Void] = []
+        stateLock.lock()
+        for (key, waiting) in waiters {
+            let onDisk = confirmed[key, default: 0]
+            ready += waiting.filter { $0.generation <= onDisk }.map(\.body)
+            waiters[key] = waiting.filter { $0.generation > onDisk }
+        }
+        stateLock.unlock()
+        // Newest first: a later waiter covers all an earlier one was waiting
+        // for, so a burst of namings is confirmed in one profile save.
+        for body in ready.reversed() { body() }
+    }
+
+    /// Blocks until every write handed off before the call has finished,
+    /// then runs the `whenWritten` callbacks they satisfied.
     ///
     /// For `RecordingStore.load()`, so a store reading the file sees what
     /// another store in this process handed in (a relocate back to a folder,
     /// or a relaunch in tests), for the quit path, and for tests that read
     /// the file directly. Never call it from the writer's own queue.
+    @MainActor
     func drain() {
         queue.sync {}
+        runSatisfiedWaiters()
     }
 
     /// One key per file however its URL is spelled (`/var` and

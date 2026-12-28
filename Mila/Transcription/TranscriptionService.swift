@@ -145,6 +145,10 @@ final class TranscriptionService: ObservableObject {
     static let noAudioCapturedMessage = "No audio was captured, so there was nothing to transcribe. Check System Settings ▸ Privacy & Security ▸ Microphone, and that the input selected in Settings ▸ Audio Input isn't muted, disconnected, or in use by another app."
 
     private let engine: any TranscribingEngine
+    /// Decodes a recording for a batch pass. A seam so tests can stop, rename
+    /// or delete the recording while it runs.
+    var loadRecordingAudio: @Sendable (_ url: URL, _ isCancelled: @escaping @Sendable () -> Bool) async throws
+        -> (samples: [Float], peak: Float) = AudioConvert.loadForTranscription
     private let store: RecordingStore
     private let modelManager: ModelManager
     private let diarizationSettings: DiarizationSettings
@@ -292,6 +296,16 @@ final class TranscriptionService: ObservableObject {
     /// data race under strict concurrency.
     private let cancellation = CancellationFlag()
 
+    /// Whether batch transcription is cut at its silences (#465). Nil (tests
+    /// that do not exercise it) means never.
+    private let speechChunking: SpeechChunkingSettings?
+    /// Makes the batch path's own speech detector, once. Not the live path's
+    /// (`MilaApp`'s `sileroVAD`): one actor serialises its calls, so a long
+    /// detection pass on a shared instance would stall the live speech gate.
+    private let makeSpeechDetector: () -> (any SpeechDetecting)?
+    private var speechDetector: (any SpeechDetecting)?
+    private var speechDetectorLoadAttempted = false
+
     /// Tracks the in-flight observer registration. Held so the prewarm
     /// path can `await` it before kicking off the first `loadIfNeeded`
     /// — without that gate, an early prewarm could begin compiling the
@@ -304,15 +318,22 @@ final class TranscriptionService: ObservableObject {
     /// we don't need a pre-init placeholder Task.
     private var observerSetupTask: Task<Void, Never>!
 
+    /// The `RecordingStore.permanentlyDeleted` subscription (see `init`).
+    private var cancellables: Set<AnyCancellable> = []
+
     init(store: RecordingStore,
          modelManager: ModelManager,
          diarizationSettings: DiarizationSettings,
          remoteSettings: RemoteTranscriptionSettings? = nil,
+         speechChunking: SpeechChunkingSettings? = nil,
+         speechDetector: @escaping () -> (any SpeechDetecting)? = { nil },
          engine: any TranscribingEngine = WhisperEngine(),
          remoteEngine: (any RemoteTranscribing)? = nil) {
         self.store = store
         self.modelManager = modelManager
         self.diarizationSettings = diarizationSettings
+        self.speechChunking = speechChunking
+        self.makeSpeechDetector = speechDetector
         // Default constructed inside this @MainActor init (a default argument
         // can't, since those evaluate in a nonisolated context). Tests that
         // don't exercise the remote path simply omit it.
@@ -342,6 +363,13 @@ final class TranscriptionService: ObservableObject {
                 }
             }
         }
+        // A recording can sit in Recently Deleted with its transcription
+        // still queued or running. Every permanent delete (the context menu,
+        // Empty Trash, a bulk or Delete-key delete) stops that run, as the
+        // Queue's Remove does, in the same main-actor turn as the delete.
+        store.permanentlyDeleted
+            .sink { [weak self] ids in self?.cancelRuns(forDeleting: ids) }
+            .store(in: &cancellables)
     }
 
     // MARK: - Local model lifetime
@@ -861,6 +889,54 @@ final class TranscriptionService: ObservableObject {
     /// rendering one line per utterance and for matching speakers to
     /// segments by time).
     ///
+    /// The speech chunks to transcribe for a batch pass, or nil to transcribe
+    /// the whole recording as before: the setting is off for this language, the
+    /// detector is missing, or it found no speech (#465).
+    ///
+    /// Detection takes seconds on a long recording, and the engine is shared
+    /// with live transcription and dictation, which may have loaded their own
+    /// model meanwhile. So the pass's model is loaded again before returning
+    /// (a no-op when it is still the one resident).
+    private func speechChunksIfEnabled(for samples: [Float],
+                                       language: String,
+                                       recordingID: UUID,
+                                       model: WhisperModel?) async throws -> [SpeechSpan]? {
+        guard speechChunking?.isEnabled(for: language) == true else { return nil }
+        let chunks = await detectSpeechChunks(in: samples)
+        if cancellation.contains(recordingID) { throw CancellationError() }
+        if let model {
+            try await engine.loadIfNeeded(modelURL: modelManager.url(for: model),
+                                          displayName: model.displayName)
+        }
+        return chunks
+    }
+
+    private func detectSpeechChunks(in samples: [Float]) async -> [SpeechSpan]? {
+        if !speechDetectorLoadAttempted {
+            speechDetectorLoadAttempted = true
+            speechDetector = makeSpeechDetector()
+            if speechDetector == nil {
+                serviceLog.error("speech chunking is on but the speech detector failed to load — transcribing the whole recording")
+            }
+        }
+        guard let detector = speechDetector else { return nil }
+        let started = ContinuousClock.now
+        let chunks = await SpeechChunking.chunks(for: samples, detector: detector)
+        let seconds = Double((ContinuousClock.now - started).components.seconds)
+        let total = Double(samples.count) / Double(WhisperAudioFormat.sampleRate)
+        if let chunks {
+            let sent = chunks.reduce(0) { $0 + $1.end - $1.start }
+            serviceLog.log("""
+                speech chunking: \(chunks.count, privacy: .public) chunks, \
+                \(Int(sent), privacy: .public)s of \(Int(total), privacy: .public)s to transcribe, \
+                detection \(Int(seconds), privacy: .public)s
+                """)
+        } else {
+            serviceLog.log("speech chunking: no speech found or detection failed — transcribing the whole recording")
+        }
+        return chunks
+    }
+
     /// `audioCtx` is forwarded to the engine — see
     /// `TranscribingEngine.transcribe` for semantics. Callers MUST be
     /// explicit:
@@ -1199,7 +1275,10 @@ final class TranscriptionService: ObservableObject {
                     transcribeSpans: could not read span \(span.start, privacy: .public)–\(span.end, privacy: .public)s \
                     [\(ns.domain, privacy: .public) \(ns.code, privacy: .public)]
                     """)
-                unresolved.append(UntranscribedSpan(start: span.start, end: span.end, unreadable: true))
+                // A file that isn't there (its drive is away) can come back,
+                // so that span stays retryable.
+                let isAway = !FileManager.default.fileExists(atPath: audioURL.path)
+                unresolved.append(isAway ? span : UntranscribedSpan(start: span.start, end: span.end, unreadable: true))
                 continue
             }
             // Nothing on disk for this span, or nothing audible in it. The
@@ -1281,8 +1360,9 @@ final class TranscriptionService: ObservableObject {
               let spans = row.untranscribedSpans, spans.contains(where: \.isRetryable) else { return }
         spanRetryIDs.insert(recordingID)
         defer { spanRetryIDs.remove(recordingID) }
+        let audioURL = store.audioURL(for: row)
         let result = await transcribeSpans(spans,
-                                           audioURL: store.audioURL(for: row),
+                                           audioURL: audioURL,
                                            language: row.transcriptLanguage)
         // Re-read: the user kept working while the uploads ran. Apply only if
         // the row still has the same gaps — a full pass that ran meanwhile
@@ -1308,6 +1388,9 @@ final class TranscriptionService: ObservableObject {
         // marked on the span and shown in the note instead.
         if result.backendFailed, recovered.isEmpty, lastError == nil {
             lastError = "Couldn't transcribe the missing parts — the transcription server is still unreachable or refused them. They're kept on the recording; try again later."
+        } else if recovered.isEmpty, lastError == nil,
+                  !FileManager.default.fileExists(atPath: audioURL.path) {
+            lastError = "Couldn't transcribe the missing parts — the recording's audio file isn't available. If it's on an external drive, reconnect it and try again."
         }
     }
 
@@ -1464,6 +1547,23 @@ final class TranscriptionService: ObservableObject {
         cancellation.insert(recordingID)
     }
 
+    /// Stop every run for recordings deleted for good, dropped from the
+    /// queue or aborted mid-pass, as the Queue's Remove does, so whisper and
+    /// the diarizer don't go on working on audio that is gone. Called for
+    /// every `RecordingStore.permanentlyDeleted` (see `init`); a caller that
+    /// cancels first (Remove, the rename sheet's Discard) makes this a no-op.
+    ///
+    /// Unlike `cancel(recordingID:)`, an id with nothing queued or running is
+    /// left alone rather than flagged ahead of time: nothing would consume
+    /// the flag, and a `.milashare` re-import brings the same id back
+    /// (`RecordingStore.upsertImported`), whose first Transcribe it would
+    /// swallow.
+    func cancelRuns(forDeleting ids: some Sequence<UUID>) {
+        for id in ids where isQueuedOrActive(id) {
+            cancel(recordingID: id)
+        }
+    }
+
     /// "Stop Transcribing": the user wants this recording's transcription
     /// off the CPU now and will start it again later. Stops the run — drops
     /// it from the queue, or aborts it mid-pass, diarization subprocess
@@ -1567,6 +1667,32 @@ final class TranscriptionService: ObservableObject {
 
     private func publishPending() {
         pendingIDs = queue.map(\.id)
+    }
+
+    /// Decode `recording`'s audio off the main actor. The file can be renamed
+    /// while the load waits to run, so a missing one is looked up again, once.
+    private func loadAudio(of recording: Recording,
+                           isCancelled: @escaping @Sendable () -> Bool) async throws
+        -> (samples: [Float], peak: Float, url: URL) {
+        var url = store.audioURL(for: recording)
+        let audio: (samples: [Float], peak: Float)
+        do {
+            audio = try await loadRecordingAudio(url, isCancelled)
+        } catch {
+            guard !(error is CancellationError),
+                  let current = movedAudioURL(of: recording.id, from: url) else { throw error }
+            url = current
+            audio = try await loadRecordingAudio(url, isCancelled)
+        }
+        return (audio.samples, audio.peak, url)
+    }
+
+    /// Where the recording's audio is now, if it is no longer at `url`.
+    private func movedAudioURL(of id: UUID, from url: URL) -> URL? {
+        guard !FileManager.default.fileExists(atPath: url.path),
+              let live = store.recordings.first(where: { $0.id == id }) else { return nil }
+        let current = store.audioURL(for: live)
+        return current == url ? nil : current
     }
 
     private func process(_ recording: Recording) async {
@@ -1752,21 +1878,14 @@ final class TranscriptionService: ObservableObject {
         await observerSetupTask.value
         guard !cancellation.isStopped else { return }
 
+        // Polled between audio chunks while loading, and by whisper.cpp's
+        // abort_callback between every compute step. Reads against the
+        // lock-protected flag set so the cross-thread access is sound.
+        let isCancelled: @Sendable () -> Bool = { [cancellation] in
+            cancellation.contains(recordingID)
+        }
+
         do {
-            // Local backend needs the whisper weights loaded (and the CoreML
-            // encoder compiled) before transcribing. The remote engine has no
-            // weights to load.
-            if let localModel {
-                try await engine.loadIfNeeded(modelURL: modelManager.url(for: localModel),
-                                              displayName: localModel.displayName)
-            }
-            guard !cancellation.isStopped else { return }
-            // The model load can take a while (the first CoreML compile is
-            // ~13 s) and is not itself interruptible. A stop that arrived
-            // during it must not go on to start whisper and pyannote — nor
-            // reach the too-short branch below, which writes `.failed` and can
-            // auto-drop the recording outright.
-            if cancellation.contains(recordingID) { throw CancellationError() }
             // Resolve the audio URL from the freshly re-fetched `working`
             // record, NOT the stale `recording` snapshot captured at enqueue
             // time. A re-transcribe (right-click "Re-transcribe in …") enqueues
@@ -1777,11 +1896,15 @@ final class TranscriptionService: ObservableObject {
             // the old transcript in place. `working` always reflects the current
             // on-disk name. (Paired with the compress/re-transcribe guard in
             // `RecordingStore.compressRecordingAudio`.)
-            let audioURL = store.audioURL(for: working)
-            let samples = try AudioConvert.loadAsWhisperSamples(url: audioURL)
+            let (samples, peak, loadedURL) = try await loadAudio(of: working, isCancelled: isCancelled)
+            // The load suspends, so the user has had time to act. A stop must
+            // not go on to load the model, nor reach the too-short branch
+            // below, which writes `.failed` and can auto-drop the recording
+            // outright. A recording deleted meanwhile is left deleted.
+            guard !cancellation.isStopped else { return }
+            if cancellation.contains(recordingID) { throw CancellationError() }
+            guard store.recordings.contains(where: { $0.id == recordingID }) else { return }
             let durationSeconds = Double(samples.count) / Double(WhisperAudioFormat.sampleRate)
-            // Allocation-free: `map { abs }.max()` copied the whole array.
-            let peak = WhisperEngine.peakMagnitude(samples)
             // The audio FILENAME is title-derived (`freshAudioURL`), so it is
             // `.private`; the sample count, duration and peak are the numbers
             // that make a silent-capture report diagnosable and stay public.
@@ -1790,7 +1913,7 @@ final class TranscriptionService: ObservableObject {
                 (\(String(format: "%.2f", durationSeconds), privacy: .public)s, \
                 peak=\(String(format: "%.4f", peak), privacy: .public)) \
                 for \(recordingID.uuidString.prefix(8), privacy: .public) \
-                from \(audioURL.lastPathComponent, privacy: .private)
+                from \(loadedURL.lastPathComponent, privacy: .private)
                 """)
 
             // Reject essentially-silent / extremely-short audio BEFORE handing
@@ -1850,6 +1973,23 @@ final class TranscriptionService: ObservableObject {
                 }
                 return
             }
+
+            // Local backend needs the whisper weights loaded (and the CoreML
+            // encoder compiled) before transcribing. The remote engine has no
+            // weights to load. Loaded after the decode, not before: a
+            // dictation in another language during the decode would swap the
+            // model out from under this pass.
+            if let localModel {
+                try await engine.loadIfNeeded(modelURL: modelManager.url(for: localModel),
+                                              displayName: localModel.displayName)
+            }
+            guard !cancellation.isStopped else { return }
+            // The model load can take a while (the first CoreML compile is
+            // ~13 s) and is not itself interruptible. A stop that arrived
+            // during it must not go on to start whisper and pyannote.
+            if cancellation.contains(recordingID) { throw CancellationError() }
+            // The file can have moved during those waits.
+            let audioURL = movedAudioURL(of: recordingID, from: loadedURL) ?? loadedURL
 
             // Run diarization (Python subprocess) concurrently with whisper
             // transcription (in-process via ggml). They use independent
@@ -1921,13 +2061,6 @@ final class TranscriptionService: ObservableObject {
                     self.progress = latest
                 }
             }
-            // Polled by whisper.cpp's abort_callback between every
-            // compute step. Reads against the lock-protected flag set so
-            // the cross-thread access is sound.
-            let isCancelled: @Sendable () -> Bool = { [cancellation] in
-                cancellation.contains(recordingID)
-            }
-
             // Called directly, not as a second `async let`: an `async let`
             // captures `samples` by copying the reference, so the engine's
             // in-place auto-gain would copy the whole recording again (#403).
@@ -1950,6 +2083,20 @@ final class TranscriptionService: ObservableObject {
                     samples: consume samples,
                     language: working.language,
                     config: remoteConfig,
+                    progress: onProgress,
+                    isCancelled: isCancelled)
+            } else if let chunks = try await speechChunksIfEnabled(
+                for: samples, language: working.language, recordingID: recordingID, model: localModel) {
+                // One engine call for the whole recording, so another caller's
+                // model load cannot land between two chunks (#465). The engine
+                // is held until the pass ends, as it is for a single
+                // `whisper_full` call today. A load can still land between the
+                // reload in `speechChunksIfEnabled` and this call; the batch
+                // path has the same gap after its first `loadIfNeeded`.
+                segments = try await localEngine.transcribe(
+                    samples: consume samples,
+                    chunks: chunks,
+                    language: working.language,
                     progress: onProgress,
                     isCancelled: isCancelled)
             } else {
@@ -2185,6 +2332,9 @@ final class TranscriptionService: ObservableObject {
                 cancellation.remove(recordingID)
                 return
             }
+            // Deleted while the pass was running: its missing file is no
+            // failure to report.
+            guard store.recordings.contains(where: { $0.id == recordingID }) else { return }
             // The pass reads the recording's own audio and writes its
             // transcript, both under the (possibly user-chosen) recordings
             // directory with title-derived names — so a Cocoa error here
@@ -2446,16 +2596,24 @@ final class TranscriptionService: ObservableObject {
         // re-transcribe of an existing recording that comes back empty must
         // NOT be deleted — that would destroy content the user already had.
         guard isFirstTranscription else { return false }
+        // Nor one the user has just sent to Recently Deleted (possible while
+        // the pass waits on the load): they may mean to restore it.
+        guard store.recordings.first(where: { $0.id == recording.id })?.isTrashed != true else { return false }
         // Only auto-drop accidental *local mic captures* (mic recordings +
         // dictation hotkey misfires — both `.microphone`). Never Voice Memos,
         // imported files (`.systemAudio`), or meeting captures: those aren't
         // accidental and/or their source audio wasn't captured in Mila, so
         // permanently deleting them would be data loss (issue #61 review).
         guard recording.source == .microphone else { return false }
-        // Use the freshly-decoded audio duration, NOT `recording.duration`,
-        // which can be stale (crash-recovered rows are seeded with 0) and
-        // would let a long-but-silent clip slip under the threshold.
-        guard shouldAutoDropShortEmpty?(duration, transcript) == true else { return false }
+        // No audio read from a recording that has a length: its header
+        // couldn't be repaired. Nothing is known about what was said in it.
+        guard duration > 0 || recording.duration <= 0 else { return false }
+        // Use the freshly-decoded audio duration, NOT `recording.duration`
+        // alone, which can be stale (crash-recovered rows are seeded with 0)
+        // and would let a long-but-silent clip slip under the threshold. A
+        // row that is longer than its file reads wins: a WAV header that
+        // couldn't be repaired hides audio that is still there.
+        guard shouldAutoDropShortEmpty?(max(duration, recording.duration), transcript) == true else { return false }
         serviceLog.log("""
             auto-dropping \(recording.id.uuidString.prefix(8), privacy: .public) \
             (\(recording.title, privacy: .private)) — \

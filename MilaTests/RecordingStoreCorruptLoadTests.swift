@@ -73,12 +73,13 @@ final class RecordingStoreCorruptLoadTests: XCTestCase {
         try FileManager.default.createDirectory(
             at: tempRoot.appendingPathComponent("Recordings"), withIntermediateDirectories: true)
         try Data("{ not json".utf8).write(to: storeFile)
-        let wav = tempRoot.appendingPathComponent("Recordings/crashed.wav")
+        let name = "Recording 2026-01-02T03-04-05Z-7BC736.wav"
+        let wav = tempRoot.appendingPathComponent("Recordings/\(name)")
         try Data(count: RecordingStore.emptyWAVByteCount + 1).write(to: wav)
 
         let store = RecordingStore(rootDirectory: tempRoot)
 
-        XCTAssertEqual(store.recordings.map(\.audioFileName), ["crashed.wav"])
+        XCTAssertEqual(store.recordings.map(\.audioFileName), [name])
         XCTAssertEqual(store.libraryLoadIssue?.kind, .undecodable)
     }
 
@@ -262,14 +263,17 @@ final class RecordingStoreCorruptLoadTests: XCTestCase {
     /// sidecars.
     func test_compression_leftovers_are_not_recovered_as_recordings() throws {
         let first = RecordingStore(rootDirectory: tempRoot)
-        first.add(Recording(title: "Compressed", source: .microphone, audioFileName: "done.m4a"))
+        // Mila's own names, so it is the leftover rule that excludes them.
+        let done = "Recording 2026-01-02T03-04-05Z-7BC736"
+        first.add(Recording(title: "Compressed", source: .microphone, audioFileName: "\(done).m4a"))
         try Data(count: RecordingStore.emptyWAVByteCount + 1)
-            .write(to: recordingsDir.appendingPathComponent("done.wav"))
-        try Data(count: 1024).write(to: recordingsDir.appendingPathComponent("stray.m4a"))
+            .write(to: recordingsDir.appendingPathComponent("\(done).wav"))
+        try Data(count: 1024)
+            .write(to: recordingsDir.appendingPathComponent("Recording 2026-01-02T03-04-06Z-00AF19.m4a"))
 
         let relaunched = RecordingStore(rootDirectory: tempRoot)
 
-        XCTAssertEqual(relaunched.recordings.map(\.audioFileName), ["done.m4a"])
+        XCTAssertEqual(relaunched.recordings.map(\.audioFileName), ["\(done).m4a"])
         XCTAssertTrue(relaunched.consumePendingRecoveryIDs().isEmpty)
     }
 
@@ -278,16 +282,17 @@ final class RecordingStoreCorruptLoadTests: XCTestCase {
     /// sharing its sidecars — nor, when the row was in Recently Deleted, as
     /// a live one.
     func test_a_dropped_m4a_rows_leftover_wav_is_not_recovered_too() throws {
-        try writeStoreWithDroppedRow(["audioFileName": "lost.m4a",
+        let lost = "Recording 2026-01-02T03-04-05Z-7BC736"
+        try writeStoreWithDroppedRow(["audioFileName": "\(lost).m4a",
                                       "deletedAt": "2026-01-02T03:04:05Z"])
-        try Data(count: 1024).write(to: recordingsDir.appendingPathComponent("lost.m4a"))
+        try Data(count: 1024).write(to: recordingsDir.appendingPathComponent("\(lost).m4a"))
         try Data(count: RecordingStore.emptyWAVByteCount + 1)
-            .write(to: recordingsDir.appendingPathComponent("lost.wav"))
+            .write(to: recordingsDir.appendingPathComponent("\(lost).wav"))
 
         let relaunched = RecordingStore(rootDirectory: tempRoot)
 
-        XCTAssertEqual(relaunched.recordings.map(\.audioFileName).sorted(), ["keep.wav", "lost.m4a"])
-        XCTAssertNotNil(relaunched.recordings.first { $0.audioFileName == "lost.m4a" }?.deletedAt)
+        XCTAssertEqual(relaunched.recordings.map(\.audioFileName).sorted(), ["\(lost).m4a", "keep.wav"])
+        XCTAssertNotNil(relaunched.recordings.first { $0.audioFileName == "\(lost).m4a" }?.deletedAt)
         XCTAssertTrue(relaunched.consumePendingRecoveryIDs().isEmpty)
     }
 
