@@ -33,8 +33,8 @@ run it locally any time: `scripts/check-release-notes.sh 1.8.14`.
   instead.
 - **Don't use Markdown links — they are NOT converted either.** `[text](https://…)`
   reaches the popup as that raw code. Write contributor names as plain
-  `@name`. Shipped this way in 2.0.0-beta.3, 2.0.0-beta.4 and 2.0.0 (corrected
-  in the feed afterwards for 2.0.0).
+  `@name`. Shipped this way in 1.9.5-beta.1, 1.9.5, 2.0.0-beta.3, 2.0.0-beta.4
+  and 2.0.0 (corrected in the feed afterwards for 2.0.0).
 - Cover only the user-visible changes in this version.
 
 Example (`v1.8.14.md`):
