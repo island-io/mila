@@ -269,6 +269,22 @@ final class MeetingPromptLanguageTests: XCTestCase {
         }
     }
 
+    /// The user picks a language but doesn't start, and the call goes on without
+    /// Mila. After a long call, the next one is another meeting.
+    func test_an_unanswered_pick_isnt_there_for_the_next_meeting() async throws {
+        for (minutes, expected) in [(1, RecordingLanguage.english), (60, .hebrew)] {
+            makeCoordinator()
+            try beginCall().language = .english
+            wait(seconds: 10)
+            XCTAssertNil(coordinator.card)
+            time += .seconds(minutes * 60)
+            endCall()
+            time += .seconds(3 * 60)
+            XCTAssertEqual(try beginCall().language, expected, "after \(minutes) minutes")
+            XCTAssertEqual(savedLanguage, .hebrew)
+        }
+    }
+
     func test_a_newer_choice_or_a_recording_drops_the_pick_of_a_call_that_left() async throws {
         for records in [false, true] {
             makeCoordinator()

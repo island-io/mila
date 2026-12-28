@@ -204,8 +204,12 @@ final class MeetingPromptCoordinator: ObservableObject {
         var mustAsk = false
         /// The language the user picked for this call. It may take more than one
         /// prompt until the call is recorded.
-        var pickedLanguage: RecordingLanguage?
+        var pick: Pick?
     }
+    /// `until`: when a call that begins is no longer taken for the one the user
+    /// picked this for. Counted from when the prompt closed: after a long call
+    /// the next one is another meeting.
+    private typealias Pick = (language: RecordingLanguage, until: ContinuousClock.Instant)
     /// A start that is under way, including one that is being taken back.
     private struct Start {
         let appID: String
@@ -236,7 +240,7 @@ final class MeetingPromptCoordinator: ObservableObject {
     /// that begins before this is asked about too.
     private var askUntil: [String: ContinuousClock.Instant] = [:]
     /// Per app: the language picked for its last call, in case that comes back.
-    private var picksOfEndedCalls: [String: (language: RecordingLanguage, until: ContinuousClock.Instant)] = [:]
+    private var picksOfEndedCalls: [String: Pick] = [:]
     /// Apps that were in a call when detection was turned off. The call may
     /// still be on when it is turned on again.
     private var inCallWhenTurnedOff: Set<String> = []
@@ -329,7 +333,7 @@ final class MeetingPromptCoordinator: ObservableObject {
             var meeting = Meeting(app: app)
             meeting.mustAsk = askUntil[app.bundleID].map { now() < $0 } == true || !userIsHere
                 || detector.readsWindowTitles
-            if let pick = picksOfEndedCalls[app.bundleID], now() < pick.until { meeting.pickedLanguage = pick.language }
+            if let pick = picksOfEndedCalls[app.bundleID], now() < pick.until { meeting.pick = pick }
             meetings.append(meeting)
         }
         noteRecording()
@@ -348,8 +352,7 @@ final class MeetingPromptCoordinator: ObservableObject {
         if let prompt = card?.prompt, prompt.kind == .start, prompt.app == app { hidePanel() }
         if let index = meetings.firstIndex(where: { $0.app == app }) {
             let ended = meetings.remove(at: index)
-            picksOfEndedCalls[app.bundleID] = ended.offer == .declined ? nil
-                : ended.pickedLanguage.map { ($0, now() + Self.sameCallWindow) }
+            picksOfEndedCalls[app.bundleID] = ended.offer == .declined ? nil : ended.pick
             // A call that is recorded to its end is over, and the next one is new.
             if ended.offer == .declined || (ended.mustAsk && recordingURL == nil) {
                 askUntil[app.bundleID] = now() + Self.sameCallWindow
@@ -403,7 +406,7 @@ final class MeetingPromptCoordinator: ObservableObject {
 
     /// A newer choice was made somewhere else.
     private func forgetPickedLanguages() {
-        for index in meetings.indices { meetings[index].pickedLanguage = nil }
+        for index in meetings.indices { meetings[index].pick = nil }
         picksOfEndedCalls.removeAll()
         pendingStart?.pickedLanguage = nil
     }
@@ -425,7 +428,7 @@ final class MeetingPromptCoordinator: ObservableObject {
             meetings[index].mustAsk = true
             if automatic ? isForAuto(meetings[index]) : meetings[index].offer != .declined {
                 meetings[index].offer = .made
-                meetings[index].pickedLanguage = nil
+                meetings[index].pick = nil
             }
         }
     }
@@ -574,7 +577,7 @@ final class MeetingPromptCoordinator: ObservableObject {
         updateMeeting(prompt.app) { $0.offer = .made; $0.mustAsk = true }
         let cancellation = CaptureStartCancellation(screenIsLocked: screenIsLocked)
         pendingStart = Start(appID: prompt.app.bundleID, automatic: prompt.automatic, cancellation: cancellation,
-                             pickedLanguage: meeting.pickedLanguage)
+                             pickedLanguage: meeting.pick?.language)
         Task {
             let url = await actions.startMeetingRecording(language: { pendingStart?.pickedLanguage },
                                                           cancellation: cancellation, automatic: !clicked)
@@ -616,7 +619,7 @@ final class MeetingPromptCoordinator: ObservableObject {
                                      mode: settings.mode(forBundleID: prompt.app.bundleID),
                                      canChangeMode: !settings.appModesAreManaged,
                                      languageSettings: actions.languageSettings,
-                                     pickedLanguage: meetings.first { $0.app == prompt.app }?.pickedLanguage)
+                                     pickedLanguage: meetings.first { $0.app == prompt.app }?.pick?.language)
         self.card = card
         if !headless { showPanel(for: card) }
     }
@@ -667,7 +670,8 @@ final class MeetingPromptCoordinator: ObservableObject {
 
     private func hidePanel() {
         if let card, card.prompt.kind == .start {
-            updateMeeting(card.prompt.app) { $0.pickedLanguage = card.pickedLanguage }
+            let pick = card.pickedLanguage.map { ($0, now() + Self.sameCallWindow) }
+            updateMeeting(card.prompt.app) { $0.pick = pick }
             card.closeLanguageMenu()
         }
         card = nil
