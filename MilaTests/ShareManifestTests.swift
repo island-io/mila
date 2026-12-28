@@ -243,9 +243,7 @@ final class ShareManifestTests: XCTestCase {
             // Local repair bookkeeping; set so the key-set test sees the key.
             untranscribedSpans: [UntranscribedSpan(start: 12, end: 15.5)],
             // The sender's last failure; set so the key-set test sees the key.
-            transcriptionFailureReason: "Remote server returned HTTP 400.",
-            // Set so the key-set test sees the key.
-            awaitsSpeakerPass: true)
+            transcriptionFailureReason: "Remote server returned HTTP 400.")
     }
 
     func test_payload_strips_machine_specific_fields_and_keeps_content() throws {
@@ -354,8 +352,6 @@ final class ShareManifestTests: XCTestCase {
             // the receiver imports a completed transcript, which has no
             // failure to explain.
             "transcriptionFailureReason",
-            // Work the SENDER's app still has to do (#491).
-            "awaitsSpeakerPass",
         ]
         let storeEncoder = JSONEncoder()
         storeEncoder.dateEncodingStrategy = .iso8601

@@ -111,22 +111,6 @@ final class TranscriptionServiceSpeakerCarryTests: XCTestCase {
                        "the completed row carries none of them — which is why they need their own hand-over")
     }
 
-    /// The pass labelled every line itself, so the late speaker pass that was
-    /// still owed (#491) is not run on top of it.
-    func test_a_finished_pass_settles_an_owed_speaker_pass() async throws {
-        var recording = try TestRecordingFixture.make(in: store, title: "Owed").recording
-        recording.awaitsSpeakerPass = true
-        store.update(recording)
-        await stub.setDefaultCanned([TranscriptSegment(start: 0, end: 0.5, text: "hello")])
-
-        service.enqueue(try XCTUnwrap(store.recordings.first { $0.id == recording.id }))
-        await service.waitForIdle()
-
-        let stored = try XCTUnwrap(store.recordings.first { $0.id == recording.id })
-        XCTAssertEqual(stored.status, .completed)
-        XCTAssertFalse(stored.awaitsSpeakerPass)
-    }
-
     /// The ordering the repair depends on. `matchAfterPass` runs off
     /// `onTranscriptionCompleted` and invalidates the recording's
     /// observations immediately, so a hand-over that arrived afterwards would

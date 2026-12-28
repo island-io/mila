@@ -1113,10 +1113,7 @@ struct MilaApp: App {
                 .onChange(of: needsWarmLocalModel, initial: true) { _, _ in
                     syncLocalModelRetention()
                 }
-                .task {
-                    await diarizationSettings.runHealthCheck()
-                    await actions.resumeSpeakerPasses(after: diarizationSettings.healthCheckResult)
-                }
+                .task { await diarizationSettings.runHealthCheck() }
                 .task { await diarizationSettings.runStartupCheckDepsIfNeeded() }
                 .task { await diarizationSettings.startAutoBootstrapIfNeeded() }
                 .onAppear { wireDelegate() }

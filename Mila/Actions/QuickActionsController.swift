@@ -1779,10 +1779,6 @@ final class QuickActionsController: ObservableObject {
             updated.actionItems = nil
         }
         updated.status = liveTranscriptIsAuthoritative ? .completed : .pending
-        // Saved with the row, so quitting before the pass ends doesn't lose the
-        // missing labels: see `resumeSpeakerPasses`.
-        updated.awaitsSpeakerPass = liveDiarizerTimedOut && liveTranscriptIsAuthoritative
-            && transcription.isDiarizationConfigured
         // `update` reports whether the `.txt` sidecar AND recordings.json
         // actually landed on disk. Both used to fail silently, so the handoff
         // could name an id whose transcript a separate process still reads as
@@ -2095,9 +2091,9 @@ final class QuickActionsController: ObservableObject {
     /// real audio session that CI can't spin up, but the tail itself is
     /// pure store + service work and is the part this PR decoupled.
     ///
-    /// `speakersWereCorrected`: the user already changed speakers by hand, or
-    /// may have, so the offline pass, which would replace them, is skipped.
-    /// After a timeout it runs anyway, but only adds missing labels.
+    /// `speakersWereCorrected`: the user already changed speakers by hand, so
+    /// the offline pass, which would replace them, is skipped. After a timeout
+    /// it runs anyway, but only adds missing labels.
     func finalizeTail(for recording: Recording, liveTranscriptIsAuthoritative: Bool,
                       liveDiarizerTimedOut: Bool = false,
                       speakersWereCorrected: Bool = false) {
@@ -2195,12 +2191,6 @@ final class QuickActionsController: ObservableObject {
                         updated = self.fillInSpeakers(from: relabelled, recordingID: id) ?? current
                     } else {
                         updated = current
-                        // It failed. Like any failed pass it isn't run again,
-                        // unless quitting is what ended it.
-                        if updated.awaitsSpeakerPass, !transcription.isShuttingDown {
-                            updated.awaitsSpeakerPass = false
-                            self.store.update(updated)
-                        }
                     }
                 }
                 // Write the SRT sidecar, then produce the summary in the
@@ -2222,15 +2212,6 @@ final class QuickActionsController: ObservableObject {
                 // and the m4a transcode below, neither of which touches the
                 // transcript's speakers. (Issue #211.)
                 self.transcription.endSpeakerFinalization(id)
-                // From here on the text goes to an LLM: not when Mila is
-                // quitting, which would leave the LLM's process running, nor
-                // when the recording was moved to Recently Deleted during the
-                // pass.
-                if transcription.isShuttingDown { return }
-                if self.store.recordings.first(where: { $0.id == id })?.isTrashed == true {
-                    await self.store.compressRecordingAudio(id: id)
-                    return
-                }
                 // Mark this fresh completion pending for Obsidian export (if
                 // enabled) BEFORE kicking the summarizer, since a skip fires
                 // the completion hook synchronously.
@@ -2292,38 +2273,6 @@ final class QuickActionsController: ObservableObject {
             && Set(recording.speakerNames.values).isSubset(of: kept.values)
     }
 
-    /// Run the speaker passes that quitting Mila cut short, one at a time: each
-    /// is a heavy Python process. Called at launch, once `health` says whether
-    /// speaker detection works: a pass on a runtime still to be repaired would
-    /// fail, and a failed pass is not repeated.
-    func resumeSpeakerPasses(after health: SpeakerDiarizer.HealthCheckResult?) async {
-        guard !isResumingSpeakerPasses else { return }
-        isResumingSpeakerPasses = true
-        defer { isResumingSpeakerPasses = false }
-        let owed = store.recordings.filter { $0.awaitsSpeakerPass && !$0.isTrashed }
-        guard health?.ok == true, transcription.isDiarizationConfigured else {
-            // No speakers this time, so don't hold back the summary for them.
-            for recording in owed where finalizeTasks[recording.id] == nil {
-                summarizer?.summarizeIfNeeded(recording)
-            }
-            return
-        }
-        for id in owed.map(\.id) {
-            guard finalizeTasks[id] == nil,
-                  let recording = store.recordings.first(where: { $0.id == id }),
-                  recording.awaitsSpeakerPass, recording.status == .completed, !recording.isTrashed,
-                  // Its audio file is about to be replaced: the next time.
-                  !store.audioTrimPendingIDs.contains(id),
-                  FileManager.default.fileExists(atPath: store.audioURL(for: recording).path) else { continue }
-            // Speakers may have been corrected before Mila was quit.
-            finalizeTail(for: recording, liveTranscriptIsAuthoritative: true, liveDiarizerTimedOut: true,
-                         speakersWereCorrected: true)
-            await finalizeTasks[id]?.value
-        }
-    }
-
-    private var isResumingSpeakerPasses = false
-
     /// Add the labels the live diarizer didn't get to, and change none that
     /// are there: see `SpeakerNameRemapper.fillingIn`. Returns the row as
     /// written, or nil if the recording left the store mid-pass.
@@ -2334,7 +2283,6 @@ final class QuickActionsController: ObservableObject {
         current.segments = SpeakerNameRemapper.fillingIn(
             current.segments, from: labelled,
             reserved: Set(current.speakerNames.keys).union(current.speakerNameSuggestions.map(\.speaker)))
-        current.awaitsSpeakerPass = false
         store.update(current)
         // The live diarizer may have heard someone who has neither a line nor
         // a name. A new speaker can have that number now and must not get that
@@ -2411,7 +2359,6 @@ final class QuickActionsController: ObservableObject {
             ? SpeakerNameRemapper.dominantOldIDsFromPartialLabels(from: preRediarize, to: rediarized)
             : SpeakerNameRemapper.dominantOldIDs(from: preRediarize, to: rediarized)
         current.segments = rediarized
-        current.awaitsSpeakerPass = false
         current.speakerNames = SpeakerNameRemapper.remap(names: namesBeforeRekey,
                                                          dominantOldIDs: newToOld)
         // Pending name suggestions are keyed to the OLD ids. They carry no

@@ -424,12 +424,10 @@ final class RecordingStore: ObservableObject {
         // "file not found" and the recording would be stuck `.failed` with the
         // OLD transcript. By bailing when the status is no longer `.completed`,
         // we leave the WAV untouched for the in-flight pass; that pass will
-        // re-spawn compression when it finishes. Likewise for a speaker pass
-        // that started meanwhile.
+        // re-spawn compression when it finishes.
         guard let idx = recordings.firstIndex(where: { $0.id == id }),
               recordings[idx].audioFileName == rec.audioFileName,
-              recordings[idx].status == .completed,
-              !(isTranscriptEditBlocked?(id) ?? false) else {
+              recordings[idx].status == .completed else {
             try? FileManager.default.removeItem(at: dst)
             return
         }

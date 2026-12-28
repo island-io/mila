@@ -253,15 +253,6 @@ struct Recording: Identifiable, Codable, Hashable {
     /// `StoredRecording`.
     var untranscribedSpans: [UntranscribedSpan]?
 
-    /// Speaker labels are missing and the offline pass that fills them in has
-    /// not finished (#491). Set when a recording is saved after its live
-    /// diarizer timed out, cleared when that pass ends; one still set at
-    /// launch means Mila was quit in between, and the pass is run again.
-    /// Omitted from recordings.json when false. Neither mirrored in MilaKit's
-    /// `StoredRecording` nor carried in a `.milashare`: it only says what this
-    /// app still has to do.
-    var awaitsSpeakerPass: Bool
-
     /// Why the last transcription pass failed, in words the user can act on
     /// — the server's own refusal ("Remote server returned HTTP 400: …
     /// too large for this model"), a missing model, unusable audio (#376).
@@ -442,8 +433,7 @@ struct Recording: Identifiable, Codable, Hashable {
          retranscriptionPriorState: RetranscriptionPriorState? = nil,
          speakerNameSuggestions: [SpeakerNameSuggestion] = [],
          untranscribedSpans: [UntranscribedSpan]? = nil,
-         transcriptionFailureReason: String? = nil,
-         awaitsSpeakerPass: Bool = false) {
+         transcriptionFailureReason: String? = nil) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
@@ -472,7 +462,6 @@ struct Recording: Identifiable, Codable, Hashable {
         self.speakerNameSuggestions = speakerNameSuggestions
         self.untranscribedSpans = untranscribedSpans
         self.transcriptionFailureReason = transcriptionFailureReason
-        self.awaitsSpeakerPass = awaitsSpeakerPass
     }
 
     var isTrashed: Bool { deletedAt != nil }
@@ -517,7 +506,7 @@ struct Recording: Identifiable, Codable, Hashable {
              summary, actionItems, voiceMemoUniqueID, voiceMemoFolderUUID,
              speakerNames, summaryLanguage, sharedBy, sharedAt, transcriptionDeferredAt,
              retranscriptionPriorState, speakerNameSuggestions,
-             untranscribedSpans, transcriptionFailureReason, awaitsSpeakerPass
+             untranscribedSpans, transcriptionFailureReason
         // `fullText` deliberately excluded — lives in a sidecar .txt file.
         // Legacy records that had it inline are decoded via the custom init.
         case fullText
@@ -568,7 +557,6 @@ struct Recording: Identifiable, Codable, Hashable {
         // the explanation under a failed row, never the library.
         self.transcriptionFailureReason = (try? c.decodeIfPresent(String.self,
                                                                   forKey: .transcriptionFailureReason)) ?? nil
-        self.awaitsSpeakerPass = (try? c.decodeIfPresent(Bool.self, forKey: .awaitsSpeakerPass)) ?? false
         // Legacy records still have fullText inline; new records leave it
         // empty here and RecordingStore loads it from the sidecar .txt.
         self.fullText = try c.decodeIfPresent(String.self, forKey: .fullText) ?? ""
@@ -618,7 +606,6 @@ struct Recording: Identifiable, Codable, Hashable {
         // Omitted when nil — every row that never failed — so those encode
         // byte-identically to what the previous release wrote.
         try c.encodeIfPresent(transcriptionFailureReason, forKey: .transcriptionFailureReason)
-        if awaitsSpeakerPass { try c.encode(true, forKey: .awaitsSpeakerPass) }
         // fullText intentionally omitted — sidecar .txt is the source of truth.
     }
 
