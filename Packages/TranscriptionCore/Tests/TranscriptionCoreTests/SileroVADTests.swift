@@ -113,4 +113,65 @@ final class SileroVADTests: XCTestCase {
         XCTAssertTrue(speech2, "speech call 2")
         XCTAssertFalse(noiseAfterSpeech, "noise after speech must stay non-speech")
     }
+
+    // MARK: - Speech segments (#465)
+
+    private func fixture(_ name: String) throws -> [Float] {
+        try WAVReader.loadSamples(url: Self.fixturesDir.appendingPathComponent("\(name).wav"))
+    }
+
+    private func seconds(_ samples: [Float]) -> Double {
+        Double(samples.count) / Double(WhisperAudioFormat.sampleRate)
+    }
+
+    private func overlap(_ spans: [SpeechSpan], _ from: Double, _ to: Double) -> Double {
+        spans.reduce(0) { $0 + max(0, min($1.end, to) - max($1.start, from)) }
+    }
+
+    /// The times are in seconds. whisper.cpp reports centiseconds, so a missed
+    /// conversion would put them far past the end of the clip.
+    func test_speech_segments_are_seconds_inside_the_clip() async throws {
+        let vad = try makeVAD()
+        for name in ["en_hello_world", "en_meeting_notes", "he_technical"] {
+            let samples = try fixture(name)
+            let duration = seconds(samples)
+            let found = await vad.speechSegments(samples)
+            let spans = try XCTUnwrap(found, name)
+
+            XCTAssertFalse(spans.isEmpty, name)
+            for span in spans {
+                XCTAssertLessThan(span.start, span.end, name)
+                XCTAssertGreaterThanOrEqual(span.start, 0, name)
+                XCTAssertLessThanOrEqual(span.end, duration + 0.2, name)
+            }
+            XCTAssertGreaterThan(overlap(spans, 0, duration), 0.4 * duration, name)
+        }
+    }
+
+    func test_silence_has_no_speech_segments() async throws {
+        let vad = try makeVAD()
+        let silence = [Float](repeating: 0, count: Int(WhisperAudioFormat.sampleRate) * 3)
+
+        let spans = await vad.speechSegments(silence)
+
+        XCTAssertEqual(spans, [])
+    }
+
+    /// Why the detection copy exists: speech far quieter than the speech before
+    /// it was not detected (#465). Asserts only that the copy gets both found.
+    func test_quiet_speech_after_loud_speech_is_found_on_the_detection_copy() async throws {
+        let vad = try makeVAD()
+        let speech = try fixture("en_meeting_notes")
+        let quiet = speech.map { $0 * 0.01 }  // 40 dB down
+        let gap = [Float](repeating: 0, count: Int(WhisperAudioFormat.sampleRate) * 2)
+        let samples = gap + speech + gap + quiet + gap
+
+        let found = await vad.speechSegments(SpeechChunking.detectionCopy(samples))
+        let spans = try XCTUnwrap(found)
+
+        let length = seconds(speech)
+        XCTAssertGreaterThan(overlap(spans, 2, 2 + length), 0.4 * length, "loud part: \(spans)")
+        XCTAssertGreaterThan(overlap(spans, 4 + length, 4 + 2 * length), 0.4 * length,
+                             "quiet part: \(spans)")
+    }
 }

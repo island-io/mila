@@ -316,6 +316,42 @@ final class TranscriptionDeferralTests: XCTestCase {
                        "a stale cancellation flag swallowed the Transcribe")
     }
 
+    // MARK: - Deleted for good
+
+    /// A recording in Recently Deleted can still be queued. Deleting it for
+    /// good (a bulk or Delete-key delete, the context menu, Empty Trash) must
+    /// drop that run, as the Queue's Remove does, rather than leave whisper
+    /// to start on audio that is gone.
+    func test_a_permanent_delete_drops_the_recordings_queued_run() async throws {
+        let blocker = try TestRecordingFixture.make(in: store, title: "Blocker")
+        let doomed = try TestRecordingFixture.make(in: store, title: "Doomed")
+        await stub.setDefaultDelay(0.4)
+        service.enqueue(blocker.recording)
+        service.enqueue(doomed.recording)
+        await waitUntilActive(blocker.recording.id)
+
+        store.softDelete(try row(doomed.recording.id))
+        XCTAssertEqual(store.permanentlyDelete(ids: [doomed.recording.id]), 1)
+
+        XCTAssertFalse(service.isQueuedOrActive(doomed.recording.id), "dropped in the same turn as the delete")
+        await service.waitForIdle()
+        let whisperRuns = await stub.transcribeCalls.count
+        XCTAssertEqual(whisperRuns, 1, "whisper ran for the blocker only")
+    }
+
+    /// An id with no run is NOT flagged ahead of time: nothing would consume
+    /// the flag, and a `.milashare` re-import brings the same id back, whose
+    /// first Transcribe a leftover flag would swallow.
+    func test_cancelling_runs_for_a_delete_leaves_an_idle_recording_unflagged() async throws {
+        let id = try makeFinished("Idle")
+
+        service.cancelRuns(forDeleting: [id])
+        transcribeAgain(id)
+        await service.waitForIdle()
+
+        XCTAssertEqual(try row(id).status, .completed, "a leftover cancellation flag swallowed the Transcribe")
+    }
+
     // MARK: - Nothing to stop
 
     /// A `.pending` row that isn't queued is still being finalized by

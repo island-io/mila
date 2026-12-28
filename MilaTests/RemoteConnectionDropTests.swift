@@ -353,6 +353,36 @@ final class RemoteConnectionDropTests: XCTestCase {
         XCTAssertNil(service.lastError)
     }
 
+    /// A span read while the drive is away would be marked unreadable, which
+    /// is never retried. Once it is back, the header is still unfinished.
+    func test_finalize_waits_for_the_file_and_repairs_its_header_before_reading_a_span() async throws {
+        let audioURL = try writeAudio(Self.speech(seconds: 1.2) + Self.silence(seconds: 1)
+                                      + Self.speech(seconds: 1.2))
+        var wav = try Data(contentsOf: audioURL)
+        let size = try XCTUnwrap(wav.range(of: Data("data".utf8))).upperBound
+        wav.replaceSubrange(size..<size + 4, with: Data(count: 4))
+        try FileManager.default.removeItem(at: audioURL)
+
+        transcriber.useVAD = true
+        transcriber.start(language: "en")
+        await engine.setFailure(RemoteWhisperEngine.RemoteError.http(status: 500, body: "hiccup"))
+        transcriber.ingest(ArraySlice(Self.speech(seconds: 1.2) + Self.silence(seconds: 1)))
+        let marked = await waitUntil { self.transcriber.untranscribedSpans.count == 1 }
+        XCTAssertTrue(marked)
+        await engine.setFailure(nil)
+        transcriber.ingest(ArraySlice(Self.speech(seconds: 1.2)))
+        transcriber.pauseBoundary()
+        await transcriber.transcribeNow()
+
+        await transcriber.recoverUntranscribedAudio(from: audioURL)
+        XCTAssertEqual(transcriber.untranscribedSpans.map(\.isRetryable), [true])
+
+        try wav.write(to: audioURL)
+        await transcriber.recoverUntranscribedAudio(from: audioURL)
+        XCTAssertTrue(transcriber.untranscribedSpans.isEmpty)
+        XCTAssertEqual(transcriber.segments.count, 2)
+    }
+
     func test_finalize_keeps_spans_that_still_fail() async throws {
         let audioURL = try writeAudio(Self.speech(seconds: 1.2) + Self.silence(seconds: 1)
                                       + Self.speech(seconds: 1.2))
@@ -445,6 +475,30 @@ final class RemoteConnectionDropTests: XCTestCase {
                        "a refusal of one span must not stop the next from being filled")
         let calls = await engine.transcribeCalls
         XCTAssertEqual(calls, 2)
+    }
+
+    /// The file can go away at any point before a span is read. That says
+    /// nothing about the audio, so the span must stay retryable.
+    func test_a_span_whose_file_is_away_can_be_retried_when_it_returns() async throws {
+        let audioURL = store.freshAudioURL(suggestedName: "Away")
+        let spans = [UntranscribedSpan(start: 0.5, end: 1.5)]
+        let recording = Recording(
+            title: "Away", duration: 4, source: .meeting,
+            audioFileName: audioURL.lastPathComponent, status: .completed, language: "en",
+            segments: [TranscriptSegment(start: 3, end: 4, text: "later")],
+            fullText: "later",
+            untranscribedSpans: spans)
+        store.add(recording)
+
+        await service.retryUntranscribedSpans(of: recording.id)
+        XCTAssertEqual(store.recordings.first { $0.id == recording.id }?.untranscribedSpans, spans)
+        XCTAssertNotNil(service.lastError, "a retry the user asked for must say it did nothing")
+
+        try TestSupport.writeSineWav(at: audioURL, durationSeconds: 4)
+        await service.retryUntranscribedSpans(of: recording.id)
+        let row = try XCTUnwrap(store.recordings.first { $0.id == recording.id })
+        XCTAssertNil(row.untranscribedSpans)
+        XCTAssertEqual(row.segments.count, 2)
     }
 
     func test_a_span_with_no_audio_on_disk_stays_missing() async throws {

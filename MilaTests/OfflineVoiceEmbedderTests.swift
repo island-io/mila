@@ -441,6 +441,40 @@ final class OfflineVoiceEmbedderTests: XCTestCase {
                      "a stranger stays unnamed rather than borrowing the only stored profile")
     }
 
+    /// The summary a pass starts waits on `awaitMatch` before building its
+    /// call, so the names have to be on the row when it returns — and only
+    /// that recording's match counts.
+    func test_awaitMatch_waits_for_that_recordings_match_only() async throws {
+        let w = try makeWorld(threshold: 0.7)
+        w.profiles.updateProfile(name: "Alice", embedding: aliceStored, sampleCount: 10)
+        w.probe.returns(["SPEAKER_00": aliceSpeaking, "SPEAKER_01": strangerSpeaking])
+
+        w.embedder.matchAfterPass(recordingID: w.recordingID)
+        let otherWaited = await w.embedder.awaitMatch(for: UUID())
+        XCTAssertFalse(otherWaited, "another recording's match is not waited for")
+
+        let waited = await w.embedder.awaitMatch(for: w.recordingID)
+        XCTAssertTrue(waited)
+        XCTAssertEqual(row(w).speakerNames["SPEAKER_00"], "Alice",
+                       "the match's names are on the row when the wait returns")
+        let again = await w.embedder.awaitMatch(for: w.recordingID)
+        XCTAssertFalse(again, "nothing left to wait for")
+    }
+
+    /// An on-demand learn writes a profile, not labels, so it is not what a
+    /// summary waits for.
+    func test_awaitMatch_does_not_wait_for_an_on_demand_learn() async throws {
+        let w = try makeWorld()
+        w.probe.returns(["SPEAKER_00": aliceSpeaking])
+        w.store.setSpeakerName("Alice", forSpeaker: "SPEAKER_00", recordingID: w.recordingID)
+        w.embedder.learnNamedSpeaker(recordingID: w.recordingID,
+                                     rawID: "SPEAKER_00", name: "Alice")
+
+        let waited = await w.embedder.awaitMatch(for: w.recordingID)
+        XCTAssertFalse(waited)
+        await w.embedder.awaitPending()
+    }
+
     /// **Finding: auto-matching ignored the user's similarity slider**,
     /// taking `match`'s 0.55 default. Someone who tightened it because of
     /// false matches got the tighter threshold live and the loose one here —

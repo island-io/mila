@@ -152,7 +152,7 @@ final class RecognisedSpeakerAssigner {
         // Persistence is `setSpeakerName`'s job, not this loop's — one
         // recognition must fold into the stored centroid exactly once.
         // `setSpeakerName` synchronously fires `store.onSpeakerNamed`, which
-        // `MilaApp.init` wires to `SpeakerProfileStore.updateProfile`. This
+        // `VoiceProfileNaming` wires to `SpeakerProfileStore.updateProfile`. This
         // used to *also* call `updateProfile` directly with the same entry,
         // so every recognised speaker merged twice per recording: the
         // centroid value survives that (a weighted average of x with x is x)

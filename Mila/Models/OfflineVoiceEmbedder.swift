@@ -113,8 +113,10 @@ final class OfflineVoiceEmbedder {
     private let embed: Embed
 
     /// In-flight extractions, keyed by a token so each clears its own entry.
-    /// Exists for `awaitPending()` — see there.
-    private var pending: [UUID: Task<Void, Never>] = [:]
+    /// `matching` is the recording a `matchAfterPass` extraction is for (nil
+    /// for an on-demand learn, which writes no labels). Exists for
+    /// `awaitPending()` and `awaitMatch(for:)` — see there.
+    private var pending: [UUID: (matching: UUID?, task: Task<Void, Never>)] = [:]
 
     /// What the pass whose completion is being announced right now took off
     /// the row, waiting for the `matchAfterPass` that follows it.
@@ -170,7 +172,8 @@ final class OfflineVoiceEmbedder {
             await MainActor.run {
                 guard self.settings.isConfigured else { return }
                 // The name must still be the one this extraction was for.
-                guard let live = self.store?.recordings.first(where: { $0.id == recordingID }),
+                guard let store = self.store,
+                      let live = store.recordings.first(where: { $0.id == recordingID }),
                       !live.isTrashed,
                       live.speakerNames[rawID] == name else {
                     embedLog.log("on-demand embedding discarded: \(rawID, privacy: .public) is no longer that name")
@@ -194,7 +197,11 @@ final class OfflineVoiceEmbedder {
                                        observedCount: 1,
                                        profileName: nil as String?)],
                                      for: recordingID)
-                self.profiles.updateProfile(name: name, embedding: centroid, sampleCount: 1)
+                self.profiles.updateProfile(name: name, embedding: centroid, sampleCount: 1,
+                                            for: .init(rawID, in: live))
+                // The name was handed to the library writer before the
+                // extraction started, so nothing else will confirm it.
+                self.profiles.confirmNames(in: recordingID, onceSavedBy: store)
                 embedLog.log("on-demand voice profile saved for \(rawID, privacy: .public)")
             }
         }
@@ -238,8 +245,12 @@ final class OfflineVoiceEmbedder {
     /// existed. It is the common case, not the corner: the snapshots do not
     /// survive a relaunch and the names do.
     ///
-    /// Nothing is written here. The worst this call can do is leave a stale
-    /// value in one slot, which the next `matchAfterPass` discards.
+    /// Each contribution is noted in its profile as one whose name is not on
+    /// the row (`SpeakerProfileStore.noteClearedName`), because the re-match
+    /// takes seconds and a crash before it is saved would leave the voice
+    /// counted with no name to show for it (#433). Nothing else is written
+    /// here. The worst the slot can do is hold a stale value, which the next
+    /// `matchAfterPass` discards.
     func notePassClearedSpeakerNames(_ previousNames: [String: String], for recordingID: UUID) {
         clearedByPass = nil
         guard settings.isConfigured, !previousNames.isEmpty else { return }
@@ -265,6 +276,10 @@ final class OfflineVoiceEmbedder {
         }
         clearedByPass = ClearedSpeakerNames(recordingID: recordingID,
                                             contributions: contributions)
+        for (name, contribution) in contributions.sorted(by: { $0.key < $1.key }) {
+            profiles.noteClearedName(name, in: recordingID,
+                                     embedding: contribution.centroid, sampleCount: contribution.count)
+        }
     }
 
     /// Consume the slot. Unconditional: a value for a different recording is
@@ -359,7 +374,7 @@ final class OfflineVoiceEmbedder {
               rec.speakerNames.isEmpty else { return }
         let spans = Self.longestSpans(in: rec)
         guard !spans.isEmpty else { return }
-        spawn { [self] in
+        spawn(matching: recordingID) { [self] in
             let embeddings = await extract(spans: spans, for: recordingID)
             guard !embeddings.isEmpty else { return }
             await MainActor.run {
@@ -513,20 +528,40 @@ final class OfflineVoiceEmbedder {
 
     // MARK: - Test seam
 
-    private func spawn(_ body: @escaping @Sendable () async -> Void) {
+    private func spawn(matching recordingID: UUID? = nil,
+                       _ body: @escaping @Sendable () async -> Void) {
         let token = UUID()
-        pending[token] = Task.detached(priority: .utility) { [weak self] in
+        pending[token] = (recordingID, Task.detached(priority: .utility) { [weak self] in
             await body()
             await MainActor.run { self?.pending[token] = nil }
-        }
+        })
     }
 
     /// Await every in-flight extraction. Test seam only — nothing in the app
     /// waits on these, by design: they are background corrections, and the
     /// UI stays responsive while Python runs.
     func awaitPending() async {
-        while let task = pending.values.first {
-            _ = await task.value
+        while let entry = pending.values.first {
+            _ = await entry.task.value
         }
+    }
+
+    /// Await the post-pass match for `recordingID`, if one is running, and
+    /// say whether there was one. When it returns, any names the match wrote
+    /// are on the row.
+    ///
+    /// The one wait the app makes on this object: the summary a pass starts
+    /// asks first, bounded (`RecordingSummarizer.awaitAutomaticUpdates`),
+    /// so the names arrive before its call is built rather than mid-call,
+    /// where they made the run stale and cost a second call. Nothing here
+    /// blocks on it, and an on-demand learn (no labels written) is not
+    /// waited for.
+    func awaitMatch(for recordingID: UUID) async -> Bool {
+        var waited = false
+        while let entry = pending.values.first(where: { $0.matching == recordingID }) {
+            waited = true
+            _ = await entry.task.value
+        }
+        return waited
     }
 }

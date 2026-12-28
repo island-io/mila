@@ -146,6 +146,16 @@ final class DiagnosticReporterTests: XCTestCase {
         XCTAssertNoThrow(try JSONSerialization.data(withJSONObject: scoped, options: [.sortedKeys]))
     }
 
+    /// The summary context file is a path the user chose. A path names
+    /// folders and projects, so the report says only whether one is set.
+    func test_scopedSettings_reports_the_summary_context_file_as_set_or_not() {
+        let set = DiagnosticReporter.scopedSettings(
+            from: ["llm.summary.contextFile": "/Users/dana/Clients/Acme layoffs/context.md"])
+        XCTAssertEqual(set["llm.summary.contextFile"] as? String, "<set>")
+        let unset = DiagnosticReporter.scopedSettings(from: ["llm.summary.contextFile": ""])
+        XCTAssertEqual(unset["llm.summary.contextFile"] as? String, "<not set>")
+    }
+
     /// Widening the allowlist to every Mila namespace pulls in keys that
     /// carry credentials and user-authored text. Credentials are redacted
     /// by key name; prompts are reported as a length — people paste meeting
