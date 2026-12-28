@@ -2901,9 +2901,11 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// sets it mid-recording with no user action, typically while the user
     /// is in a call, so it shows the window without activating Mila. One
     /// raised while a menu Start or Stop is still in flight (a refused
-    /// Start) counts as the user's and takes focus. The rename sheet after
-    /// a meeting's automatic stop is a background alert too. Everything else here follows
-    /// something the user just did and keeps the activating reveal.
+    /// Start) counts as the user's and takes focus. When Auto records a
+    /// meeting nobody clicked either, so a permission missing at the start
+    /// and the rename sheet after the stop are background alerts too.
+    /// Everything else here follows something the user just did and keeps the
+    /// activating reveal.
     ///
     /// Only UI that waits for the user belongs here. `postRecording`'s
     /// activity banner is left out even when it is an error: `postStatus`
@@ -2924,8 +2926,9 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                                 shareImporter: RecordingShareImporter,
                                 configImporter: MilaConfigImporter,
                                 store: RecordingStore) -> MenuBarBlockingState {
-        let userPrompt = actions.microphonePermissionMissing
+        let permissionMissing = actions.microphonePermissionMissing
             || actions.screenRecordingPermissionMissing
+        let userPrompt = (permissionMissing && actions.startFollowsClick)
             || actions.sleepInterruption != nil
             || actions.noSoundWarningShown
             || (postRecording.pending != nil && postRecording.pendingFollowsClick)
@@ -2937,6 +2940,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
             || actions.isAppPickerShown
         return MenuBarBlockingState(userPrompt: userPrompt,
                                     backgroundAlert: transcription.lastError != nil
+                                        || (permissionMissing && !actions.startFollowsClick)
                                         || (postRecording.pending != nil && !postRecording.pendingFollowsClick))
     }
 

@@ -26,7 +26,7 @@ final class MeetingAutoRecordingTests: XCTestCase {
         private(set) var startIsWaiting = false
         private var waiting: CheckedContinuation<Void, Never>?
 
-        func startMeetingRecording(cancellation: CaptureStartCancellation) async -> URL? {
+        func startMeetingRecording(cancellation: CaptureStartCancellation, automatic: Bool) async -> URL? {
             starts += 1
             if delaysStart {
                 isStartingRecording = true
@@ -513,6 +513,59 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertEqual(recorder.starts, 1)
     }
 
+    /// The call goes on while detection is off, for a minute or an hour.
+    func test_turning_detection_off_and_on_never_records_a_call_the_user_refused() async throws {
+        for (name, stopped) in [("cancelled", false), ("recording stopped", true)] {
+            for pause in [Duration.seconds(1), .seconds(3600)] {
+                startOver()
+                setMode(.auto)
+                beginCall(zoom)
+                if stopped {
+                    runOut()
+                    await settle()
+                    recorder.endRecording()
+                } else {
+                    try click(coordinator.declinePrompt)
+                }
+                await settle()
+                let starts = recorder.starts
+
+                settings.enabled = false
+                // What the detector does when it is turned off: it forgets the call.
+                detector.stop()
+                now += pause
+                settings.enabled = true
+                beginCall(zoom)
+                XCTAssertEqual(shown?.kind, .start, name)
+                XCTAssertEqual(shown?.automatic, false, name)
+                runOut()
+                await settle()
+                XCTAssertEqual(recorder.starts, starts, name)
+            }
+        }
+    }
+
+    /// Window titles are all there is on older macOS versions. Minimizing the
+    /// Zoom window then looks like the end of the call.
+    func test_with_only_window_titles_to_go_by_auto_asks() async throws {
+        setMode(.auto)
+        detector.simulatePollForTesting(activeBundleIDs: [zoom.bundleID], readsWindowTitles: true)
+        XCTAssertEqual(shown?.kind, .start)
+        XCTAssertEqual(shown?.automatic, false)
+        runOut()
+        await settle()
+        XCTAssertEqual(recorder.starts, 0)
+
+        startOver()
+        let url = try await recordAutomatically()
+        for _ in 0..<2 { detector.simulatePollForTesting(activeBundleIDs: [], readsWindowTitles: true) }
+        XCTAssertEqual(shown?.kind, .stop)
+        XCTAssertEqual(shown?.automatic, false)
+        runOut()
+        await settle()
+        XCTAssertEqual(recorder.meetingRecordingURL, url)
+    }
+
     func test_when_mila_is_busy_the_countdown_ends_in_a_question() async throws {
         setMode(.auto)
         recorder.canStartMeetingRecording = false
@@ -862,6 +915,65 @@ final class MeetingAutoRecordingTests: XCTestCase {
         // Then the call Mila is recording ends too: that one it handles itself.
         endCalls()
         XCTAssertEqual(shown?.app, zoom)
+        XCTAssertEqual(shown?.automatic, true)
+    }
+
+    /// Someone else is using the Mac under their own name, and macOS sends no
+    /// lock notification. The microphone must not stay on after the call.
+    func test_a_call_that_ends_in_another_users_session_is_stopped_without_a_prompt() async throws {
+        _ = try await recordAutomatically()
+        screenIsLocked.withLock { $0 = true }
+        endCalls()
+        XCTAssertNil(shown)
+        await settle()
+        XCTAssertNil(recorder.meetingRecordingURL)
+        XCTAssertEqual(recorder.lastStopWasAutomatic, true)
+
+        // The user leaves during the stop countdown.
+        startOver()
+        _ = try await recordAutomatically()
+        endCalls()
+        screenIsLocked.withLock { $0 = true }
+        runOut()
+        await settle()
+        XCTAssertNil(recorder.meetingRecordingURL)
+
+        // Not a recording the user started.
+        startOver()
+        let url = recorder.record("manual")
+        beginCall(zoom)
+        screenIsLocked.withLock { $0 = true }
+        endCalls()
+        await settle()
+        XCTAssertEqual(recorder.meetingRecordingURL, url)
+    }
+
+    func test_back_from_another_users_session_the_call_is_asked_about() async throws {
+        setMode(.auto)
+        screenIsLocked.withLock { $0 = true }
+        beginCall(zoom)
+        XCTAssertNil(shown)
+        screenIsLocked.withLock { $0 = false }
+        sleepNotifications.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        await settle()
+        XCTAssertEqual(shown?.kind, .start)
+        XCTAssertEqual(shown?.automatic, false)
+    }
+
+    /// The speech model finishes loading while the recording is saved, say. The
+    /// new call isn't in that recording.
+    func test_a_call_that_begins_while_a_recording_is_saved_keeps_its_turn() async throws {
+        setMode(.auto)
+        recorder.record("manual")
+        recorder.isStoppingRecording = true
+        beginCall(zoom)
+        recorder.changes.send()
+        await settle()
+        XCTAssertNil(shown)
+        recorder.isStoppingRecording = false
+        recorder.endRecording()
+        await settle()
+        XCTAssertEqual(shown?.kind, .start)
         XCTAssertEqual(shown?.automatic, true)
     }
 
@@ -1242,16 +1354,22 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         await finishTails()
     }
 
-    /// The user is back in another app when the countdown runs out. The rename
-    /// sheet may show Mila's window, but not take the keyboard.
-    func test_the_rename_sheet_takes_the_keyboard_only_after_a_click() async throws {
+    /// What makes Mila show its window when it is hidden.
+    private func blockingState() -> MenuBarBlockingState {
         let configImporter = MilaConfigImporter(
             remote: TestSupport.isolatedRemoteSettings(label: "MeetingAutoRecordingControllerTests"),
             language: controller.languageSettings,
             liveAI: LiveAISettings(defaults: defaults),
             diarization: DiarizationSettings(defaults: defaults),
             meetingDetection: settings)
-        let shareImporter = RecordingShareImporter(store: store)
+        return MilaAppDelegate.blockingUIState(
+            actions: controller, transcription: service, postRecording: controller.postRecording,
+            shareImporter: RecordingShareImporter(store: store), configImporter: configImporter, store: store)
+    }
+
+    /// The user is back in another app when the countdown runs out. The rename
+    /// sheet may show Mila's window, but not take the keyboard.
+    func test_the_rename_sheet_takes_the_keyboard_only_after_a_click() async throws {
         for clicked in [false, true] {
             try startAutomatically()
             let recording = await waitUntil { self.controller.isRecording && self.coordinator.card == nil }
@@ -1266,14 +1384,66 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
             }
             let presented = await waitUntil { self.controller.postRecording.pending != nil }
             XCTAssertTrue(presented)
-            XCTAssertEqual(
-                MilaAppDelegate.blockingUIState(
-                    actions: controller, transcription: service, postRecording: controller.postRecording,
-                    shareImporter: shareImporter, configImporter: configImporter, store: store),
-                MenuBarBlockingState(userPrompt: clicked, backgroundAlert: !clicked))
+            XCTAssertEqual(blockingState(),
+                           MenuBarBlockingState(userPrompt: clicked, backgroundAlert: !clicked))
             controller.postRecording.pending = nil
             await finishTails()
         }
+    }
+
+    /// The same for a start that lacks a permission: Auto started it while the
+    /// user was typing in the call.
+    func test_a_missing_permission_takes_the_keyboard_only_after_a_click() async throws {
+        let problems: [(String, () -> Void, () -> Bool)] = [
+            ("microphone permission", { self.controller.microphonePermissionOverride = { false } },
+             { self.controller.microphonePermissionMissing }),
+            ("screen recording permission", {
+                self.session.system.bringUpOverride = { throw SystemAudioRecorder.CaptureError.permissionDenied }
+            }, { self.controller.screenRecordingPermissionMissing })
+        ]
+        for (name, cause, shown) in problems {
+            for clicked in [false, true] {
+                controller.microphonePermissionOverride = { true }
+                session.system.bringUpOverride = { }
+                cause()
+                if clicked {
+                    await controller.toggleRecord(withSystemAudio: true)
+                } else {
+                    try startAutomatically()
+                }
+                let happened = await waitUntil(shown)
+                XCTAssertTrue(happened, name)
+                XCTAssertEqual(blockingState(),
+                               MenuBarBlockingState(userPrompt: clicked, backgroundAlert: !clicked), name)
+
+                let settled = await waitUntil { !self.controller.isStartingRecording }
+                XCTAssertTrue(settled, name)
+                controller.microphonePermissionMissing = false
+                controller.screenRecordingPermissionMissing = false
+                settings.enabled = false
+                settings.enabled = true
+                now += .seconds(301)
+            }
+        }
+    }
+
+    /// The lock can be seen before macOS reports it. Someone who clicked still
+    /// has to hear that nothing was recorded.
+    func test_a_clicked_start_that_finds_the_screen_locked_says_so() async throws {
+        let gate = MeetingStartGate()
+        session.mic.bringUpOverride = { await gate.wait() }
+        session.mic.bringUpTimeout = 30
+        detector.meetingStarted.send(zoom)
+        coordinator.performPrompt(id: try XCTUnwrap(coordinator.card?.prompt).id)
+        let entered = await waitForGateEntry(gate)
+        XCTAssertTrue(entered)
+        screenLockState.withLock { $0 = true }
+        await gate.open()
+        let finished = await waitUntil { !self.controller.isStartingRecording }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(session.mic.captureStartCount, 0)
+        XCTAssertTrue(service.lastError?.contains("the screen was locked") == true)
+        await finishTails()
     }
 
     /// Everything that takes a start back, while the microphone is being opened.
@@ -1378,7 +1548,7 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         XCTAssertTrue(dismissed)
         let url = session.fileURL
 
-        let second = await controller.startMeetingRecording(cancellation: CaptureStartCancellation())
+        let second = await controller.startMeetingRecording(cancellation: CaptureStartCancellation(), automatic: true)
         XCTAssertNil(second)
         XCTAssertEqual(session.fileURL, url)
         // A real recording lasts longer than one turn of the main queue.
@@ -1421,7 +1591,7 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
     func test_no_meeting_start_while_a_recording_is_being_stopped() async {
         controller.isStoppingRecording = true
         XCTAssertFalse(controller.canStartMeetingRecording)
-        let url = await controller.startMeetingRecording(cancellation: CaptureStartCancellation())
+        let url = await controller.startMeetingRecording(cancellation: CaptureStartCancellation(), automatic: true)
         XCTAssertNil(url)
         XCTAssertEqual(controller.activeJob, .none)
         controller.isStoppingRecording = false
