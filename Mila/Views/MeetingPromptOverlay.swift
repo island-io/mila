@@ -101,8 +101,9 @@ final class MeetingPromptCard: ObservableObject {
         languageSettings.objectWillChange.sink { [weak self] in self?.pickedLanguage = nil }
             .store(in: &subscriptions)
         // The open menu is a window of its own, so the pointer leaves the card
-        // to use it. AppKit doesn't say which control a menu belongs to; any
-        // other menu of Mila's holds the prompt just as harmlessly.
+        // to use it. AppKit doesn't say which control a menu belongs to, so any
+        // menu of Mila's holds the prompt: that costs less than a prompt that
+        // goes away while it is used.
         let center = NotificationCenter.default
         center.publisher(for: NSMenu.didBeginTrackingNotification)
             .sink { [weak self] in self?.openMenu = $0.object as? NSMenu }
@@ -124,6 +125,16 @@ final class MeetingPromptCard: ObservableObject {
             pickedLanguage = newValue
             elapsed = 0
         }
+    }
+
+    static func menuTitle(of language: RecordingLanguage) -> String {
+        "\(language.flagEmoji) \(language.displayName)"
+    }
+    /// Left open, it would set the language of a prompt that is gone. Any other
+    /// menu of Mila's stays open.
+    func closeLanguageMenu() {
+        guard let openMenu, openMenu.items.map(\.title) == RecordingLanguage.allCases.map(Self.menuTitle) else { return }
+        openMenu.cancelTracking()
     }
 
     /// The countdown waits while the user is on the card.
@@ -219,6 +230,8 @@ final class MeetingPromptCoordinator: ObservableObject {
     /// Per app: its last call wasn't to be recorded by itself any more, so one
     /// that begins before this is asked about too.
     private var askUntil: [String: ContinuousClock.Instant] = [:]
+    /// Per app: the language picked for its last call, in case that comes back.
+    private var picksOfEndedCalls: [String: (language: RecordingLanguage, until: ContinuousClock.Instant)] = [:]
     private var pendingStart: Start?
     /// The recording Auto started and may stop. No longer set once the user
     /// chose to keep it.
@@ -317,6 +330,7 @@ final class MeetingPromptCoordinator: ObservableObject {
         } else {
             var meeting = Meeting(app: app)
             meeting.mustAsk = askUntil[app.bundleID].map { now() < $0 } == true || !userIsHere
+            if let pick = picksOfEndedCalls[app.bundleID], now() < pick.until { meeting.pickedLanguage = pick.language }
             meetings.append(meeting)
         }
         // A call that begins while a recording is being saved isn't in it.
@@ -333,14 +347,16 @@ final class MeetingPromptCoordinator: ObservableObject {
     /// last call on.
     private func handleMeetingEnd(app: MeetingDetector.App) {
         let recordingURL = actions.isStoppingRecording ? nil : actions.meetingRecordingURL
+        if let prompt = card?.prompt, prompt.kind == .start, prompt.app == app { hidePanel() }
         if let index = meetings.firstIndex(where: { $0.app == app }) {
             let ended = meetings.remove(at: index)
+            picksOfEndedCalls[app.bundleID] = ended.offer == .declined ? nil
+                : ended.pickedLanguage.map { ($0, now() + Self.sameCallWindow) }
             // A call that is recorded to its end is over, and the next one is new.
             if ended.offer == .declined || (ended.mustAsk && recordingURL == nil) {
                 askUntil[app.bundleID] = now() + Self.sameCallWindow
             }
         }
-        if let prompt = card?.prompt, prompt.kind == .start, prompt.app == app { hidePanel() }
         if pendingStart?.appID == app.bundleID { cancelAutomaticStart() }
         guard let url = recordingURL else { return offerNextMeeting() }
         // Another call is still on, and this recording may be the only one of it.
@@ -387,15 +403,16 @@ final class MeetingPromptCoordinator: ObservableObject {
 
     private func forgetPickedLanguages() {
         for index in meetings.indices { meetings[index].pickedLanguage = nil }
+        picksOfEndedCalls.removeAll()
         pendingStart?.pickedLanguage = nil
     }
 
     /// Every call that is on now is in the recording.
     private func noteRecording() {
         guard actions.meetingRecordingURL != nil else { return }
+        forgetPickedLanguages()
         for index in meetings.indices {
             meetings[index].mustAsk = true
-            meetings[index].pickedLanguage = nil
             if meetings[index].offer != .declined { meetings[index].offer = .made }
         }
     }
@@ -605,8 +622,7 @@ final class MeetingPromptCoordinator: ObservableObject {
     private func hidePanel() {
         if let card, card.prompt.kind == .start {
             updateMeeting(card.prompt.app) { $0.pickedLanguage = card.pickedLanguage }
-            // Left open, it would set the language of a prompt that is gone.
-            card.openMenu?.cancelTracking()
+            card.closeLanguageMenu()
         }
         card = nil
         windowSubscriptions.removeAll()
@@ -847,7 +863,7 @@ struct MeetingPromptView: View {
     private var languagePicker: some View {
         Picker("Recording language", selection: $card.language) {
             ForEach(RecordingLanguage.allCases) { language in
-                Text("\(language.flagEmoji) \(language.displayName)").tag(language)
+                Text(MeetingPromptCard.menuTitle(of: language)).tag(language)
             }
         }
         .pickerStyle(.menu)

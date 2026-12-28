@@ -42,6 +42,7 @@ final class MeetingPromptLanguageTests: XCTestCase {
     private var detector: MeetingDetector!
     private var recorder: Recorder!
     private var coordinator: MeetingPromptCoordinator!
+    private var time = ContinuousClock.now
     private let zoom = MeetingDetector.supportedApps[0]
 
     override func setUp() async throws {
@@ -65,7 +66,7 @@ final class MeetingPromptLanguageTests: XCTestCase {
         coordinator = MeetingPromptCoordinator(
             detector: detector, settings: settings, actions: recorder, headless: true,
             lockNotifications: NotificationCenter(), sleepNotifications: NotificationCenter(),
-            screenIsLocked: { false })
+            screenIsLocked: { false }, now: { [unowned self] in time })
         coordinator.start()
     }
 
@@ -247,6 +248,45 @@ final class MeetingPromptLanguageTests: XCTestCase {
         XCTAssertEqual(savedLanguage, .hebrew)
     }
 
+    /// Some apps let go of the microphone for a moment, for example between the
+    /// preview and the call itself.
+    func test_the_pick_is_still_there_when_the_same_call_comes_back() async throws {
+        for (name, minutes, declines, expected) in [("soon", 4, false, RecordingLanguage.english),
+                                                    ("later", 6, false, .hebrew),
+                                                    ("after Not now", 4, true, .hebrew)] {
+            makeCoordinator()
+            settings.setMode(.auto, forBundleID: zoom.bundleID)
+            let card = try beginCall()
+            card.language = .english
+            if declines { coordinator.declinePrompt(id: card.prompt.id) }
+            endCall()
+            time += .seconds(minutes * 60)
+            XCTAssertEqual(try beginCall().language, expected, name)
+            XCTAssertEqual(savedLanguage, .hebrew, name)
+        }
+    }
+
+    func test_a_newer_choice_or_a_recording_drops_the_pick_of_a_call_that_left() async throws {
+        for records in [false, true] {
+            makeCoordinator()
+            language.current = .hebrew
+            try beginCall().language = .english
+            endCall()
+            if records {
+                recorder.meetingRecordingURL = URL(fileURLWithPath: "/tmp/other.wav")
+                recorder.changes.send()
+                await settle()
+                recorder.meetingRecordingURL = nil
+                recorder.changes.send()
+                await settle()
+            } else {
+                language.current = .english
+                language.current = .hebrew
+            }
+            XCTAssertEqual(try beginCall().language, .hebrew, "records: \(records)")
+        }
+    }
+
     /// The user recorded the call with the Record button instead, in the
     /// language of the main window.
     func test_a_pick_is_forgotten_once_the_call_was_recorded() async throws {
@@ -322,8 +362,9 @@ final class MeetingPromptLanguageTests: XCTestCase {
     }
 
     @discardableResult
-    private func setMenuOpen(_ open: Bool) -> Menu {
+    private func setMenuOpen(_ open: Bool, titles: [String] = ["🇮🇱 Hebrew", "🇬🇧 English"]) -> Menu {
         let menu = Menu()
+        titles.forEach { menu.addItem(withTitle: $0, action: nil, keyEquivalent: "") }
         NotificationCenter.default.post(
             name: open ? NSMenu.didBeginTrackingNotification : NSMenu.didEndTrackingNotification, object: menu)
         return menu
@@ -389,6 +430,14 @@ final class MeetingPromptLanguageTests: XCTestCase {
         await settle()
         XCTAssertEqual(recorder.starts, [.hebrew])
         XCTAssertTrue(menu.closed)
+    }
+
+    func test_another_menu_of_milas_stays_open_when_the_prompt_goes() throws {
+        _ = try beginCall()
+        let menu = setMenuOpen(true, titles: ["Record", "Quit Mila"])
+        endCall()
+        XCTAssertNil(coordinator.card)
+        XCTAssertFalse(menu.closed)
     }
 
     func test_picking_gives_the_full_ten_seconds_again() throws {
@@ -769,6 +818,7 @@ final class MeetingPromptLanguageMenuTests: XCTestCase {
 
         var titles: [String] = []
         var expired: Bool?
+        var closedByThePrompt = true
         let opened = NotificationCenter.default.addObserver(
             forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { note in
             guard let menu = note.object as? NSMenu else { return }
@@ -777,9 +827,18 @@ final class MeetingPromptLanguageMenuTests: XCTestCase {
                 MainActor.assumeIsolated {
                     titles = menu.items.map(\.title)
                     expired = (0..<60).contains { _ in card.advance(by: 1) }
+                    card.closeLanguageMenu()
+                }
+            }
+            // So that a menu the prompt doesn't close can't hang the test.
+            let fallback = Timer(timeInterval: 3, repeats: false) { _ in
+                MainActor.assumeIsolated {
+                    guard card.openMenu != nil else { return }
+                    closedByThePrompt = false
                 }
                 menu.cancelTracking()
             }
+            RunLoop.main.add(fallback, forMode: .common)
         }
         defer { NotificationCenter.default.removeObserver(opened) }
         _ = button.perform(Selector(("accessibilityPerformPress")))
@@ -790,6 +849,7 @@ final class MeetingPromptLanguageMenuTests: XCTestCase {
 
         XCTAssertEqual(titles, ["🇮🇱 Hebrew", "🇬🇧 English"])
         XCTAssertEqual(expired, false, "a minute with the menu open doesn't use up the countdown")
+        XCTAssertTrue(closedByThePrompt)
         XCTAssertFalse(card.isPaused, "it goes on once the menu is closed")
     }
 }
