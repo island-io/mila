@@ -1,34 +1,22 @@
 # Design sources
 
-## `AppIcon.svg` — the app icon master
+## `AppIcon.png`: the app icon
 
-Vector master for `Mila/Assets.xcassets/AppIcon.appiconset`. **Edit this file,
-not the PNGs**, then regenerate the set.
-
-The mark is drawn in a 256-unit space and placed on Apple's macOS icon grid: an
-**824×824 tile centred in a 1024 canvas**. That inset is not decoration — every
-system app icon uses it, so it is what makes Mila render at the same visual
-weight as its neighbours in the Dock. Drawing the tile full-bleed would make
-Mila ~24% larger than every other app.
-
-The white tile is a **circle**, and the microphone badge deliberately overhangs
-it at the lower right — the badge is *not* clipped to the tile. Keep that, or
-the badge loses the layered look and reads as a flat cut-out.
-
-### Regenerating the PNGs
-
-Needs `rsvg-convert` (`brew install librsvg`). Render each size straight from
-the vector — don't downscale one big PNG, the small sizes come out softer:
+The artwork as the designer exported it from Icon Composer: 1024×1024, Display
+P3, with the tile filling the whole image. **Replace this file, not the PNGs in
+`Mila/Assets.xcassets/AppIcon.appiconset`**, then run this from the repo root:
 
 ```bash
-cd "$(git rev-parse --show-toplevel)"
-for spec in 16:icon_16x16 32:icon_16x16@2x 32:icon_32x32 64:icon_32x32@2x \
-            128:icon_128x128 256:icon_128x128@2x 256:icon_256x256 \
-            512:icon_256x256@2x 512:icon_512x512 1024:icon_512x512@2x; do
-  px="${spec%%:*}"; name="${spec##*:}"
-  rsvg-convert -w "$px" -h "$px" design/AppIcon.svg \
-    -o "Mila/Assets.xcassets/AppIcon.appiconset/${name}.png"
-done
+swift scripts/render-app-icon.swift
 ```
 
-`Contents.json` already lists all ten files, so nothing else needs touching.
+It writes all ten sizes of the app icon, plus the website's `favicon-64.png`,
+`icon-256.png` and `apple-touch-icon.png`. `Contents.json` already lists the ten
+files, so nothing else needs touching. `site/og-image.png` also shows the icon
+and has to be updated by hand.
+
+For the Mac icon, the script draws the tile at **824×824 in the middle of a 1024
+canvas**, with the drop shadow from Apple's template. Keep that margin: other
+Mac apps have it too, and without it Mila would look about 24% larger than its
+neighbours in the Dock. The shadow is what separates the white tile from a white
+window.
