@@ -2305,6 +2305,8 @@ final class QuickActionsController: ObservableObject {
             guard finalizeTasks[id] == nil,
                   let recording = store.recordings.first(where: { $0.id == id }),
                   recording.awaitsSpeakerPass, recording.status == .completed, !recording.isTrashed,
+                  // Its audio file is about to be replaced: the next time.
+                  !store.audioTrimPendingIDs.contains(id),
                   FileManager.default.fileExists(atPath: store.audioURL(for: recording).path) else { continue }
             // Speakers may have been corrected before Mila was quit.
             finalizeTail(for: recording, liveTranscriptIsAuthoritative: true, liveDiarizerTimedOut: true,
@@ -2321,14 +2323,15 @@ final class QuickActionsController: ObservableObject {
     @discardableResult
     func fillInSpeakers(from labelled: [TranscriptSegment], recordingID id: UUID) -> Recording? {
         guard var current = store.recordings.first(where: { $0.id == id }) else { return nil }
-        let known = Set(current.segments.compactMap(\.speaker))
+        let known = Set(current.segments.compactMap(\.speaker)).union(current.speakerNames.keys)
         current.segments = SpeakerNameRemapper.fillingIn(
             current.segments, from: labelled,
             reserved: Set(current.speakerNames.keys).union(current.speakerNameSuggestions.map(\.speaker)))
         current.awaitsSpeakerPass = false
         store.update(current)
-        // The live diarizer may have heard someone who has no line. A new
-        // speaker can have that number now and must not get that voice.
+        // The live diarizer may have heard someone who has neither a line nor
+        // a name. A new speaker can have that number now and must not get that
+        // voice.
         onSpeakerIDsRekeyed?(id, Dictionary(uniqueKeysWithValues: known.map { ($0, $0) }))
         return current
     }

@@ -338,12 +338,8 @@ final class FinalizeSpeakerPassTests: XCTestCase {
 
     // MARK: - Names
 
-    /// The pass says the two live speakers are one person, and the other one
-    /// spoke more. The name typed while it ran must not disappear, nor be
-    /// counted twice in the voice profile, nor spread to lines nobody named.
-    func test_a_name_given_during_the_pass_stays_where_it_was_put() async throws {
-        let recording = try addRecording()
-        let voice: [Float] = [1, 0, 0, 0]
+    /// Voice recognition as the app connects it.
+    private func connectVoiceProfiles() -> (SpeakerProfileStore, ObservedVoiceSnapshots) {
         let settings = VoiceRecognitionSettings(defaults: UserDefaults(suiteName: "\(Self.suite).voice")!)
         settings.diarizationReady = { true }
         settings.isEnabled = true
@@ -355,6 +351,36 @@ final class FinalizeSpeakerPassTests: XCTestCase {
                                                   settings: settings, matchThreshold: { 0.7 },
                                                   embed: { _, _ in [:] }))
         controller.onSpeakerIDsRekeyed = { snapshots.remapSpeakerIDs($1, in: $0) }
+        return (profiles, snapshots)
+    }
+
+    /// Bob was recognised but none of the lines is his. Forgetting his voice
+    /// here would leave it in his profile for good, and count it again when the
+    /// recording is transcribed again.
+    func test_a_named_speaker_without_a_line_can_still_be_taken_out_of_the_profile() async throws {
+        let recording = try addRecording()
+        let (profiles, snapshots) = connectVoiceProfiles()
+        let voice: [Float] = [1, 0, 0, 0]
+        profiles.updateProfile(name: "Bob", embedding: voice, sampleCount: 3)
+        snapshots.record([("SPEAKER_05", voice, 2, nil)], for: recording.id)
+        store.setSpeakerName("Bob", forSpeaker: "SPEAKER_05", recordingID: recording.id)
+        controller.speakerPassForTesting = { [self] in labelled($0, ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"]) }
+
+        controller.finalizeTail(for: recording, liveTranscriptIsAuthoritative: true, liveDiarizerTimedOut: true)
+        await controller.awaitFinalizeTails()
+
+        XCTAssertEqual(profiles.profile(named: "Bob")?.sampleCount, 5)
+        store.setSpeakerName(nil, forSpeaker: "SPEAKER_05", recordingID: recording.id)
+        XCTAssertEqual(profiles.profile(named: "Bob")?.sampleCount, 3)
+    }
+
+    /// The pass says the two live speakers are one person, and the other one
+    /// spoke more. The name typed while it ran must not disappear, nor be
+    /// counted twice in the voice profile, nor spread to lines nobody named.
+    func test_a_name_given_during_the_pass_stays_where_it_was_put() async throws {
+        let recording = try addRecording()
+        let (profiles, snapshots) = connectVoiceProfiles()
+        let voice: [Float] = [1, 0, 0, 0]
         profiles.updateProfile(name: "Alice", embedding: voice, sampleCount: 3)
         snapshots.record([("SPEAKER_00", [0, 1, 0, 0], 2, nil), ("SPEAKER_01", voice, 2, nil)],
                          for: recording.id)
@@ -653,6 +679,26 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         await controller.resumeSpeakerPasses(after: .init(ok: true))
 
         XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
+    }
+
+    /// "End Conversation Here" replaces the audio file. Asked for just after a
+    /// relaunch, it can still be writing when the owed pass is due.
+    func test_an_owed_pass_does_not_read_audio_that_is_being_cut() async throws {
+        var recording = try addRecording([("SPEAKER_00", 0.2), (nil, 0.2), ("SPEAKER_01", 0.2)])
+        recording.awaitsSpeakerPass = true
+        store.update(recording)
+        var passes = 0
+        controller.speakerPassForTesting = { [self] in passes += 1; return labelled($0, ["SPEAKER_00", "SPEAKER_01"]) }
+
+        let cut = Task { await store.endConversation(afterSegment: recording.segments[1].id, recordingID: recording.id) }
+        await Task.yield()
+        XCTAssertTrue(store.audioTrimPendingIDs.contains(recording.id))
+        await controller.resumeSpeakerPasses(after: .init(ok: true))
+        XCTAssertEqual(passes, 0)
+
+        _ = await cut.value
+        await controller.resumeSpeakerPasses(after: .init(ok: true))
+        XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", "SPEAKER_01"], "still owed, and runs the next time")
     }
 
     /// A failed re-transcription puts the old transcript back, and that one
