@@ -1407,6 +1407,9 @@ final class TranscriptionService: ObservableObject {
     /// diarization off never publish a marker, so nothing waits for them.
     var isDiarizationConfigured: Bool { diarizationSettings.isConfigured }
 
+    /// Mila is quitting: a pass that returns nothing was cut short, not failed.
+    var isShuttingDown: Bool { cancellation.isStopped }
+
     /// Publish "the speaker labels for `recordingID` are not final yet".
     ///
     /// Called by `QuickActionsController.finalizeTail` before it spawns the

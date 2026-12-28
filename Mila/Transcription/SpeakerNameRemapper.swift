@@ -71,32 +71,43 @@ enum SpeakerNameRemapper {
         }
     }
 
-    /// Keep every name on the lines it was given to: an old ID whose name the
-    /// pass would drop stays a speaker of its own, under an ID nothing else
-    /// uses. `newToOld` gains that ID, so the name and its voice observation
-    /// move together like any other pair.
+    /// Take back what the pass must not undo: the speaker of every line in
+    /// `corrected` (indices the user changed by hand), and every name. A line
+    /// keeps its old speaker under the ID that speaker was carried to. One that
+    /// was not carried gets an ID nothing else uses, added to `newToOld` so
+    /// that its name and voice observation move with it like any other pair.
     ///
     /// For a timed-out live diarizer only. The pass then runs for every
-    /// recording and can take minutes, so the user is likely to be naming
-    /// speakers meanwhile. The name is not spread over the rest of the new
-    /// speaker's lines, for the reason above.
-    static func keepingNames(_ names: [String: String],
-                             from old: [TranscriptSegment],
-                             to new: [TranscriptSegment],
-                             newToOld: [String: String]) -> (segments: [TranscriptSegment], newToOld: [String: String]) {
+    /// recording and can take minutes, so the user is likely to be working on
+    /// the speakers meanwhile. A name that was not carried stays on the lines
+    /// it was on and is not spread over the rest of the new speaker's, for the
+    /// reason above.
+    static func keepingUserEdits(names: [String: String],
+                                 corrected: Set<Int>,
+                                 from old: [TranscriptSegment],
+                                 to new: [TranscriptSegment],
+                                 newToOld: [String: String]) -> (segments: [TranscriptSegment], newToOld: [String: String]) {
         var segments = new
         var mapping = newToOld
-        let carried = remap(names: names, dominantOldIDs: newToOld)
-        for (oldID, name) in names.sorted(by: { $0.key < $1.key }) where !newToOld.values.contains(oldID) {
-            let lines = zip(old.indices, old).filter { $0.1.speaker == oldID }.map(\.0)
-            // Merged into a speaker of the same name: nothing is lost.
-            guard lines.contains(where: { new[$0].speaker.flatMap { carried[$0] } != name }) else { continue }
+        func newID(for oldID: String) -> String {
+            if let id = mapping.first(where: { $0.value == oldID })?.key { return id }
             let used = Set(segments.compactMap(\.speaker)).union(mapping.keys)
             var next = 0
             while used.contains(String(format: "SPEAKER_%02d", next)) { next += 1 }
-            let ownID = String(format: "SPEAKER_%02d", next)
-            for i in lines { segments[i].speaker = ownID }
-            mapping[ownID] = oldID
+            let id = String(format: "SPEAKER_%02d", next)
+            mapping[id] = oldID
+            return id
+        }
+        let carried = remap(names: names, dominantOldIDs: newToOld)
+        for (oldID, name) in names.sorted(by: { $0.key < $1.key }) where !newToOld.values.contains(oldID) {
+            let lines = old.indices.filter { old[$0].speaker == oldID }
+            // Merged into a speaker of the same name: nothing is lost.
+            guard lines.contains(where: { new[$0].speaker.flatMap { carried[$0] } != name }) else { continue }
+            let id = newID(for: oldID)
+            for i in lines { segments[i].speaker = id }
+        }
+        for i in corrected.sorted() {
+            if let oldID = old[i].speaker { segments[i].speaker = newID(for: oldID) }
         }
         return (segments, mapping)
     }

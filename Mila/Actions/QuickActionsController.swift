@@ -1766,6 +1766,10 @@ final class QuickActionsController: ObservableObject {
             updated.actionItems = nil
         }
         updated.status = liveTranscriptIsAuthoritative ? .completed : .pending
+        // Saved with the row, so quitting before the pass ends doesn't lose the
+        // missing labels: see `resumeSpeakerPasses`.
+        updated.awaitsSpeakerPass = liveDiarizerTimedOut && liveTranscriptIsAuthoritative
+            && transcription.isDiarizationConfigured
         // `update` reports whether the `.txt` sidecar AND recordings.json
         // actually landed on disk. Both used to fail silently, so the handoff
         // could name an id whose transcript a separate process still reads as
@@ -1959,7 +1963,7 @@ final class QuickActionsController: ObservableObject {
                             self.finalizeTail(for: repaired,
                                               liveTranscriptIsAuthoritative: liveTranscriptIsAuthoritative,
                                               liveDiarizerTimedOut: liveDiarizerTimedOut,
-                                              speakersWereCorrected: repaired.segments != recording.segments)
+                                              linesAtStop: recording.segments)
                             return
                         }
                     }
@@ -2077,11 +2081,13 @@ final class QuickActionsController: ObservableObject {
     /// real audio session that CI can't spin up, but the tail itself is
     /// pure store + service work and is the part this PR decoupled.
     ///
-    /// `speakersWereCorrected`: the user already changed speakers by hand, so
-    /// the offline pass, which would replace them, is skipped.
+    /// `linesAtStop`: the transcript before the user had time to correct its
+    /// speakers, when that isn't `recording`'s own. Corrected lines keep their
+    /// speaker. After a timeout the pass still runs for the others, which may
+    /// have no label at all; otherwise it is skipped.
     func finalizeTail(for recording: Recording, liveTranscriptIsAuthoritative: Bool,
                       liveDiarizerTimedOut: Bool = false,
-                      speakersWereCorrected: Bool = false) {
+                      linesAtStop: [TranscriptSegment]? = nil) {
         let id = recording.id
         // Bound to a local, and captured strongly by the task below (which
         // holds `self` weakly): the `defer` there MUST be able to release the
@@ -2099,7 +2105,8 @@ final class QuickActionsController: ObservableObject {
         // task would reopen exactly the gap issue #211 describes: the row
         // already terminal, the pass not yet started, nothing to wait on.
         let liveSpeakerCount = Set(recording.segments.compactMap(\.speaker)).count
-        let willRediarize = !speakersWereCorrected && Self.willFinalizeSpeakers(
+        let linesAtStop = linesAtStop ?? recording.segments
+        let willRediarize = (liveDiarizerTimedOut || recording.segments == linesAtStop) && Self.willFinalizeSpeakers(
             liveTranscriptIsAuthoritative: liveTranscriptIsAuthoritative,
             liveSpeakerCount: liveSpeakerCount,
             diarizationConfigured: transcription.isDiarizationConfigured,
@@ -2155,16 +2162,26 @@ final class QuickActionsController: ObservableObject {
                     // as it is now. Gone means deleted: writing the `.srt`
                     // would put its text back on disk.
                     guard let current = self.store.recordings.first(where: { $0.id == id }) else { return }
+                    // Cut short by quitting: the next launch runs it again.
+                    if rediarized == nil, transcription.isShuttingDown { return }
                     // Speakers corrected by hand meanwhile win over the pass,
                     // which knows nothing about them.
-                    if let rediarized, current.segments == updated.segments {
+                    if let rediarized,
+                       let corrected = Self.correctedLines(from: linesAtStop, to: current.segments),
+                       liveDiarizerTimedOut || corrected.isEmpty {
                         // Names, retired names and observations all move
                         // together — see `applyRediarizedSpeakers`.
                         updated = self.applyRediarizedSpeakers(
-                            rediarized, replacing: updated.segments, recordingID: id,
-                            liveLabelsArePartial: liveDiarizerTimedOut) ?? current
+                            rediarized, replacing: current.segments, recordingID: id,
+                            liveLabelsArePartial: liveDiarizerTimedOut, corrected: corrected) ?? current
                     } else {
                         updated = current
+                        if updated.awaitsSpeakerPass {
+                            // It failed. Trying again at every launch would
+                            // most likely fail the same way.
+                            updated.awaitsSpeakerPass = false
+                            self.store.update(updated)
+                        }
                     }
                 }
                 // Write the SRT sidecar, then produce the summary in the
@@ -2186,6 +2203,9 @@ final class QuickActionsController: ObservableObject {
                 // and the m4a transcode below, neither of which touches the
                 // transcript's speakers. (Issue #211.)
                 self.transcription.endSpeakerFinalization(id)
+                // Moved to Recently Deleted during the pass: from here on the
+                // text would go to an LLM.
+                if self.store.recordings.first(where: { $0.id == id })?.isTrashed == true { return }
                 // Mark this fresh completion pending for Obsidian export (if
                 // enabled) BEFORE kicking the summarizer, since a skip fires
                 // the completion hook synchronously.
@@ -2222,6 +2242,32 @@ final class QuickActionsController: ObservableObject {
                 self.transcription.enqueue(updated)
             }
         }
+    }
+
+    /// Run the speaker passes that quitting Mila cut short, one at a time: each
+    /// is a heavy Python process. Called at launch.
+    func resumeSpeakerPasses() async {
+        for id in store.recordings.filter(\.awaitsSpeakerPass).map(\.id) {
+            guard finalizeTasks[id] == nil, transcription.isDiarizationConfigured,
+                  let recording = store.recordings.first(where: { $0.id == id }),
+                  recording.awaitsSpeakerPass, recording.status == .completed, !recording.isTrashed,
+                  FileManager.default.fileExists(atPath: store.audioURL(for: recording).path) else { continue }
+            // Which labels the user corrected before quitting isn't known any
+            // more, so the pass may only add to the ones there are.
+            var unlabelled = recording.segments
+            for i in unlabelled.indices { unlabelled[i].speaker = nil }
+            finalizeTail(for: recording, liveTranscriptIsAuthoritative: true,
+                         liveDiarizerTimedOut: true, linesAtStop: unlabelled)
+            await finalizeTasks[id]?.value
+        }
+    }
+
+    /// The lines whose speaker differs between the two, or nil when they are
+    /// not the same lines any more (the recording was transcribed again).
+    private static func correctedLines(from before: [TranscriptSegment],
+                                       to after: [TranscriptSegment]) -> Set<Int>? {
+        guard before.map(\.id) == after.map(\.id) else { return nil }
+        return Set(before.indices.filter { before[$0].speaker != after[$0].speaker })
     }
 
     /// Replaces the offline speaker pass in tests, which can't run pyannote,
@@ -2277,7 +2323,8 @@ final class QuickActionsController: ObservableObject {
     ///
     /// `liveLabelsArePartial` (the live diarizer timed out) selects the
     /// stricter mapping, see `dominantOldIDsFromPartialLabels`, and keeps the
-    /// names it leaves out, see `keepingNames`.
+    /// names it leaves out and the speakers of the lines in `corrected`, see
+    /// `keepingUserEdits`.
     ///
     /// `internal`, and split out of `finalizeTail`, so a test can drive this
     /// sequence: `rediarizeSegments` needs a pyannote subprocess, so the
@@ -2286,15 +2333,17 @@ final class QuickActionsController: ObservableObject {
     func applyRediarizedSpeakers(_ rediarized: [TranscriptSegment],
                                  replacing preRediarize: [TranscriptSegment],
                                  recordingID id: UUID,
-                                 liveLabelsArePartial: Bool = false) -> Recording? {
+                                 liveLabelsArePartial: Bool = false,
+                                 corrected: Set<Int> = []) -> Recording? {
         guard var current = store.recordings.first(where: { $0.id == id }) else { return nil }
         let namesBeforeRekey = current.speakerNames
         var rediarized = rediarized
         var newToOld: [String: String]
         if liveLabelsArePartial {
             newToOld = SpeakerNameRemapper.dominantOldIDsFromPartialLabels(from: preRediarize, to: rediarized)
-            (rediarized, newToOld) = SpeakerNameRemapper.keepingNames(
-                namesBeforeRekey, from: preRediarize, to: rediarized, newToOld: newToOld)
+            (rediarized, newToOld) = SpeakerNameRemapper.keepingUserEdits(
+                names: namesBeforeRekey, corrected: corrected,
+                from: preRediarize, to: rediarized, newToOld: newToOld)
         } else {
             newToOld = SpeakerNameRemapper.dominantOldIDs(from: preRediarize, to: rediarized)
         }
@@ -2306,6 +2355,7 @@ final class QuickActionsController: ObservableObject {
         // dropped rather than left pointing at whoever the number now
         // denotes. The suggester runs after this pass anyway (#348).
         current.speakerNameSuggestions = []
+        current.awaitsSpeakerPass = false
         store.update(current,
                      retiringSpeakerNames: SpeakerNameRemapper.retiredNames(
                         names: namesBeforeRekey, dominantOldIDs: newToOld))

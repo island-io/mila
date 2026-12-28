@@ -188,10 +188,14 @@ final class LiveSpeakerDiarizer: ObservableObject {
     var stopWaitLimit: Duration = .seconds(20)
     /// How long a daemon gets to exit after SIGTERM before SIGKILL.
     var killDelay: Duration = .seconds(2)
-    /// Set when this recording's daemon was shut down for being too slow, so
-    /// some utterances have no label and the offline speaker pass must run.
-    /// Cleared by `reset()`.
+    /// Set when this recording's daemon was shut down for being too slow, or
+    /// its replacement was still loading, so some utterances have no label and
+    /// the offline speaker pass must run. Cleared by `reset()`.
     private(set) var didTimeOut = false
+    /// True from giving up on a daemon until another one is ready. The next
+    /// recording may have started meanwhile, and its audio so far is replayed
+    /// at once: without a daemon ready, its opening would stay unlabelled.
+    private var isReplacingDaemon = false
     /// Tail of the chained background-diarize tasks. Each `submit(...)`
     /// chains a new Task that awaits the previous one before running
     /// `process(...)`, so the chain enforces FIFO over the daemon and
@@ -341,6 +345,7 @@ final class LiveSpeakerDiarizer: ObservableObject {
             return
         }
         isReady = ready
+        if ready { isReplacingDaemon = false }
         diarLog.log("daemon ready=\(ready, privacy: .public)")
         if !ready {
             lastError = lastError ?? "Diarization daemon did not become ready"
@@ -362,6 +367,7 @@ final class LiveSpeakerDiarizer: ObservableObject {
     /// recording still happens.
     private func abandonDaemon(reason: String) {
         didTimeOut = true
+        isReplacingDaemon = true
         lastError = "Diar daemon: \(reason)"
         diarLog.error("abandoning the daemon: \(reason, privacy: .public)")
         shutDownDaemon()
@@ -565,6 +571,7 @@ final class LiveSpeakerDiarizer: ObservableObject {
         diarLog.log("process called: samples=\(samples.count, privacy: .public) start=\(startSeconds, privacy: .public) end=\(endSeconds, privacy: .public) isReady=\(self.isReady, privacy: .public)")
         guard isReady, !samples.isEmpty else {
             diarLog.log("process SKIPPED isReady=\(self.isReady, privacy: .public) samplesEmpty=\(samples.isEmpty, privacy: .public)")
+            if isReplacingDaemon, !samples.isEmpty { didTimeOut = true }
             return
         }
         let tempURL = FileManager.default.temporaryDirectory

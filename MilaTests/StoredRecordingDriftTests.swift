@@ -79,7 +79,9 @@ final class StoredRecordingDriftTests: XCTestCase {
                                  UntranscribedSpan(start: 20, end: 21, unreadable: true)],
             // Not a state a real row is ever in either (the reason goes with
             // `.failed`) — set so the key-set test sees the key.
-            transcriptionFailureReason: "Remote server returned HTTP 400."
+            transcriptionFailureReason: "Remote server returned HTTP 400.",
+            // Set so the key-set test sees the key.
+            awaitsSpeakerPass: true
         )
     }
 
@@ -112,6 +114,9 @@ final class StoredRecordingDriftTests: XCTestCase {
         // OpenAI quotes the (masked) API key — so it stays out of what an
         // MCP client can read. A client sees the row's `status`.
         "transcriptionFailureReason",
+        // What this app still has to do after a restart (#491). The labels it
+        // is about are in `segments` once they come in.
+        "awaitsSpeakerPass",
     ]
 
     func test_fully_populated_recording_round_trips_into_stored_recording() throws {

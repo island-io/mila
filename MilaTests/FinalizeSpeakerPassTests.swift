@@ -21,6 +21,11 @@ final class FinalizeSpeakerPassTests: XCTestCase {
     override func setUp() async throws {
         tempRoot = TestSupport.makeTempRoot(label: Self.suite)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        try launchApp()
+    }
+
+    /// Everything over `tempRoot`, as a launch of Mila would build it.
+    private func launchApp() throws {
         store = RecordingStore(rootDirectory: tempRoot)
         try FileManager.default.createDirectory(at: store.recordingsDirectory,
                                                 withIntermediateDirectories: true)
@@ -63,6 +68,8 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         controller.liveAISettings = liveSettings
         controller.liveTranscriber = transcriber
         controller.liveDiarizer = diarizer
+        diarizer.stopWaitLimit = .milliseconds(500)
+        diarizer.killDelay = .milliseconds(200)
         XCTAssertTrue(transcription.isDiarizationConfigured, "the pass must be due to run")
     }
 
@@ -74,15 +81,16 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         try? FileManager.default.removeItem(at: tempRoot)
     }
 
-    private func addRecording() throws -> Recording {
+    private func addRecording(lines: Int = 3) throws -> Recording {
         let url = store.recordingsDirectory.appendingPathComponent("call.wav")
         try TestSupport.writeStereo48kSineWav(at: url, durationSeconds: 0.6)
         let segments = [TranscriptSegment(start: 0, end: 2, text: "one", speaker: "SPEAKER_00"),
                         TranscriptSegment(start: 2, end: 4, text: "two", speaker: "SPEAKER_01"),
-                        TranscriptSegment(start: 4, end: 6, text: "three", speaker: nil)]
+                        TranscriptSegment(start: 4, end: 6, text: "three", speaker: nil),
+                        TranscriptSegment(start: 6, end: 8, text: "four", speaker: nil)].prefix(lines)
         let recording = Recording(title: "call", duration: 6, source: .microphone,
                                   audioFileName: url.lastPathComponent, status: .completed,
-                                  segments: segments, fullText: "one two three")
+                                  segments: Array(segments), fullText: "one two three")
         store.add(recording)
         return recording
     }
@@ -139,6 +147,46 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", "SPEAKER_01", "SPEAKER_00"])
     }
 
+    /// One corrected line must not cost all the others their label.
+    func test_the_pass_still_labels_the_lines_nobody_corrected() async throws {
+        let recording = try addRecording(lines: 4)
+        controller.speakerPassForTesting = { [self] in
+            store.reassignSegmentSpeaker(segmentID: $0.segments[2].id, toSpeaker: "SPEAKER_00",
+                                         recordingID: $0.id)
+            return labelled($0, ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01", "SPEAKER_01"])
+        }
+
+        controller.finalizeTail(for: recording, liveTranscriptIsAuthoritative: true, liveDiarizerTimedOut: true)
+        await controller.awaitFinalizeTails()
+
+        XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", "SPEAKER_01", "SPEAKER_00", "SPEAKER_01"])
+    }
+
+    /// Nothing in Recently Deleted goes to an LLM, including one deleted while
+    /// the pass was running.
+    func test_a_recording_moved_to_the_trash_during_the_pass_is_not_summarized() async throws {
+        let recording = try addRecording()
+        let settings = LLMSettings(defaults: UserDefaults(suiteName: "\(Self.suite).llm")!)
+        settings.tool = .claude
+        let live = try XCTUnwrap(controller.liveAISettings)
+        live.enabled = true
+        let summarizer = RecordingSummarizer(store: store, llmSettings: settings, liveAISettings: live,
+                                             runLLM: { _, _, _, _, _, _, _, _, _, _, _ in "summary" })
+        controller.llmSettings = settings
+        controller.summarizer = summarizer
+        controller.speakerPassForTesting = { [self] in
+            store.softDelete($0)
+            return labelled($0, ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
+        }
+
+        controller.finalizeTail(for: recording, liveTranscriptIsAuthoritative: true, liveDiarizerTimedOut: true)
+        await controller.awaitFinalizeTails()
+
+        XCTAssertEqual(speakers(recording.id), ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"], "ready for a restore")
+        await summarizer.awaitInFlight(recording.id)
+        XCTAssertNil(store.recordings.first { $0.id == recording.id }?.summary)
+    }
+
     func test_a_name_given_during_a_pass_that_fails_stays_in_the_subtitles() async throws {
         let recording = try addRecording()
         controller.speakerPassForTesting = { [self] in
@@ -154,7 +202,7 @@ final class FinalizeSpeakerPassTests: XCTestCase {
 
     func test_speaker_corrections_made_while_the_drive_is_away_are_kept() async throws {
         let recording = try addRecording()
-        controller.speakerPassForTesting = { [self] in labelled($0, ["SPEAKER_01", "SPEAKER_01", "SPEAKER_01"]) }
+        controller.speakerPassForTesting = { [self] in labelled($0, ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"]) }
         let folder = store.recordingsDirectory
         let elsewhere = tempRoot.appendingPathComponent("unplugged", isDirectory: true)
         try FileManager.default.moveItem(at: folder, to: elsewhere)
@@ -216,7 +264,7 @@ final class FinalizeSpeakerPassTests: XCTestCase {
     // MARK: - From Stop to the late labels
 
     /// Labels one utterance, then never answers again and ignores SIGTERM.
-    private func stuckHelper(pidFile: URL) -> String {
+    private var stuckHelper: String {
         """
         trap '' TERM
         echo $$ > '\(pidFile.path)'
@@ -226,6 +274,8 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         exec sleep 60
         """
     }
+
+    private var pidFile: URL { tempRoot.appendingPathComponent("helper.pid") }
 
     private let workingHelper = """
         printf '{"ready":true}\\n'
@@ -258,15 +308,17 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         }
     }
 
+    private func transcribeLiveUntilTheHelperIsStuck() async throws {
+        await transcribeLive(labelledBy: stuckHelper)
+        try await waitUntil("the first label") { diarizer.intervals.count == 1 }
+    }
+
     private func waitUntil(_ what: String, _ condition: () -> Bool) async throws {
         for _ in 0..<500 where !condition() { try await Task.sleep(nanoseconds: 10_000_000) }
         XCTAssertTrue(condition(), "timed out: \(what)")
     }
 
     func test_a_stuck_helper_does_not_hold_up_stop_or_the_next_recording() async throws {
-        let pidFile = tempRoot.appendingPathComponent("helper.pid")
-        diarizer.stopWaitLimit = .milliseconds(500)
-        diarizer.killDelay = .milliseconds(200)
         var passes: [UUID] = []
         var letThePassFinish = false
         controller.speakerPassForTesting = { [self] in
@@ -276,8 +328,7 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         }
 
         try await startRecording("First")
-        await transcribeLive(labelledBy: stuckHelper(pidFile: pidFile))
-        try await waitUntil("the first label") { diarizer.intervals.count == 1 }
+        try await transcribeLiveUntilTheHelperIsStuck()
         let pid = try XCTUnwrap(pid_t(String(contentsOf: pidFile, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)))
 
@@ -312,11 +363,9 @@ final class FinalizeSpeakerPassTests: XCTestCase {
     /// Both at once: the drive is unplugged at Stop (#484) and the helper is
     /// stuck. The labels have to wait for the audio, not be given up.
     func test_the_late_labels_come_in_once_an_unplugged_drive_is_back() async throws {
-        diarizer.stopWaitLimit = .milliseconds(200)
         controller.speakerPassForTesting = { [self] in labelled($0, ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"]) }
         try await startRecording("Unplugged")
-        await transcribeLive(labelledBy: stuckHelper(pidFile: tempRoot.appendingPathComponent("helper.pid")))
-        try await waitUntil("the first label") { diarizer.intervals.count == 1 }
+        try await transcribeLiveUntilTheHelperIsStuck()
         let elsewhere = tempRoot.appendingPathComponent("unplugged", isDirectory: true)
         try FileManager.default.moveItem(at: store.recordingsDirectory, to: elsewhere)
 
@@ -328,5 +377,56 @@ final class FinalizeSpeakerPassTests: XCTestCase {
         try FileManager.default.moveItem(at: elsewhere, to: store.recordingsDirectory)
         try await waitUntil("the labels") { speakers(recording.id) == ["SPEAKER_00", "SPEAKER_01", "SPEAKER_01"] }
         XCTAssertFalse(controller.isWaitingForRecordingsDrive)
+    }
+
+    // MARK: - Quitting during the pass
+
+    func test_labels_cut_short_by_quitting_come_in_after_a_relaunch() async throws {
+        try await startRecording("Quit")
+        try await transcribeLiveUntilTheHelperIsStuck()
+        controller.speakerPassForTesting = { [self] in
+            store.setSpeakerName("Alice", forSpeaker: "SPEAKER_00", recordingID: $0.id)
+            await transcription.shutdown()
+            return nil
+        }
+        await controller.stopRecording()
+        await controller.awaitFinalizeTails()
+        let id = try XCTUnwrap(store.recordings.first?.id)
+
+        try launchApp()
+        XCTAssertEqual(speakers(id), ["SPEAKER_00", nil, nil])
+        var passes = 0
+        controller.speakerPassForTesting = { [self] in
+            passes += 1
+            return labelled($0, ["SPEAKER_01", "SPEAKER_00", "SPEAKER_00"])
+        }
+        await controller.resumeSpeakerPasses()
+        XCTAssertEqual(speakers(id), ["SPEAKER_01", "SPEAKER_00", "SPEAKER_00"])
+        XCTAssertEqual(store.recordings.first?.speakerNames, ["SPEAKER_01": "Alice"])
+
+        try launchApp()
+        controller.speakerPassForTesting = { _ in passes += 1; return nil }
+        await controller.resumeSpeakerPasses()
+        XCTAssertEqual(passes, 1, "done once is done")
+    }
+
+    /// What the user corrected before quitting isn't known any more, so the
+    /// labels there are must all be kept.
+    func test_a_pass_run_after_a_relaunch_changes_no_label_and_a_failed_one_is_not_repeated() async throws {
+        for passSucceeds in [true, false] {
+            var recording = try addRecording()
+            recording.awaitsSpeakerPass = true
+            store.update(recording)
+            controller.speakerPassForTesting = { [self] in
+                passSucceeds ? labelled($0, ["SPEAKER_00", "SPEAKER_00", "SPEAKER_00"]) : nil
+            }
+
+            await controller.resumeSpeakerPasses()
+
+            let row = try XCTUnwrap(store.recordings.first { $0.id == recording.id })
+            XCTAssertEqual(row.segments.map(\.speaker),
+                           ["SPEAKER_00", "SPEAKER_01", passSucceeds ? "SPEAKER_00" : nil])
+            XCTAssertFalse(row.awaitsSpeakerPass)
+        }
     }
 }

@@ -205,8 +205,9 @@ final class SpeakerNameRemapperTests: XCTestCase {
                    seg(12, 40, nil)]
         let new = rekeyed(old, to: ["SPEAKER_00", "SPEAKER_00", "SPEAKER_01", "SPEAKER_01"])
 
-        let kept = SpeakerNameRemapper.keepingNames(["SPEAKER_00": "Alice"], from: old, to: new,
-                                                    newToOld: ["SPEAKER_00": "SPEAKER_02"])
+        let kept = SpeakerNameRemapper.keepingUserEdits(names: ["SPEAKER_00": "Alice"], corrected: [],
+                                                        from: old, to: new,
+                                                        newToOld: ["SPEAKER_00": "SPEAKER_02"])
 
         XCTAssertEqual(kept.segments.map(\.speaker), ["SPEAKER_02", "SPEAKER_00", "SPEAKER_02", "SPEAKER_01"])
         XCTAssertEqual(kept.newToOld, ["SPEAKER_00": "SPEAKER_02", "SPEAKER_02": "SPEAKER_00"])
@@ -218,8 +219,9 @@ final class SpeakerNameRemapperTests: XCTestCase {
         let new = rekeyed(old, to: ["SPEAKER_00", "SPEAKER_00", "SPEAKER_00"])
         let mapping = ["SPEAKER_00": "SPEAKER_01"]
 
-        let kept = SpeakerNameRemapper.keepingNames(["SPEAKER_00": "Alice", "SPEAKER_01": "Alice"],
-                                                    from: old, to: new, newToOld: mapping)
+        let kept = SpeakerNameRemapper.keepingUserEdits(
+            names: ["SPEAKER_00": "Alice", "SPEAKER_01": "Alice"], corrected: [],
+            from: old, to: new, newToOld: mapping)
 
         XCTAssertEqual(kept.segments.map(\.speaker), new.map(\.speaker))
         XCTAssertEqual(kept.newToOld, mapping)
