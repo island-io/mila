@@ -262,6 +262,8 @@ final class PostRecordingCoordinator: ObservableObject {
                 return  // discarded, timed out, or empty transcript
             }
             if Task.isCancelled { return }
+            // Nothing in Recently Deleted is sent to an LLM.
+            guard self.store.recordings.contains(where: { $0.id == id && !$0.isTrashed }) else { return }
             do {
                 let suggestion = try await runLLM(
                     tool,
@@ -313,9 +315,10 @@ final class PostRecordingCoordinator: ObservableObject {
     /// Apply a background suggestion to the stored recording, but never
     /// clobber a title the user chose themselves — if the recording's title
     /// has diverged from the baseline default, the user (or a manual Suggest)
-    /// already named it and wins.
+    /// already named it and wins. Nor one in Recently Deleted.
     private func applyAutoSuggestedTitle(_ title: String, to id: UUID, baseline: String) {
         guard var recording = store.recordings.first(where: { $0.id == id }),
+              !recording.isTrashed,
               recording.title == baseline,
               recording.title != title else { return }
         recording.title = title

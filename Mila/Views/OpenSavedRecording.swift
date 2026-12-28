@@ -7,7 +7,8 @@ import SwiftUI
 /// Only the main window does: it is the one the menu bar brings back after a
 /// Stop. While a dialog is open there, the recording waits until it is
 /// closed, as the naming sheet does. Changing the page would close the
-/// dialog and lose what the user typed.
+/// dialog and lose what the user typed. Nor is a recording's page changed
+/// while the user types on it: the new one is then only in the sidebar.
 struct OpenSavedRecording: ViewModifier {
     @Binding var selection: SidebarSelection?
     @EnvironmentObject private var actions: QuickActionsController
@@ -35,6 +36,8 @@ struct OpenSavedRecording: ViewModifier {
         guard let window = host.window, !host.hasOpenDialog else { return }
         if let main = menuBarWindow?.mainWindow, main !== window { return }
         guard let id = actions.takeSavedRecordingToOpen() else { return }
+        // Not on Home: its meeting name field often still has the focus.
+        if case .recording = selection, host.isTypingOnPage { return }
         openedID = id
         selection = .recording(id)
     }
@@ -80,6 +83,13 @@ private final class HostWindow: ObservableObject {
         return window.attachedSheet != nil || popovers.allObjects.contains {
             $0.isShown && $0.contentViewController?.view.window?.parent === window
         }
+    }
+
+    /// The search field is in the toolbar, not on the page, and keeps the
+    /// focus after a recording was found with it.
+    var isTypingOnPage: Bool {
+        guard let page = window?.contentView, let focused = window?.firstResponder as? NSView else { return false }
+        return focused.isDescendant(of: page) && RecordingListKeyMonitor.Coordinator.isEditingText(focused)
     }
 
     func moved(to window: NSWindow?) {

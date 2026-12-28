@@ -205,7 +205,7 @@ final class SkipNamingSheetTests: XCTestCase {
             let row = Text("row").frame(width: 200, height: 200)
                 .recordingContextMenu(recording: recording, selection: .constant(.home))
                 .environmentObject(RecordingMultiSelection())
-            let main = MainWindow(controller: controller, store: store, home: withPageObjects(row))
+            let main = MainWindow(controller: controller, store: store, content: withPageObjects(row))
             let view = try XCTUnwrap(main.window.contentView)
             let click = try XCTUnwrap(NSEvent.mouseEvent(
                 with: .rightMouseDown, location: NSPoint(x: 100, y: 100), modifierFlags: [], timestamp: 0,
@@ -232,7 +232,7 @@ final class SkipNamingSheetTests: XCTestCase {
 
     private func picture(of recording: Recording) throws -> Data {
         let main = MainWindow(controller: controller, store: store,
-                              home: detailPage(RecordingDetailView(recording: recording)))
+                              content: detailPage(RecordingDetailView(recording: recording)))
         let page = try XCTUnwrap(main.window.contentView)
         // Wide enough for every button in the header.
         main.window.setContentSize(NSSize(width: 800, height: 300))
@@ -361,6 +361,46 @@ final class SkipNamingSheetTests: XCTestCase {
         XCTAssertEqual(row(for: url)?.title, "My title")
     }
 
+    /// Nothing deleted goes to the AI: there is no Discard here that stops the
+    /// title job, as there is in the naming sheet.
+    func test_a_recording_deleted_before_its_transcript_is_final_is_not_sent_for_a_title() async throws {
+        storage.skipsNamingSheet = true
+        llm.nameGenerationEnabled = true
+        live.transcribeWhileRecording = true
+        for isDeleted in [false, true] {
+            titleInputs = []
+            let url = try await startRecording()
+            transcriber.start(language: "en")
+            await stub.setDefaultDelay(0.5)
+            transcriber.ingest(ArraySlice(Array(repeating: Float(0.3), count: 32_000)))
+            let stop = Task { await controller.stopRecording() }
+            try await waitFor { [self] in controller.takeSavedRecordingToOpen() != nil }
+            let saved = try XCTUnwrap(row(for: url))
+            XCTAssertTrue(service.preparingTranscriptIDs.contains(saved.id), "the transcript isn't final yet")
+            if isDeleted { store.softDelete(saved) }
+            await stop.value
+            try await waitFor { self.coordinator.autoSuggestingIDs.isEmpty }
+            XCTAssertEqual(row(for: url)?.status, .completed)
+            XCTAssertEqual(row(for: url)?.fullText.isEmpty, false)
+            XCTAssertEqual(titleInputs.count, isDeleted ? 0 : 1, "deleted: \(isDeleted)")
+        }
+    }
+
+    func test_a_recording_deleted_while_the_ai_answers_keeps_its_title() async throws {
+        storage.skipsNamingSheet = true
+        llm.nameGenerationEnabled = true
+        let (gate, answer) = AsyncStream<Void>.makeStream()
+        titleGate = gate
+        let url = try await startRecording()
+        await controller.stopRecording()
+        try await waitFor { !self.titleInputs.isEmpty }
+        let saved = try XCTUnwrap(row(for: url))
+        store.softDelete(saved)
+        answer.finish()
+        try await waitFor { self.coordinator.autoSuggestingIDs.isEmpty }
+        XCTAssertEqual(row(for: url)?.title, saved.title)
+    }
+
     // MARK: - The main window
 
     func test_the_main_window_opens_the_recording() async throws {
@@ -477,43 +517,90 @@ final class SkipNamingSheetTests: XCTestCase {
         try await waitFor { main.page.selection == .recording(id) }
     }
 
-    /// The page changes by itself, possibly while the user is renaming
-    /// another recording.
-    func test_a_title_still_being_typed_is_kept_when_another_recording_opens() async throws {
-        let title = try await titleAfterStop(whileEditing: "Older", typed: "Half-typed", suggested: nil)
-        XCTAssertEqual(title, "Half-typed")
+    /// The page isn't changed under someone who types on it, now or later. The
+    /// recording is in the sidebar.
+    func test_typing_on_another_recordings_page_keeps_that_page() async throws {
+        storage.skipsNamingSheet = true
+        let (older, main) = try olderRecordingPage(typed: "Older")
+        let typing = try main.focusTextField()
+        _ = try await startRecording()
+        typing.selectAll(nil)
+        typing.insertText("Half", replacementRange: typing.selectedRange())
+        await controller.stopRecording()
+        try await waitFor { [self] in controller.savedRecordingToOpen == nil }
+        XCTAssertEqual(main.page.selection, .recording(older.id))
+
+        typing.insertText("-typed", replacementRange: typing.selectedRange())
+        XCTAssertIdentical(main.window.firstResponder, typing)
+        XCTAssertEqual(typing.string, "Half-typed")
+        main.window.makeFirstResponder(nil)
+        NotificationCenter.default.post(name: NSWindow.didEndSheetNotification, object: main.window)
+        try await waitFor { [self] in store.recordings.first { $0.id == older.id }?.title == "Half-typed" }
+        XCTAssertEqual(main.page.selection, .recording(older.id))
+    }
+
+    /// The meeting name field on Home often still has the focus at Stop, and
+    /// the search field after a recording was found with it.
+    func test_a_focused_field_that_is_not_on_a_recordings_page_does_not_hold_it_up() async throws {
+        storage.skipsNamingSheet = true
+        let home = MainWindow(controller: controller, store: store, content: homePage())
+        let name = try home.focusTextField()
+        name.insertText("Weekly", replacementRange: name.selectedRange())
+        XCTAssertEqual(controller.nextRecordingTitle, "Weekly")
+        var url = try await startRecording()
+        XCTAssertIdentical(home.window.firstResponder, name)
+        await controller.stopRecording()
+        var id = try XCTUnwrap(row(for: url)?.id)
+        try await waitFor { home.page.selection == .recording(id) }
+        home.window.contentView = nil
+
+        let (_, main) = try olderRecordingPage(typed: nil)
+        let toolbar = NSTitlebarAccessoryViewController()
+        toolbar.view = NSTextField(string: "older")
+        main.window.addTitlebarAccessoryViewController(toolbar)
+        XCTAssertTrue(main.window.makeFirstResponder(toolbar.view))
+        url = try await startRecording()
+        await controller.stopRecording()
+        id = try XCTUnwrap(row(for: url)?.id)
+        try await waitFor { main.page.selection == .recording(id) }
+    }
+
+    /// An import can change the page while a title is being typed.
+    func test_a_title_still_being_typed_is_kept_when_the_page_changes() async throws {
+        let (older, main) = try olderRecordingPage(typed: "Half-typed")
+        XCTAssertEqual(store.recordings.first { $0.id == older.id }?.title, "Older", "the editor is still open")
+        main.page.selection = .home
+        try await waitFor { [self] in store.recordings.first { $0.id == older.id }?.title == "Half-typed" }
     }
 
     /// The title was clicked, but nothing typed, when a suggested one arrived.
     func test_a_title_editor_left_untouched_keeps_the_suggested_title() async throws {
-        let title = try await titleAfterStop(whileEditing: "Older", typed: "Older", suggested: "Generated Title")
-        XCTAssertEqual(title, "Generated Title")
+        let (older, main) = try olderRecordingPage(typed: "Older")
+        store.rename(older, to: "Generated Title")
+        try await Task.sleep(nanoseconds: 100_000_000)
+        main.page.selection = .home
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(store.recordings.first { $0.id == older.id }?.title, "Generated Title")
     }
 
-    /// Stops a recording while the page of another one is up with its title
-    /// editor open, and returns that one's title afterwards.
-    private func titleAfterStop(whileEditing title: String, typed: String,
-                                suggested: String?) async throws -> String? {
-        storage.skipsNamingSheet = true
-        let old = Recording(title: title, source: .microphone, audioFileName: "older.wav",
-                            status: .completed, fullText: "hello")
-        store.add(old)
-        let main = MainWindow(controller: controller, store: store, home: detailPage(
-            RecordingDetailView(recording: old, isEditingTitle: true, titleDraft: typed,
-                                titleBeforeEdit: title)))
-        if let suggested {
-            store.rename(old, to: suggested)
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        let url = try await startRecording()
-        let before = store.recordings.first { $0.id == old.id }?.title
-        XCTAssertEqual(before, suggested ?? title, "nothing is saved while the editor is open")
-        await controller.stopRecording()
-        let id = try XCTUnwrap(row(for: url)?.id)
-        try await waitFor { main.page.selection == .recording(id) }
-        try await Task.sleep(nanoseconds: 200_000_000)
-        XCTAssertNotEqual(row(for: url)?.title, typed)
-        return store.recordings.first { $0.id == old.id }?.title
+    /// The page of a recording titled "Older", with its title editor open and
+    /// `typed` in it, or closed.
+    private func olderRecordingPage(typed: String?) throws -> (Recording, MainWindow) {
+        let older = Recording(title: "Older", source: .microphone, audioFileName: "older.wav",
+                              status: .completed, fullText: "hello")
+        store.add(older)
+        let page = detailPage(RecordingDetailView(recording: older, isEditingTitle: typed != nil,
+                                                  titleDraft: typed ?? "", titleBeforeEdit: "Older"))
+        return (older, MainWindow(controller: controller, store: store, showing: .recording(older.id), content: page))
+    }
+
+    private func homePage() -> AnyView {
+        AnyView(withPageObjects(HomeView(selection: .constant(.home)))
+            .environmentObject(session)
+            .environmentObject(session.meters)
+            .environmentObject(RecordingLanguageSettings(defaults: isolatedDefaults()))
+            .environmentObject(HotkeySettings(defaults: isolatedDefaults()))
+            .defaultAppStorage(isolatedDefaults()))
     }
 
     private func detailPage(_ page: RecordingDetailView) -> AnyView {
@@ -654,7 +741,7 @@ final class SkipNamingSheetTests: XCTestCase {
         defaults.set(speed, forKey: "detail.playback.speed")
         return PlayerPage(try recording ?? silentRecording()) { [self] content in
             MainWindow(controller: controller, store: store,
-                       home: AnyView(withPageObjects(content).defaultAppStorage(defaults)))
+                       content: AnyView(withPageObjects(content).defaultAppStorage(defaults)))
         }
     }
 
@@ -778,14 +865,16 @@ final class SkipNamingSheetTests: XCTestCase {
 @MainActor
 private final class MainWindow {
     final class Page: ObservableObject {
-        @Published var selection: SidebarSelection? = .home
+        @Published var selection: SidebarSelection?
+        init(_ selection: SidebarSelection) { self.selection = selection }
     }
 
     private struct Content: View {
         @ObservedObject var page: Page
-        let home: AnyView
+        let first: SidebarSelection
+        let content: AnyView
         var body: some View {
-            Group { if page.selection == .home { home } else { Color.clear } }
+            Group { if page.selection == first { content } else { Color.clear } }
                 .modifier(OpenSavedRecording(selection: $page.selection))
         }
     }
@@ -800,18 +889,31 @@ private final class MainWindow {
         override var attachedSheet: NSWindow? { openSheet }
     }
 
-    let page = Page()
+    let page: Page
     let window = Window(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
                         styleMask: [.titled], backing: .buffered, defer: false)
 
     init(controller: QuickActionsController, store: RecordingStore,
-         menuBarWindow: MenuBarWindowController? = nil, home: AnyView = AnyView(Color.clear)) {
+         menuBarWindow: MenuBarWindowController? = nil,
+         showing first: SidebarSelection = .home, content: AnyView = AnyView(Color.clear)) {
+        page = Page(first)
         window.isReleasedWhenClosed = false
-        let host = NSHostingView(rootView: Content(page: page, home: home)
+        let host = NSHostingView(rootView: Content(page: page, first: first, content: content)
             .environmentObject(controller).environmentObject(store)
             .environment(\.menuBarWindow, menuBarWindow))
         window.contentView = host
         host.layoutSubtreeIfNeeded()
+    }
+
+    /// Clicks into the page's text field, and returns what then takes the keys.
+    func focusTextField() throws -> NSTextView {
+        func find(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable { return field }
+            return view.subviews.lazy.compactMap(find).first
+        }
+        let field = try XCTUnwrap(find(in: window.contentView!))
+        XCTAssertTrue(window.makeFirstResponder(field))
+        return try XCTUnwrap(window.firstResponder as? NSTextView)
     }
 }
 

@@ -128,8 +128,8 @@ struct RecordingDetailView: View {
         // the player for the new one.
         .onAppear { configurePlayer() }
         .onDisappear {
-            // The page can change by itself while a title is being typed
-            // (`OpenSavedRecording`), and then the field never loses focus.
+            // The page can change by itself while a title is being typed,
+            // and then the field never loses focus.
             commitTitle()
             teardownPlayer()
         }
