@@ -708,6 +708,9 @@ final class MeetingPromptPanel: NSPanel {
         isMovable = false
         // Clicking a button leaves the keyboard with the app the user is in.
         becomesKeyOnlyIfNeeded = true
+        // The countdown goes on while a file panel of Mila's is open, so its
+        // Cancel button has to work then too.
+        worksWhenModal = true
         let hosting = NSHostingView(rootView: rootView)
         contentView = hosting
         setContentSize(hosting.fittingSize)

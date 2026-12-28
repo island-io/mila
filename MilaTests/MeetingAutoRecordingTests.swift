@@ -2064,6 +2064,14 @@ final class MeetingPromptViewTests: XCTestCase {
         XCTAssertTrue(box.help.contains("voice and video messages"), box.help)
     }
 
+    /// AppKit gives no clicks and no keys to other windows while a file panel or
+    /// an alert of Mila's is open, unless they say so. The countdown goes on.
+    func test_the_countdown_can_be_cancelled_while_a_file_panel_is_open() {
+        for kind in [MeetingPrompt.Kind.start, .stop] {
+            XCTAssertTrue(makePanel(kind, automatic: true).1.worksWhenModal)
+        }
+    }
+
     func test_the_other_prompts_have_their_buttons_and_no_box() {
         for (kind, automatic) in [(MeetingPrompt.Kind.start, true), (.stop, true), (.stop, false)] {
             let (_, panel) = makePanel(kind, automatic: automatic)
