@@ -747,7 +747,9 @@ extension RecordingOrganizer.Answer {
             text.removeSubrange(withWrapper(object, in: text))
         }
         let envelope = RecordingSummarizer.envelopeBody(in: text.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard envelope?.range(of: #""summary"\s*:"#, options: .regularExpression) == nil else {
+        // A valid one can have any text around it, and is not to be changed.
+        let json = AIAnswer.findFirstJSONStructure(in: text, opening: "{", closing: "}").flatMap { decoded(text[$0]) }
+        guard json?["summary"] == nil, envelope?.range(of: #""summary"\s*:"#, options: .regularExpression) == nil else {
             return cutFields(from: &text, answer: &answer)
         }
         while let lines = lines(in: text, isAlone: answer == nil) {
@@ -886,10 +888,40 @@ extension RecordingOrganizer.Answer {
             guard let match = text.range(of: pattern, options: .regularExpression),
                   let start = text.range(of: #""(?:name|folder|new_folder)"\s*:"#, options: .regularExpression,
                                          range: match)?.lowerBound else { continue }
-            let found = text[start..<match.upperBound].trimmingCharacters(in: CharacterSet(charactersIn: ", \t\r\n"))
-            answer = answer ?? read("{\(found)}")
+            answer = answer ?? readFields(text[start..<match.upperBound])
             text.removeSubrange(start..<match.upperBound)
         }
+        // Or the answer was cut off in or after them, or goes on after the
+        // brace. The summary itself can look like that too. So its quotes have
+        // to be closed by then, or both a name and a folder are there, and no
+        // other value may end later. A field that was cut off isn't used.
+        let cutOff = #"(?:"\w*|"(?:name|folder|new_folder)"\s*:\s*(?:"[^"\n]{0,300}|\w*))?\z"#
+        let ending = #"(?=")(?<=["\]]\s{0,99},\s{0,99})(?:\#(fields)\}(?![\s\S]*"\s*[,}\]])|(?:\#(fields))?\#(cutOff))"#
+        var from = text.startIndex
+        while let match = text.range(of: ending, options: .regularExpression, range: from..<text.endIndex) {
+            let found = text[match]
+            if hasClosedQuotes(text[..<match.lowerBound]) || found.contains("\"name\"") && found.contains("\"folder\"") {
+                if answer == nil, let whole = found.range(of: "^" + fields, options: .regularExpression) {
+                    answer = readFields(found[whole])
+                }
+                text.removeSubrange(match.lowerBound...)
+                return
+            }
+            from = text.index(after: match.lowerBound)
+        }
+    }
+
+    private static func readFields(_ fields: Substring) -> Self? {
+        read("{\(fields.trimmingCharacters(in: CharacterSet(charactersIn: ", \t\r\n")))}")
+    }
+
+    private static func hasClosedQuotes(_ text: Substring) -> Bool {
+        var (isClosed, isEscaped) = (true, false)
+        for character in text {
+            if character == "\"", !isEscaped { isClosed.toggle() }
+            isEscaped = character == "\\" && !isEscaped
+        }
+        return isClosed
     }
 
     private init?(fields: [String: Any]) {

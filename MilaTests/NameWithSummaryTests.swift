@@ -377,10 +377,46 @@ final class NameWithSummaryTests: XCTestCase {
                 XCTAssertEqual(answer, named ? Answer(name: "Launch plan", folder: "Work") : nil, raw)
             }
         }
+        // Cut off, or with a sentence behind it, and without the items.
+        for text in texts + ["We planned the launch."] {
+            let start = #"{"summary": "\#(text)", "name": "Launch plan", "#
+            for (end, folder) in [(#""folder": "Wo"#, ""), (#""folder": "Work", "new_fo"#, "Work"), (#""folder":"#, ""),
+                                  (#""folder": "Work"} Tell me if it should be "shorter"."#, "Work"),
+                                  ("\"folder\": \"Work\"\n}\n\nTell me if it should be shorter.", "Work")] {
+                let (body, answer) = Answer.take(from: start + end)
+                XCTAssertEqual(RecordingSummarizer.parseSummaryAndItems(from: body).summary, text, start + end)
+                XCTAssertEqual(answer, Answer(name: "Launch plan", folder: folder), start + end)
+            }
+        }
+        for end in ["", #"" for each"#, #""} for each row. Dana checks it."#, #""} for each row. Dana checks it."}"#] {
+            let raw = #"{"summary": "It sends {"type": "customer", "name": "Acme"# + end
+            let (body, answer) = Answer.take(from: raw)
+            XCTAssertEqual(body, raw)
+            XCTAssertNil(answer, raw)
+        }
         // Not asked for, so it is all the summary's.
         let raw = #"{"summary": "It has "type": "x", "name": "Acme", as "folder": "y" said.", "items": []}"#
         XCTAssertEqual(RecordingSummarizer.parseSummaryAndItems(from: raw).summary,
                        #"It has "type": "x", "name": "Acme", as "folder": "y" said."#)
+    }
+
+    func test_json_on_more_lines_with_text_around_it() {
+        for end in ["\n}", "}", ",\n  \"new_folder\": \"\"}"] {
+            let raw = """
+                Here is the summary you asked for:
+
+                {
+                  "summary": "We planned the \\"big\\" launch.",
+                  "items": [],
+                  "name": "Launch plan",
+                  "folder": "Work"\(end)
+
+                Tell me if it should be shorter.
+                """
+            let (body, answer) = Answer.take(from: raw)
+            XCTAssertEqual(RecordingSummarizer.parseSummaryAndItems(from: body).summary, #"We planned the "big" launch."#)
+            XCTAssertEqual(answer, Answer(name: "Launch plan", folder: "Work"))
+        }
     }
 
     // MARK: Folders
