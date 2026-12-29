@@ -297,7 +297,7 @@ final class LLMSettings: ObservableObject {
                 keepAIOff()
             } else {
                 turnOnAutomaticAI()
-                if !hadAI, isConfigured { leaveEarlierRecordingsAlone() }
+                if !hadAI, isConfigured { startWithThisAI() }
             }
         }
     }
@@ -370,6 +370,14 @@ final class LLMSettings: ObservableObject {
     func isFromBefore(_ recording: Recording) -> Bool {
         guard let automaticSince, !recording.wasAskedFor else { return false }
         return recording.arrivedAt < automaticSince
+    }
+
+    /// An AI was connected after a time without one.
+    let connectedAfterBreak = PassthroughSubject<Void, Never>()
+
+    private func startWithThisAI() {
+        leaveEarlierRecordingsAlone()
+        connectedAfterBreak.send()
     }
 
     private func leaveEarlierRecordingsAlone(now: Date = Date()) {
@@ -634,7 +642,7 @@ final class LLMSettings: ObservableObject {
             openAIBaseURL = newValue.address
             openAIModelName = newValue.model
             openAIAPIKey = newValue.key
-            if !hadAI, isConfigured { leaveEarlierRecordingsAlone() }
+            if !hadAI, isConfigured { startWithThisAI() }
         }
     }
 

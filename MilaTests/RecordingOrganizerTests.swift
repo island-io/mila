@@ -95,6 +95,35 @@ final class RecordingOrganizerTests: XCTestCase {
         await organizer.finish()
     }
 
+    // MARK: - Another AI
+
+    /// The user agreed to send it to the AI there was then, not to this one.
+    func test_what_an_earlier_ai_did_not_finish_is_not_sent_to_the_next() async {
+        for isRedo in [nil, true] as [Bool?] {
+            llm.tool = .claude
+            respond = { throw Offline() }
+            let id = add()
+            store.setPendingOrganizing(for: id) { $0?.isRedo = isRedo }
+            await organize(id)
+            XCTAssertNotNil(row(id).pendingOrganizing)
+            // Changing the AI is not a break: it goes on with this one.
+            llm.tool = .gemini
+            await settle()
+            XCTAssertNotNil(row(id).pendingOrganizing)
+
+            llm.tool = .none
+            llm.tool = .cursor
+            await settle()
+            calls = []
+            store.waitForPendingWrites()
+            let relaunched = makeOrganizer(store: RecordingStore(rootDirectory: root))
+            relaunched.resume()
+            await relaunched.finish()
+            XCTAssertEqual(calls.count, 0, "redo: \(isRedo == true)")
+            XCTAssertNil(row(id).pendingOrganizing)
+        }
+    }
+
     // MARK: - Names
 
     func test_a_new_recording_gets_a_name_from_its_summary() async {

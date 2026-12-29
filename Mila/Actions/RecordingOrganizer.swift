@@ -147,6 +147,10 @@ final class RecordingOrganizer: ObservableObject {
         store.rerunEndedWithoutTranscript
             .sink { [weak self] in self?.rerunEnded($0) }
             .store(in: &cancellables)
+        // What a recording still had to get was meant for the AI before.
+        llm.connectedAfterBreak
+            .sink { [weak self] in self?.forgetUnfinished() }
+            .store(in: &cancellables)
         // Held back by a usage limit or a notice: go on when that is over.
         llm.objectWillChange
             .receive(on: DispatchQueue.main)
@@ -191,11 +195,21 @@ final class RecordingOrganizer: ObservableObject {
     /// Picks up what an earlier launch didn't finish. Recordings without a
     /// summary come in through `summaryFinished` when theirs is made.
     func resume() {
+        for recording in store.recordings where recording.pendingOrganizing != nil && llm.isFromBefore(recording) {
+            store.setPendingOrganizing(for: recording.id) { $0 = nil }
+        }
         for recording in store.recordings where recording.pendingOrganizing?.isRedo == true {
             oldSummary[recording.id] = recording.summary ?? ""
         }
         for recording in store.recordings where !recording.isTrashed && isUnfinished(recording) {
             resume(recording)
+        }
+    }
+
+    private func forgetUnfinished() {
+        for recording in store.recordings where recording.pendingOrganizing != nil {
+            cancel(recording.id)
+            store.setPendingOrganizing(for: recording.id) { $0 = nil }
         }
     }
 
