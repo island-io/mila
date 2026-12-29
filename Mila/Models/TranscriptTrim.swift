@@ -2,7 +2,7 @@ import Foundation
 import TranscriptionCore
 import MilaKit
 
-/// Pure transcript edits behind the detail view's "Delete Segment(s)" and
+/// Pure transcript edits behind the detail view's "Delete line(s)" and
 /// "End Conversation Here" (island-io/mila#357). Kept free of the store and of
 /// SwiftUI so the rules — what is removed, what the `.txt` text becomes, where
 /// the audio is cut — are pinned by `TranscriptTrimTests` without a window.

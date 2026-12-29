@@ -53,7 +53,7 @@ struct RecordingDetailView: View {
     /// the confirmation alert, which is what actually performs the merge.
     @State private var pendingMerge: PendingSpeakerMerge?
     /// Transcript lines picked with click / shift-click / command-click, the
-    /// targets of "Delete Segments" and ⌘⌫ (#357).
+    /// targets of "Delete lines" and ⌘⌫ (#357).
     @State private var selection = TranscriptSelection()
     /// A trim the user asked for and has not yet confirmed. Like a merge,
     /// it is destructive and has no undo, so it is always confirmed.
@@ -1043,7 +1043,7 @@ struct RecordingDetailView: View {
         // Right-clicking a line inside the selection acts on the selection;
         // any other line acts on itself (`deletionTarget`).
         let count = selection.contains(segmentID) ? context.selectionCount : 1
-        let deleteLabel: String = count > 1 ? "Delete \(count) Segments" : "Delete Segment"
+        let deleteLabel: String = count > 1 ? "Delete \(count) lines" : "Delete line"
         Button("Split Conversation Here") { requestSplit(at: segmentID) }
             .disabled(!context.canSplit || segmentID == context.firstID)
         Button("End Conversation Here") { requestEndConversation(after: segmentID) }
@@ -1116,7 +1116,7 @@ struct RecordingDetailView: View {
             parts.append(edit.lineCount == 1
                 ? "The line is removed from the transcript, its text and subtitle files, and what Mila serves to connected AI tools."
                 : "The lines are removed from the transcript, its text and subtitle files, and what Mila serves to connected AI tools.")
-            parts.append("The audio is kept, so re-transcribing this recording brings them back.")
+            parts.append("The audio is kept, so Re-process brings \(edit.lineCount == 1 ? "it" : "them") back.")
         case .endHere(_, let cut):
             let lines = edit.lineCount == 1 ? "The line after this one is" : "All \(edit.lineCount) lines after this one are"
             if let cut {

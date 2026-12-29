@@ -702,10 +702,10 @@ final class RemoteLongRecordingServiceTests: XCTestCase {
         XCTAssertEqual(row.status, .failed)
         XCTAssertEqual(row.fullText, "live draft", "the draft is kept")
         // The row's own wording — the header prefixes it with "Transcription
-        // failed:" — not the alert's "Re-transcription skipped: …".
+        // failed:" — not the alert's "Re-process skipped: …".
         XCTAssertEqual(row.visibleTranscriptionFailureReason, Recording.unusableAudioFailureReason)
         let alert = try XCTUnwrap(service.lastError)
-        XCTAssertTrue(alert.hasPrefix("Re-transcription skipped"), alert)
+        XCTAssertTrue(alert.hasPrefix("Re-process skipped"), alert)
         XCTAssertEqual(fixture?.server.requestCount, 0, "nothing was sent")
     }
 }

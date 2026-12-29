@@ -4,7 +4,7 @@ import MilaKit
 import TranscriptionCore
 @testable import Mila
 
-/// "Delete Segment(s)" and "End Conversation Here" (island-io/mila#357).
+/// "Delete line(s)" and "End Conversation Here" (island-io/mila#357).
 ///
 /// Deleting lines is a privacy action (`bugbot-rules/deleted-data-stays-
 /// deleted.md`), so beyond the pure edit rules this suite checks every place

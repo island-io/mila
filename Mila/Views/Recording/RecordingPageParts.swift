@@ -268,7 +268,7 @@ extension View {
 struct SegmentRow: View {
     let segment: TranscriptSegment
     let isActive: Bool
-    /// Picked for "Delete Segments" / ⌘⌫. An outline, so it can be told from
+    /// Picked for "Delete lines" / ⌘⌫. An outline, so it can be told from
     /// the playback highlight and shown together with it.
     var isSelected: Bool = false
     let showSpeaker: Bool

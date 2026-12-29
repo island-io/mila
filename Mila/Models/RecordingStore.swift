@@ -60,7 +60,7 @@ final class RecordingStore: ObservableObject {
     var onSpeakerChangeHandedOff: ((_ recordingID: UUID) -> Void)?
 
     /// Called after the user removed lines from a recording's transcript
-    /// ("Delete Segment(s)" / "End Conversation Here", island-io/mila#357),
+    /// ("Delete line(s)" / "End Conversation Here", island-io/mila#357),
     /// with the row as it now stands. The recording's own files are already
     /// rewritten by then; this is for copies of the transcript the store
     /// does not own — in production the completed live sidecar

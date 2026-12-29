@@ -2048,8 +2048,8 @@ final class TranscriptionService: ObservableObject {
                 if settleUnusableRerun(
                     id: recordingID,
                     alert: rowReason == Recording.silentAudioFailureReason
-                        ? "Re-transcription skipped: the recording is completely silent. The earlier transcript was kept."
-                        : "Re-transcription skipped: the audio is too short or too quiet to transcribe. The earlier transcript was kept.",
+                        ? "Re-process skipped: the recording is completely silent. The earlier transcript was kept."
+                        : "Re-process skipped: the audio is too short or too quiet to transcribe. The earlier transcript was kept.",
                     rowReason: rowReason
                 ) { return }
                 working.status = .failed
@@ -2294,7 +2294,7 @@ final class TranscriptionService: ObservableObject {
             // summary regeneration, compression) belongs to a new transcript.
             if text.isEmpty, settleUnusableRerun(
                 id: recordingID,
-                alert: "Re-transcription produced no text. The earlier transcript was kept.",
+                alert: "Re-process produced no text. The earlier transcript was kept.",
                 rowReason: Self.noSpeechReason
             ) { return }
 
