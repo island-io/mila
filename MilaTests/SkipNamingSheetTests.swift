@@ -265,7 +265,7 @@ final class SkipNamingSheetTests: XCTestCase {
             visit(try XCTUnwrap(main.window.contentView))
             return found.filter { !["Move to folder", "Show in Finder", "Stop transcribing"].contains($0) }
         }
-        XCTAssertEqual(try enabledItems(), ["Re-process", "Re-process in English", "Save subtitles…"])
+        XCTAssertEqual(try enabledItems(), ["Re-process", "Re-process in", "Save subtitles…"])
         service.beginPreparingTranscript(recording.id)
         XCTAssertEqual(try enabledItems(), [])
     }
@@ -728,6 +728,7 @@ final class SkipNamingSheetTests: XCTestCase {
                                           language: RecordingLanguageSettings(defaults: isolatedDefaults()),
                                           llm: llm, liveAI: live))
             .environmentObject(service)
+            .environmentObject(RecordingLanguageSettings(defaults: isolatedDefaults()))
             .environmentObject(ModelManager(modelsDirectory: tempRoot.appendingPathComponent("Models"),
                                             defaults: isolatedDefaults()))
             .environmentObject(llm)

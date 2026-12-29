@@ -48,16 +48,45 @@ final class SettingsNavigation {
     /// Set with `pendingTab` to also scroll that page to one section.
     /// `SettingsPage` clears it.
     var pendingAnchor: SettingsAnchor?
+
+    /// Opens the Settings window. Only a view in one of the app's scenes can,
+    /// so the main window leaves its way of doing it here (`opensSettings`).
+    @ObservationIgnored var openWindow: () -> Void = {}
+
+    /// Open Settings at one section, from anywhere: a menu, a popover that is
+    /// closing, or the meeting prompt, which is a window of its own.
+    @MainActor func show(_ anchor: SettingsAnchor) {
+        pendingTab = anchor.tab
+        pendingAnchor = anchor
+        NSApp.activate(ignoringOtherApps: true)
+        openWindow()
+    }
+}
+
+extension View {
+    /// Lets `SettingsNavigation.show` work. For the main window.
+    func opensSettings() -> some View { modifier(SettingsOpener()) }
+}
+
+private struct SettingsOpener: ViewModifier {
+    @Environment(\.openSettings) private var openSettings
+
+    func body(content: Content) -> some View {
+        content.onAppear { SettingsNavigation.shared.openWindow = { openSettings() } }
+    }
 }
 
 /// A section inside a Settings page that a link can scroll to.
 enum SettingsAnchor: String, Hashable {
     /// Where the notice about damaged voice profiles is (#336, #342).
     case voiceRecognition = "settings.anchor.voiceRecognition"
+    /// The languages in the menus.
+    case languages = "settings.anchor.languages"
 
     var tab: SettingsTab {
         switch self {
         case .voiceRecognition: return .speakers
+        case .languages: return .recording
         }
     }
 }

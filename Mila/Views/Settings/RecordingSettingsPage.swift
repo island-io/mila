@@ -20,6 +20,7 @@ struct RecordingSettingsPage: View {
     var body: some View {
         SettingsPage(title: SettingsTab.recording.title) {
             microphone
+            LanguageRows().id(SettingsAnchor.languages)
             MeetingAppRows()
             SettingsSwitchRow(title: "Skip long silences",
                               detail: "Avoids repeated or invented text in long pauses. It can miss a very quiet voice.",
@@ -250,7 +251,7 @@ private struct RecordingAdvancedOptions: View {
                           isOn: $liveAI.backgroundMode)
 
         SettingsHeading("Speech models")
-        SettingsNote("English and Hebrew each have their own model. They download the first time you open Mila.")
+        SettingsNote("Hebrew has its own model. The other one is for English and every other language. Both download the first time you open Mila.")
         ForEach(WhisperModel.all) { SpeechModelRow(model: $0) }
         ForEach(manager.lastDownloadErrors.keys.sorted(), id: \.self) { name in
             if let error = manager.lastDownloadErrors[name] {

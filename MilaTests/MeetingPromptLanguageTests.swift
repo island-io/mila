@@ -104,7 +104,7 @@ final class MeetingPromptLanguageTests: XCTestCase {
     // MARK: - What is preselected
 
     func test_the_prompt_shows_the_current_language_and_doing_nothing_keeps_it() async throws {
-        for current in RecordingLanguage.allCases {
+        for current in [RecordingLanguage.hebrew, .english, try XCTUnwrap(RecordingLanguage(rawValue: "fr"))] {
             makeCoordinator()
             language.current = current
             let card = try beginCall()
@@ -453,7 +453,7 @@ final class MeetingPromptLanguageTests: XCTestCase {
     }
 
     @discardableResult
-    private func setMenuOpen(_ open: Bool, titles: [String] = ["Hebrew", "English"]) -> Menu {
+    private func setMenuOpen(_ open: Bool, titles: [String] = ["Hebrew", "English", "More languages…"]) -> Menu {
         let menu = Menu()
         // SwiftUI puts a separator before and after a picker.
         menu.addItem(.separator())
@@ -483,6 +483,46 @@ final class MeetingPromptLanguageTests: XCTestCase {
         XCTAssertEqual(automatic.prompt.app, other)
         XCTAssertTrue(menu.closed, "an automatic start took the place of the prompt that asks")
         XCTAssertFalse(automatic.isPaused)
+    }
+
+    /// The language of this call isn't in the menu yet.
+    func test_the_prompt_waits_for_a_language_added_in_settings_and_takes_it() async throws {
+        let french = try XCTUnwrap(RecordingLanguage(rawValue: "fr"))
+        let card = try beginCall()
+        wait(seconds: 9)
+        card.addLanguage()
+        XCTAssertEqual(SettingsNavigation.shared.pendingAnchor, .languages)
+        XCTAssertEqual(SettingsNavigation.shared.pendingTab, .recording)
+        wait(seconds: 60)
+        XCTAssertTrue(coordinator.card === card)
+        language.add(french)
+        XCTAssertEqual(card.language, french)
+        XCTAssertEqual(card.languages, [.hebrew, .english, french])
+        XCTAssertFalse(card.isPaused)
+        XCTAssertEqual(card.remaining, 10)
+        XCTAssertEqual(language.current, .hebrew, "only this call, until it is recorded")
+        await start(card)
+        XCTAssertEqual(recorder.starts, [french])
+    }
+
+    /// Adding or removing one elsewhere isn't a choice for this call.
+    func test_a_change_to_the_list_keeps_the_pick() throws {
+        let french = try XCTUnwrap(RecordingLanguage(rawValue: "fr"))
+        let card = try beginCall()
+        card.language = .english
+        language.add(french)
+        XCTAssertEqual(card.language, .english)
+        language.remove(french)
+        XCTAssertEqual(card.language, .english)
+    }
+
+    func test_an_automatic_start_doesnt_wait_for_settings_for_good() async throws {
+        settings.setMode(.auto, forBundleID: zoom.bundleID)
+        let card = try beginCall()
+        card.addLanguage()
+        wait(seconds: 39)
+        await settle()
+        XCTAssertEqual(recorder.starts, [.hebrew])
     }
 
     func test_the_prompt_waits_while_the_menu_is_open() throws {
@@ -1021,7 +1061,7 @@ final class MeetingPromptLanguageMenuTests: XCTestCase {
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         }
 
-        XCTAssertEqual(titles, ["Hebrew", "English"],
+        XCTAssertEqual(titles, ["Hebrew", "English", "More languages…"],
                        "press: \(String(describing: pressed))\n\(description(of: panel))")
         XCTAssertEqual(expired, false, "a minute with the menu open doesn't use up the countdown")
         XCTAssertTrue(closedByThePrompt)

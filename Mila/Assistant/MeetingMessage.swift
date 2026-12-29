@@ -6,6 +6,7 @@ struct MeetingMessage {
     let lines: [SummaryLine]
     let items: [String]
     let isRTL: Bool
+    private let isHebrew: Bool
 
     init(_ recording: Recording) {
         title = recording.title.split(whereSeparator: \.isNewline).joined(separator: " ")
@@ -15,11 +16,12 @@ struct MeetingMessage {
         }.filter { !$0.isEmpty }
         isRTL = AIOverviewSection.isRTL(summary: recording.summary, items: recording.actionItems ?? [],
                                         recordingLanguage: recording.language)
+        isHebrew = AIOverviewSection.isHebrew(summary: recording.summary, items: recording.actionItems ?? [])
     }
 
     var isEmpty: Bool { lines.isEmpty && items.isEmpty }
 
-    private var itemsHeading: String { isRTL ? "משימות" : "Action items" }
+    private var itemsHeading: String { isHebrew ? "משימות" : "Action items" }
 
     // MARK: Slack
 
@@ -40,7 +42,7 @@ struct MeetingMessage {
         var text = ""
         for part in parts {
             guard text.utf16.count + part.utf16.count < Self.slackLimit else {
-                return text + "\n\n" + (isRTL ? "ההמשך נמצא ב-Mila." : "The rest is in Mila.")
+                return text + "\n\n" + (isHebrew ? "ההמשך נמצא ב-Mila." : "The rest is in Mila.")
             }
             text += (text.isEmpty ? "" : "\n") + part
         }

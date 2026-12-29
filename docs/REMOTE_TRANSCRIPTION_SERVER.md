@@ -145,9 +145,9 @@ than letting the missing timings turn up in the transcript.
   host, terminate TLS (e.g. behind a reverse proxy) and require an API key —
   then set that key in Mila. Don't send audio over plaintext HTTP across a
   network you don't trust.
-- **Language.** Mila forwards the recording language (`he` / `en`), and uses it
-  to pick which model id to send when you've set an **English model** (Settings
-  → Models). Leave that field empty — as this quickstart does — and *every*
+- **Language.** Mila forwards the recording language (`he`, `en`, `fr`, …), and
+  uses it to pick which model id to send when you've set a **Model for other
+  languages** (every language but Hebrew; Settings → Recording). Leave that field empty — as this quickstart does — and *every*
   language uses **Model**, which is what you want for a multilingual server.
   There's no auto-detect: the speaker picks the language in the toolbar, because
   the model is chosen *from* that choice.

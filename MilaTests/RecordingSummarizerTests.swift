@@ -1702,6 +1702,25 @@ final class RecordingSummarizerTests: XCTestCase {
                       "a literal global value applies regardless of the transcript's language")
     }
 
+    func test_a_recording_in_an_added_language_is_summarized_and_named_in_it() throws {
+        func name(_ code: String, _ text: String, summary: String? = nil,
+                  global: LiveAISettings.OutputLanguage = .auto) -> String {
+            var recording = Recording(title: "r", source: .microphone, audioFileName: "a.wav", language: code, fullText: text)
+            recording.summaryLanguage = summary
+            return RecordingSummarizer.promptLanguageName(for: recording, global: global)
+        }
+        XCTAssertEqual(name("fr", "bonjour à tous"), "French")
+        XCTAssertEqual(name("ar", "مرحبا بالجميع"), "Arabic")
+        XCTAssertEqual(name("yi", "גוט מאָרגן"), "Yiddish")
+        XCTAssertEqual(name("fr", "bonjour", global: .english), "English")
+        XCTAssertEqual(name("fr", "bonjour", summary: "he", global: .english), "Hebrew")
+        XCTAssertEqual(name("he", "hello", summary: "ru"), "Russian")
+        // Between Hebrew and English, and for the retired "auto", the text decides.
+        XCTAssertEqual(name("en", "שלום לכולם"), "Hebrew")
+        XCTAssertEqual(name("he", "hello everyone"), "English")
+        XCTAssertEqual(name("auto", "שלום לכולם"), "Hebrew")
+    }
+
     /// recordings.json is user-editable on disk. A code the app does not know
     /// must fall back to the global setting — NOT to Hebrew, which is what
     /// `RecordingLanguage.fromCode` would have done
@@ -1716,7 +1735,7 @@ final class RecordingSummarizerTests: XCTestCase {
         }
 
         var rec = try addRecording(named: "Unknown", text: "we discussed the roadmap")
-        rec.summaryLanguage = "fr"
+        rec.summaryLanguage = "xx"
         store.update(rec)
         XCTAssertNil(rec.summaryLanguageOverride, "an unknown code is not an override")
 
@@ -2211,7 +2230,7 @@ final class RecordingSummarizerTests: XCTestCase {
         }
 
         let rec = try addRecording(named: "Junk", text: "a transcript")
-        _ = store.setSummaryLanguage("fr", recordingID: rec.id)
+        _ = store.setSummaryLanguage("xx", recordingID: rec.id)
         summarizer.summarizeIfNeeded(try XCTUnwrap(store.recordings.first { $0.id == rec.id }))
         summarizer.setSummaryLanguage(nil, for: rec.id)
         XCTAssertNil(store.recordings.first { $0.id == rec.id }?.summaryLanguage)
@@ -2582,7 +2601,7 @@ final class RecordingSummarizerTests: XCTestCase {
         // so picking Default cleans the stored value WITHOUT an LLM call —
         // the language in force did not change — while a concrete language
         // is a real change.
-        store.setSummaryLanguage("fr", recordingID: rec.id)
+        store.setSummaryLanguage("xx", recordingID: rec.id)
         summarizer.setSummaryLanguage(nil, for: rec.id)
         XCTAssertFalse(summarizer.isSummarizing(rec.id))
         XCTAssertEqual(callCount, 2, "Default on an unknown code is still the ✓'d entry")

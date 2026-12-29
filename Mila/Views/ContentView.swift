@@ -857,13 +857,14 @@ struct RecordingLanguagePicker: View {
 
     var body: some View {
         Picker("Recording language", selection: $languageSettings.current) {
-            ForEach(RecordingLanguage.allCases) { lang in
+            ForEach(languageSettings.choices) { lang in
                 Text("\(lang.displayName)")
                     .tag(lang)
             }
         }
         .pickerStyle(.inline)
         .labelsHidden()
+        MoreLanguagesButton()
     }
 }
 
@@ -1166,7 +1167,6 @@ private struct AppPickerSheet: View {
 /// voice recognition is off).
 private struct DamagedVoiceProfilesBanner: View {
     @EnvironmentObject private var profileStore: SpeakerProfileStore
-    @Environment(\.openSettings) private var openSettings
     /// `.key` only while this window is the one in front of the user — built
     /// into the view tree (minimised, behind Settings, Mila in the
     /// background) is not the same as seen.
@@ -1205,9 +1205,7 @@ private struct DamagedVoiceProfilesBanner: View {
                        onClose: { profileStore.acknowledgeDamagedProfilesAnnouncement() },
                        closeID: "main.damagedVoiceProfiles.close") {
             Button("Open Settings") {
-                SettingsNavigation.shared.pendingTab = .speakers
-                SettingsNavigation.shared.pendingAnchor = .voiceRecognition
-                openSettings()
+                SettingsNavigation.shared.show(.voiceRecognition)
                 profileStore.acknowledgeDamagedProfilesAnnouncement()
             }
             .accessibilityIdentifier("main.damagedVoiceProfiles.openSettings")

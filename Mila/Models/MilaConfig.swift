@@ -34,8 +34,8 @@ struct MilaConfig: Codable, Equatable {
     var version: Int
 
     var remoteTranscription: RemoteTranscription?
-    /// ISO-style language code for new recordings: `"he"` or `"en"`. Anything
-    /// else — including the retired `"auto"` — is read as Hebrew.
+    /// ISO-style language code for new recordings: `"he"`, `"en"`, `"fr"`, ….
+    /// One Mila doesn't know — or the retired `"auto"` — is read as Hebrew.
     var recordingLanguage: String?
     var liveAI: LiveAI?
     var diarization: Toggle?
@@ -52,7 +52,7 @@ struct MilaConfig: Codable, Equatable {
         var endpoint: String?
         /// Model id the server expects, e.g. `ivrit-ai/whisper-large-v3-turbo-ct2`.
         var model: String?
-        /// Optional model id for English and auto-detect recordings, for servers
+        /// Optional model id for every language but Hebrew, for servers
         /// whose main model is language-specific (the ivrit.ai finetune is
         /// Hebrew-only). Absent or empty means `model` handles every language.
         var englishModel: String?

@@ -444,7 +444,8 @@ final class RemoteTranscriptionSettings: ObservableObject {
     /// on-device backend.
     ///
     /// * `he` (and legacy `iw`/unrecognised codes) → `model`, the primary.
-    /// * `en` → `englishModel`.
+    /// * `en` and every other language → `englishModel`. It is filled in when
+    ///   the primary knows only Hebrew, and is then the multilingual one.
     /// * legacy `auto` → `englishModel`, the only one that can serve a
     ///   detect-the-language request. Auto-detect was retired as a user
     ///   choice (see `RecordingLanguage`), but recordings made under it keep
@@ -457,10 +458,7 @@ final class RemoteTranscriptionSettings: ObservableObject {
         let english = englishModel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !english.isEmpty else { return primary }
         if languageCode.lowercased() == "auto" { return english }
-        switch RecordingLanguage.fromCode(languageCode) {
-        case .hebrew:   return primary
-        case .english:  return english
-        }
+        return RecordingLanguage.fromCode(languageCode) == .hebrew ? primary : english
     }
 
     /// Trim a user-entered model id, falling back to the default when blank.

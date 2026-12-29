@@ -1284,6 +1284,7 @@ struct MilaApp: App {
                 // X hides it (keeping the recording and view state alive)
                 // instead of destroying it. Settings/panels are untouched.
                 .background(MenuBarMainWindowBridge(controller: appDelegate.menuBarWindow))
+                .opensSettings()
                 .environment(\.menuBarWindow, appDelegate.menuBarWindow)
                 .tint(Theme.accent)
         }
@@ -1355,6 +1356,7 @@ struct MilaApp: App {
                 .environmentObject(storageSettings)
                 .environmentObject(modelManager)
                 .environmentObject(hotkeySettings)
+                .environmentObject(languageSettings)
                 .environmentObject(transcription)
                 .environmentObject(audioInputSettings)
                 .environmentObject(inputLevelMonitor)

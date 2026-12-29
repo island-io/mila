@@ -1045,14 +1045,12 @@ final class RecordingSummarizer: ObservableObject {
         if let override = recording.summaryLanguageOverride {
             return override.displayName
         }
-        switch global {
-        case .auto:
-            return recording.fullText.isPredominantlyHebrew ? "Hebrew" : "English"
-        case .english:
-            return "English"
-        case .hebrew:
-            return "Hebrew"
-        }
+        if let language = global.language { return language.displayName }
+        // Between Hebrew and English the text decides, because people forget
+        // the menu. Whisper writes any other language only when it was chosen.
+        if let spoken = RecordingLanguage.known(recording.transcriptLanguage),
+           spoken != .hebrew, spoken != .english { return spoken.displayName }
+        return recording.fullText.isPredominantlyHebrew ? "Hebrew" : "English"
     }
 
     /// The one line that always carries the output language to the model.

@@ -163,6 +163,7 @@ struct SetupView: View {
 
 /// The main language, and how far the speech model is.
 private struct WelcomeStep: View {
+    @State private var isAdding = false
     @EnvironmentObject private var language: RecordingLanguageSettings
     @EnvironmentObject private var models: ModelManager
     @EnvironmentObject private var server: RemoteTranscriptionSettings
@@ -170,20 +171,39 @@ private struct WelcomeStep: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if !language.isManaged(.recordingLanguage) {
-                SettingsRow(icon: .language, title: "I mostly speak", detail: "You can switch any time") {
+                VStack(alignment: .leading, spacing: 0) {
+                    SettingsRow(icon: .language, title: "I mostly speak", detail: "You can switch any time",
+                                showsLine: false)
                     HStack(spacing: 8) {
-                        ForEach([RecordingLanguage.english, .hebrew]) { choice in
+                        ForEach(offered) { choice in
                             ChoicePill(title: choice.displayName, isChosen: language.current == choice) {
                                 language.current = choice
                             }
                             .accessibilityIdentifier("setup.language.\(choice.rawValue)")
                         }
+                        ChoicePill(title: "More\u{2026}", isChosen: false) { isAdding = true }
+                            .accessibilityLabel(MoreLanguagesButton.title)
+                            .accessibilityIdentifier("setup.language.more")
                     }
+                    .padding(.leading, 46)
+                    .padding(.bottom, 13)
+                    SettingsLine()
+                }
+                .sheet(isPresented: $isAdding) {
+                    AddLanguageSheet { language.current = $0 }
                 }
             }
             // With a transcription server there is nothing to download.
             if !server.isActive { modelStatus }
         }
+    }
+
+    /// One line of pills: a language this Mac is set to, until one is added.
+    private var offered: [RecordingLanguage] {
+        var more = Array(language.added.isEmpty ? language.suggested.prefix(1) : language.added.suffix(2))
+        let shown = [.english, .hebrew] + more
+        if !shown.contains(language.current) { more = [language.current] + more.suffix(1) }
+        return [.english, .hebrew] + more
     }
 
     private var model: WhisperModel { .bestModel(for: language.current.rawValue) }

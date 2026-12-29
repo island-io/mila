@@ -166,21 +166,23 @@ struct RecordingMenu: View {
     @EnvironmentObject private var profiles: SpeakerProfileStore
     @EnvironmentObject private var voiceRecognition: VoiceRecognitionSettings
 
-    @State private var picksFolder = false
+    @EnvironmentObject private var languageSettings: RecordingLanguageSettings
+
+    private enum Page { case main, folders, languages }
+    @State private var page = Page.main
 
     var body: some View {
-        if picksFolder {
-            PopoverMenu(items: folderItems, close: close)
-        } else {
-            PopoverMenu(items: items, close: close)
+        switch page {
+        case .main: PopoverMenu(items: items, close: close)
+        case .folders: PopoverMenu(items: folderItems, close: close)
+        case .languages: PopoverMenu(items: languageItems, close: close)
         }
     }
 
     var items: [PopoverMenu.Item] {
-        let other = RecordingLanguage.fromCode(recording.language).other
         let isBusy = transcription.isBusy(recording.id)
         var items: [PopoverMenu.Item] = [
-            .init("Move to folder", icon: .folder, detail: .opensMore, staysOpen: true) { picksFolder = true },
+            .init("Move to folder", icon: .folder, detail: .opensMore, staysOpen: true) { page = .folders },
         ]
         if transcription.isQueuedOrActive(recording.id) {
             items.append(.init("Stop transcribing", icon: .close, startsGroup: true) {
@@ -193,8 +195,8 @@ struct RecordingMenu: View {
                                          : "Makes the transcript again") {
                 transcription.reprocess(recording.id, withAI: llm.isConfigured)
             },
-            .init("Re-process in \(other.displayName)", icon: .language, isEnabled: !isBusy) {
-                transcription.reprocess(recording.id, in: other, withAI: llm.isConfigured)
+            .init("Re-process in", icon: .language, detail: .opensMore, isEnabled: !isBusy, staysOpen: true) {
+                page = .languages
             },
             .init("Share with another Mila user…", icon: .importFile,
                   isEnabled: RecordingShareExporter.canExport(recording), startsGroup: true, action: share),
@@ -208,9 +210,20 @@ struct RecordingMenu: View {
         return items
     }
 
+    var languageItems: [PopoverMenu.Item] {
+        let isBusy = transcription.isBusy(recording.id)
+        return [.init("Re-process in", icon: .left, staysOpen: true) { page = .main }]
+            + languageSettings.choices(otherThan: recording.language).enumerated().map { index, language in
+                .init(language.displayName, isEnabled: !isBusy, startsGroup: index == 0) {
+                    transcription.reprocess(recording.id, in: language, withAI: llm.isConfigured)
+                }
+            }
+            + [.init(MoreLanguagesButton.title, startsGroup: true) { SettingsNavigation.shared.show(.languages) }]
+    }
+
     private var folderItems: [PopoverMenu.Item] {
         let folders = store.folders
-        return [.init("Move to folder", icon: .left, staysOpen: true) { picksFolder = false },
+        return [.init("Move to folder", icon: .left, staysOpen: true) { page = .main },
                 .init("No folder", detail: recording.folder == nil ? .checked : nil, startsGroup: true) {
                     store.assign(recording, toFolder: nil)
                 }]

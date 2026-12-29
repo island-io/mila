@@ -120,6 +120,11 @@ final class AISettingsKeyCompatibilityTests: XCTestCase {
         let live = LiveAISettings(defaults: defaults)
         live.outputLanguage = .english
         XCTAssertEqual(defaults.string(forKey: "liveAI.outputLanguage"), "en")
+
+        for (stored, expected) in [("auto", "Auto"), ("fr", "French"), ("klingon", "Auto")] {
+            defaults.set(stored, forKey: "liveAI.outputLanguage")
+            XCTAssertEqual(LiveAISettings(defaults: defaults).outputLanguage.displayName, expected)
+        }
     }
 
     func test_summaryPrompt_still_uses_the_liveAI_key() {

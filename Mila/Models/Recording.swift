@@ -149,8 +149,8 @@ struct Recording: Identifiable, Codable, Hashable {
     var speakerNames: [String: String]
 
     /// Per-recording override of the language the AI summary and action
-    /// items are written in — a `RecordingLanguage` raw value (`"he"` /
-    /// `"en"`). nil means "follow Settings → AI → Output language",
+    /// items are written in — a `RecordingLanguage` raw value (`"he"`,
+    /// `"en"`, …). nil means "follow Settings → AI → Output language",
     /// which is what every recording has until the user picks a language
     /// for it from the Summary language menu. Independent of `language`
     /// (the whisper model): a Hebrew meeting can carry an English summary.
@@ -158,13 +158,13 @@ struct Recording: Identifiable, Codable, Hashable {
     /// asked for, not what the transcript happened to be in.
     ///
     /// Read through `summaryLanguageOverride`, which refuses anything that
-    /// is not one of the two known codes.
+    /// is not a code Mila stores.
     var summaryLanguage: String?
 
     /// `summaryLanguage` as a `RecordingLanguage`, or nil when unset OR
     /// unrecognised. Deliberately `init(rawValue:)` rather than
     /// `RecordingLanguage.fromCode`: `fromCode` falls back to Hebrew for any
-    /// unknown string, which would turn a hand-edited `"fr"` in
+    /// unknown string, which would turn a hand-edited `"xx"` in
     /// recordings.json into a silent Hebrew override. Unknown → nil → the
     /// global setting applies (`bugbot-rules/untrusted-persisted-data.md`).
     var summaryLanguageOverride: RecordingLanguage? {

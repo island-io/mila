@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The "Summary language" submenu: Default (the global Settings → AI
-/// → Output language value) plus the two concrete languages, with a ✓ on
+/// → Output language value) plus the languages in the user's menus, with a ✓ on
 /// whichever is in force for this recording. Picking an entry persists the
 /// choice on the recording AND regenerates its summary + action items right
 /// away; picking the ✓'d entry again does nothing. Every host's `onPick`
@@ -19,6 +19,7 @@ struct SummaryLanguageMenu: View {
     /// The global output language, shown in the Default entry's label so the
     /// user can see what "Default" will actually produce.
     let global: LiveAISettings.OutputLanguage
+    let languages: [RecordingLanguage]
     /// Greys the entries out — while a summary is already in flight (the
     /// summarizer would discard and re-run anyway, but a disabled menu is
     /// clearer than a spinner that restarts), or while the recording is
@@ -34,12 +35,14 @@ struct SummaryLanguageMenu: View {
             }
             .accessibilityIdentifier("summaryLanguage.default")
             Divider()
-            ForEach(RecordingLanguage.allCases) { lang in
+            ForEach(languages) { lang in
                 Button(label("\(lang.displayName)", selected: current == lang)) {
                     onPick(lang)
                 }
                 .accessibilityIdentifier("summaryLanguage.\(lang.rawValue)")
             }
+            Divider()
+            MoreLanguagesButton()
         }
         .disabled(isDisabled)
         .accessibilityIdentifier("summaryLanguage.menu")

@@ -194,6 +194,16 @@ final class MilaConfigImporterTests: XCTestCase {
         XCTAssertFalse(h.meetingDetection.enabled)
     }
 
+    func test_a_language_the_user_never_added_is_set_and_joins_the_menus() {
+        let h = makeHarness()
+        defer { KeychainHelper.delete(key: h.keychainKey) }
+        let config = MilaConfig(version: 1, recordingLanguage: "fr")
+        XCTAssertEqual(h.importer.plannedChanges(for: config).map(\.value), ["French"])
+        h.importer.apply(config)
+        XCTAssertEqual(h.language.current.rawValue, "fr")
+        XCTAssertEqual(h.language.choices.map(\.rawValue), ["he", "en", "fr"])
+    }
+
     func test_plannedChanges_listsOnlyDiffs_andMasksKey() {
         let h = makeHarness()
         defer { KeychainHelper.delete(key: h.keychainKey) }

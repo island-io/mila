@@ -98,7 +98,11 @@ final class MeetingPromptCard: ObservableObject {
         self.pickedLanguage = pickedLanguage
         guard offersLanguage else { return }
         // The last choice counts, wherever it was made.
-        languageSettings.objectWillChange.sink { [weak self] in self?.pickedLanguage = nil }
+        languageSettings.currentChanges.sink { [weak self] _ in
+            self?.pickedLanguage = nil
+            self?.isAddingLanguage = false
+        }.store(in: &subscriptions)
+        languageSettings.$added.dropFirst().sink { [weak self] added in self?.languagesChanged(to: added) }
             .store(in: &subscriptions)
         // The open menu is a window of its own, so the pointer leaves the card
         // to use it. AppKit doesn't say which control a menu belongs to, so any
@@ -123,8 +127,26 @@ final class MeetingPromptCard: ObservableObject {
         set {
             guard !languageIsManaged else { return }
             pickedLanguage = newValue
+            isAddingLanguage = false
             elapsed = 0
         }
+    }
+    var languages: [RecordingLanguage] { languageSettings.choices(with: language) }
+
+    /// The user went to Settings to add the language of this call. The prompt
+    /// waits for it, as it does under the pointer.
+    @Published private(set) var isAddingLanguage = false { didSet { touched() } }
+
+    func addLanguage() {
+        isAddingLanguage = true
+        elapsed = 0
+        SettingsNavigation.shared.show(.languages)
+    }
+
+    private func languagesChanged(to added: [RecordingLanguage]) {
+        objectWillChange.send()
+        guard isAddingLanguage, let new = added.last, !languageSettings.added.contains(new) else { return }
+        language = new
     }
 
     static func menuTitle(of language: RecordingLanguage) -> String {
@@ -135,14 +157,14 @@ final class MeetingPromptCard: ObservableObject {
     func closeLanguageMenu() {
         // SwiftUI puts a separator before and after a picker.
         guard let openMenu, openMenu.items.filter({ !$0.isSeparatorItem }).map(\.title)
-                == RecordingLanguage.allCases.map(Self.menuTitle) else { return }
+                == languages.map(Self.menuTitle) + [MoreLanguagesButton.title] else { return }
         openMenu.cancelTracking()
     }
 
     /// The countdown waits while the user is on the card.
     var isPaused: Bool {
         let holdsUpAuto = prompt.automatic || prompt.startFailed
-        return (hovering || hasKeyboardFocus || openMenu != nil)
+        return (hovering || hasKeyboardFocus || openMenu != nil || isAddingLanguage)
             && !(holdsUpAuto && untouched >= Self.untouchedSeconds)
     }
     /// The pointer moved or a key was pressed.
@@ -882,12 +904,13 @@ struct MeetingPromptView: View {
     private var languagePicker: some View {
         SettingsMenu(label: "Recording language", value: MeetingPromptCard.menuTitle(of: card.language)) {
             Picker("Recording language", selection: $card.language) {
-                ForEach(RecordingLanguage.allCases) { language in
+                ForEach(card.languages) { language in
                     Text(MeetingPromptCard.menuTitle(of: language)).tag(language)
                 }
             }
             .pickerStyle(.inline)
             .labelsHidden()
+            MoreLanguagesButton(action: card.addLanguage)
         }
         .disabled(card.languageIsManaged)
         .help(card.languageIsManaged

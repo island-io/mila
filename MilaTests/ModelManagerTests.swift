@@ -139,6 +139,20 @@ final class ModelManagerTests: XCTestCase {
         XCTAssertEqual(resolved, .openaiTurbo)
     }
 
+    /// The Hebrew model writes French down as nonsense, so it never stands in.
+    func test_every_other_language_needs_the_general_model() throws {
+        for language in RecordingLanguage.all where language != .hebrew {
+            XCTAssertEqual(WhisperModel.bestModel(for: language.rawValue), .openaiTurbo)
+        }
+        XCTAssertEqual(WhisperModel.bestModel(for: "he_IL"), .ivritLarge)
+        let mgr = makeManager()
+        try Data("not-a-real-model".utf8).write(to: mgr.url(for: .ivritLarge))
+        mgr.refreshInstalled()
+        mgr.setSelected(.ivritLarge)
+        XCTAssertEqual(mgr.model(for: "fr"), .openaiTurbo)
+        XCTAssertEqual(mgr.model(for: "en"), .ivritLarge, "English keeps the fallback it had")
+    }
+
     func test_delete_marks_model_declined() throws {
         let mgr = makeManager()
         let path = mgr.url(for: .ivritLarge)

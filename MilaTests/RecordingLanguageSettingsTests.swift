@@ -31,18 +31,6 @@ final class RecordingLanguageSettingsTests: XCTestCase {
         XCTAssertEqual(reloaded.current, .english)
     }
 
-    func test_other_returns_opposite_language() {
-        XCTAssertEqual(RecordingLanguage.hebrew.other, .english)
-        XCTAssertEqual(RecordingLanguage.english.other, .hebrew)
-    }
-
-    /// We render flag emoji in the toolbar — make sure they're stable so a
-    /// future "let's localize the picker" change doesn't silently strip them.
-    func test_flag_emojis_are_stable() {
-        XCTAssertEqual(RecordingLanguage.hebrew.flagEmoji, "🇮🇱")
-        XCTAssertEqual(RecordingLanguage.english.flagEmoji, "🇬🇧")
-    }
-
     /// `Recording.language` is a free-form ISO code (legacy `"he"`,
     /// `"he-IL"`, even `"iw"` from very old recordings). The decoding helper
     /// must keep all of those mapping to Hebrew.
@@ -59,7 +47,7 @@ final class RecordingLanguageSettingsTests: XCTestCase {
     /// crashing — recordings created before this struct existed are tagged
     /// "he", and the UI should treat anything unrecognized the same way.
     func test_unknown_language_code_falls_back_to_hebrew() {
-        XCTAssertEqual(RecordingLanguage.fromCode("fr"), .hebrew)
+        XCTAssertEqual(RecordingLanguage.fromCode("xx"), .hebrew)
         XCTAssertEqual(RecordingLanguage.fromCode(""), .hebrew)
     }
 
@@ -73,12 +61,124 @@ final class RecordingLanguageSettingsTests: XCTestCase {
                        "Unrecognised codes land on Hebrew either way, but not via a prefix match")
     }
 
-    /// Auto-detect was removed: the language is always an explicit choice, and
-    /// the toolbar picker is `allCases`-driven, so this guards the picker's
-    /// contents too.
-    func test_only_hebrew_and_english_are_offered() {
-        XCTAssertEqual(RecordingLanguage.allCases, [.hebrew, .english])
+    /// Auto-detect was removed: the language is always an explicit choice.
+    func test_only_hebrew_and_english_are_offered_until_one_is_added() {
+        XCTAssertEqual(RecordingLanguageSettings(defaults: defaults, preferredLanguages: ["fr-FR"]).choices,
+                       [.hebrew, .english], "a language of this Mac is only suggested")
         XCTAssertNil(RecordingLanguage(rawValue: "auto"))
+    }
+
+    // MARK: - Every language whisper knows
+
+    private func language(_ code: String) throws -> RecordingLanguage { try XCTUnwrap(RecordingLanguage(rawValue: code)) }
+
+    func test_every_language_has_names_and_its_code_round_trips() {
+        XCTAssertEqual(RecordingLanguage.all.count, 100)
+        XCTAssertEqual(Set(RecordingLanguage.all.map(\.displayName)).count, 100, "two would look the same in the list")
+        for language in RecordingLanguage.all {
+            XCTAssertEqual(RecordingLanguage(rawValue: language.rawValue), language)
+            XCTAssertEqual(RecordingLanguage.fromCode(language.rawValue), language)
+            XCTAssertEqual(RecordingLanguage.known(language.rawValue + "-XX"), language)
+            XCTAssertNotEqual(language.displayName, language.rawValue.uppercased(), "no name for \(language.rawValue)")
+            XCTAssertFalse(language.nativeName.isEmpty)
+        }
+    }
+
+    func test_the_spellings_macOS_uses() {
+        for (code, expected) in [("nb-NO", "no"), ("fil-PH", "tl"), ("zh-Hant-HK", "zh"), ("pt_BR", "pt"), ("yue-HK", "yue")] {
+            XCTAssertEqual(RecordingLanguage.known(code)?.rawValue, expected, code)
+        }
+        XCTAssertNil(RecordingLanguage.known("xx"))
+        XCTAssertNil(RecordingLanguage(rawValue: "fr-FR"), "only the code as Mila stores it")
+    }
+
+    func test_right_to_left_languages() {
+        XCTAssertEqual(RecordingLanguage.all.filter(\.isRTL).map(\.rawValue).sorted(), ["ar", "fa", "he", "ps", "sd", "ur", "yi"])
+        XCTAssertTrue(RecordingLanguage.isRTL(code: "ar-EG"))
+        for code in ["fr", "auto", "", "xx"] { XCTAssertFalse(RecordingLanguage.isRTL(code: code), code) }
+    }
+
+    func test_only_hebrew_has_hebrew_speaker_labels() {
+        for language in RecordingLanguage.all where language != .hebrew {
+            XCTAssertEqual("SPEAKER_00".friendlySpeakerLabel(language: language.rawValue), "Speaker A")
+        }
+    }
+
+    // MARK: - The user's languages
+
+    func test_an_added_language_is_in_the_menus_and_stays_after_a_relaunch() throws {
+        let settings = RecordingLanguageSettings(defaults: defaults)
+        settings.add(try language("fr"))
+        settings.add(try language("ar"))
+        settings.add(try language("fr"))
+        settings.add(.english)
+        XCTAssertEqual(settings.current, .hebrew, "adding one doesn't switch to it")
+        let reloaded = RecordingLanguageSettings(defaults: defaults)
+        for menu in [settings, reloaded] { XCTAssertEqual(menu.choices.map(\.rawValue), ["he", "en", "fr", "ar"]) }
+    }
+
+    func test_removing_the_current_language_goes_to_english() throws {
+        let settings = RecordingLanguageSettings(defaults: defaults)
+        settings.current = try language("fr")
+        XCTAssertEqual(settings.added.map(\.rawValue), ["fr"], "one chosen by a settings file gets into the menus")
+        settings.remove(try language("fr"))
+        XCTAssertEqual(settings.current, .english)
+        XCTAssertEqual(settings.choices, [.hebrew, .english])
+        settings.remove(.hebrew)
+        XCTAssertEqual(settings.choices, [.hebrew, .english])
+        XCTAssertEqual(RecordingLanguageSettings(defaults: defaults).choices, [.hebrew, .english])
+    }
+
+    func test_a_menu_keeps_showing_what_is_chosen_after_it_was_removed() throws {
+        let settings = RecordingLanguageSettings(defaults: defaults)
+        XCTAssertEqual(settings.choices(with: try language("fr")).map(\.rawValue), ["he", "en", "fr"])
+        XCTAssertEqual(settings.choices(with: .english), [.hebrew, .english])
+        XCTAssertEqual(settings.choices(with: nil), [.hebrew, .english])
+    }
+
+    func test_what_a_recording_can_be_processed_in_instead() throws {
+        let settings = RecordingLanguageSettings(defaults: defaults)
+        XCTAssertEqual(settings.choices(otherThan: "he"), [.english])
+        settings.add(try language("fr"))
+        XCTAssertEqual(settings.choices(otherThan: "en-US").map(\.rawValue), ["he", "fr"])
+        XCTAssertEqual(settings.choices(otherThan: "fr"), [.hebrew, .english])
+        XCTAssertEqual(settings.choices(otherThan: "auto").count, 3)
+    }
+
+    func test_this_macs_languages_are_suggested_once() throws {
+        let settings = RecordingLanguageSettings(
+            defaults: defaults, preferredLanguages: ["en-IL", "fr-FR", "he-IL", "fr-CA", "tlh", "nb-NO"])
+        XCTAssertEqual(settings.suggested.map(\.rawValue), ["fr", "no"])
+        settings.add(try language("fr"))
+        XCTAssertEqual(settings.suggested.map(\.rawValue), ["no"])
+        XCTAssertEqual(settings.current, .hebrew)
+    }
+
+    func test_stored_languages_that_make_no_sense_are_skipped() {
+        defaults.set(["fr", "klingon", "he", "fr", ""], forKey: "recording.languages")
+        XCTAssertEqual(RecordingLanguageSettings(defaults: defaults).choices.map(\.rawValue), ["he", "en", "fr"])
+        defaults.set("fr", forKey: "recording.languages")
+        _ = RecordingLanguageSettings(defaults: defaults)
+    }
+
+    func test_the_list_to_add_from_starts_with_the_languages_mila_is_good_at() throws {
+        let settings = RecordingLanguageSettings(defaults: defaults)
+        settings.add(try language("fr"))
+        let groups = AddLanguageSheet.groups(search: "", settings: settings)
+        XCTAssertEqual(groups.map(\.title), ["Works best", "Other languages"])
+        XCTAssertEqual(groups.flatMap(\.languages).count, 97, "all but the three in the menus")
+        XCTAssertTrue(groups[0].languages.contains(try language("de")))
+        XCTAssertNil(try language("en").details)
+        XCTAssertEqual(try language("de").details, "Deutsch")
+        XCTAssertEqual(try language("hi").details?.hasSuffix("May have many mistakes"), true)
+        XCTAssertEqual(try language("yo").details?.hasSuffix("May have many mistakes"), true, "nothing published")
+        XCTAssertEqual(try language("ar").details, "العربية")
+        for search in ["german", "DEUTSCH", " de "] {
+            XCTAssertTrue(AddLanguageSheet.groups(search: search, settings: settings)
+                .flatMap(\.languages).contains(try language("de")), search)
+        }
+        XCTAssertEqual(AddLanguageSheet.groups(search: "turkce", settings: settings).flatMap(\.languages).map(\.rawValue), ["tr"])
+        XCTAssertTrue(AddLanguageSheet.groups(search: "zzz", settings: settings).isEmpty)
     }
 
     /// A recording tagged by an older build still carries `"auto"`; the UI must

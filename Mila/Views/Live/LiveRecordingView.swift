@@ -141,7 +141,7 @@ struct LiveTranscriptPane: View {
     /// Read from the text: the language menu may not have been set before
     /// pressing Record.
     private var isRTL: Bool {
-        transcriber.fullText.isEmpty ? language == "he" : transcriber.fullText.isPredominantlyHebrew
+        transcriber.fullText.isEmpty ? languageSettings.current.isRTL : transcriber.fullText.isPredominantlyRTL
     }
 
     var body: some View {
@@ -262,7 +262,7 @@ private struct LiveLine: View {
     private static let speakerLink = URL(string: "mila-speaker:rename")!
 
     /// Per line: one English remark in a Hebrew call still reads left to right.
-    private var isRTL: Bool { segment.text.isPredominantlyHebrew }
+    private var isRTL: Bool { segment.text.isPredominantlyRTL }
 
     var body: some View {
         // The modifier is conditional, not its content: an empty context menu

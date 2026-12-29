@@ -6,6 +6,7 @@ import AppKit
 struct AISettingsPage: View {
     @EnvironmentObject private var settings: LLMSettings
     @EnvironmentObject private var liveAI: LiveAISettings
+    @EnvironmentObject private var languageSettings: RecordingLanguageSettings
     @StateObject private var connector = AIConnector()
     @State private var isConnecting = false
     @State private var showAdvanced = false
@@ -67,10 +68,14 @@ struct AISettingsPage: View {
         SettingsRow(title: "Write summaries in") {
             SettingsMenu(label: "Write summaries in", value: name(of: liveAI.outputLanguage)) {
                 Picker("Write summaries in", selection: $liveAI.outputLanguage) {
-                    ForEach(LiveAISettings.OutputLanguage.allCases) { Text(name(of: $0)).tag($0) }
+                    Text(name(of: .auto)).tag(LiveAISettings.OutputLanguage.auto)
+                    ForEach(languageSettings.choices(with: liveAI.outputLanguage.language)) {
+                        Text($0.displayName).tag(LiveAISettings.OutputLanguage.language($0))
+                    }
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
+                MoreLanguagesButton()
             }
             .accessibilityIdentifier("ai.features.outputLanguage")
         }

@@ -95,6 +95,8 @@ final class RemoteTranscriptionSettingsTests: XCTestCase {
                        "Legacy Hebrew code must route like `he`")
         XCTAssertEqual(settings.model(for: "en"), "deepdml/faster-whisper-large-v3-turbo-ct2")
         XCTAssertEqual(settings.model(for: "en-US"), "deepdml/faster-whisper-large-v3-turbo-ct2")
+        XCTAssertEqual(settings.model(for: "fr"), "deepdml/faster-whisper-large-v3-turbo-ct2")
+        XCTAssertEqual(settings.model(for: "yi"), "deepdml/faster-whisper-large-v3-turbo-ct2")
         // Auto-detect is retired as a user choice, but recordings made under it
         // keep "auto" on disk and can be re-transcribed. Only the multilingual
         // model can serve a detect-the-language request.

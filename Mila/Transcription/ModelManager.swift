@@ -55,7 +55,7 @@ struct WhisperModel: Identifiable, Hashable, Codable {
     /// it's the same checkpoint Whisper.cpp ships by default.
     static let openaiTurbo = WhisperModel(
         name: "openai-whisper-large-v3-turbo",
-        displayName: "OpenAI · large-v3-turbo (English / multilingual)",
+        displayName: "OpenAI · large-v3-turbo (English and other languages)",
         url: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin")!,
         sizeBytes: 1_624_555_275,
         sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
@@ -72,12 +72,7 @@ struct WhisperModel: Identifiable, Hashable, Codable {
     /// code. Hebrew goes to ivrit.ai's large-v3 finetune; everything else
     /// (including the dictation English path) goes to the OpenAI turbo.
     static func bestModel(for languageCode: String) -> WhisperModel {
-        switch languageCode.lowercased() {
-        case "he", "he-il", "iw":
-            return .ivritLarge
-        default:
-            return .openaiTurbo
-        }
+        RecordingLanguage.known(languageCode) == .hebrew ? .ivritLarge : .openaiTurbo
     }
 }
 
@@ -174,6 +169,10 @@ final class ModelManager: NSObject, ObservableObject {
         // recording made before auto-detect was removed.
         let best = WhisperModel.bestModel(for: languageCode)
         if isInstalled(best) { return best }
+        // The Hebrew model writes other languages down as nonsense, so there
+        // is nothing to fall back to: the general model has to be downloaded.
+        // English keeps the fallback it always had.
+        if let language = RecordingLanguage.known(languageCode), ![.hebrew, .english].contains(language) { return best }
         return selectedModel().flatMap { isInstalled($0) ? $0 : nil } ?? best
     }
 

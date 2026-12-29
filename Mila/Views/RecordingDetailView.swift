@@ -7,6 +7,7 @@ import MilaKit
 
 struct RecordingDetailView: View {
     let recording: Recording
+    @EnvironmentObject private var languageSettings: RecordingLanguageSettings
     @EnvironmentObject private var store: RecordingStore
     @EnvironmentObject private var transcription: TranscriptionService
     @EnvironmentObject private var modelManager: ModelManager
@@ -99,7 +100,7 @@ struct RecordingDetailView: View {
     }
 
     private var isRTL: Bool {
-        recording.transcriptLanguage == "he" || recording.fullText.isPredominantlyHebrew
+        RecordingLanguage.isRTL(code: recording.transcriptLanguage) || recording.fullText.isPredominantlyRTL
     }
 
     /// Every raw speaker id the transcript uses, in first-appearance order.
@@ -280,8 +281,7 @@ struct RecordingDetailView: View {
     }
 
     private var moreMenu: some View {
-        let language = RecordingLanguage.fromCode(recording.language)
-        return Menu {
+        Menu {
             if hasNotes || llmSettings.isConfigured {
                 Button("Copy summary and action items") { copyOverview() }
                     .disabled(!hasOverviewToCopy)
@@ -299,8 +299,7 @@ struct RecordingDetailView: View {
             Divider()
             Button("Re-process") { reprocess() }
                 .disabled(isTranscriptionBusy)
-            Button("Re-process in \(language.other.displayName)") { reprocess(in: language.other) }
-                .disabled(isTranscriptionBusy)
+            reprocessInMenu
         } label: {
             MilaIcon.more.menuLabel(size: 18)
         }
@@ -310,6 +309,17 @@ struct RecordingDetailView: View {
         .help("More")
         .accessibilityLabel(Text("More"))
         .accessibilityIdentifier("detail.more.menu")
+    }
+
+    private var reprocessInMenu: some View {
+        Menu("Re-process in") {
+            ForEach(languageSettings.choices(otherThan: recording.language)) { language in
+                Button(language.displayName) { reprocess(in: language) }
+            }
+            Divider()
+            MoreLanguagesButton()
+        }
+        .disabled(isTranscriptionBusy)
     }
 
     private func reprocess(in language: RecordingLanguage? = nil) {
@@ -353,6 +363,7 @@ struct RecordingDetailView: View {
                         isSummarizing: summarizer.isSummarizing(recording.id),
                         summaryLanguage: recording.summaryLanguageOverride,
                         globalOutputLanguage: liveAI.outputLanguage,
+                        languages: languageSettings.choices(with: recording.summaryLanguageOverride),
                         onSetSummaryLanguage: canRegenerateSummary
                             ? { summarizer.setSummaryLanguage($0, for: recording.id) }
                             : nil,
@@ -415,7 +426,7 @@ struct RecordingDetailView: View {
         .font(.system(size: 28, weight: .semibold))
         .foregroundStyle(Theme.ink)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .environment(\.layoutDirection, recording.title.isPredominantlyHebrew ? .rightToLeft : .leftToRight)
+        .environment(\.layoutDirection, recording.title.isPredominantlyRTL ? .rightToLeft : .leftToRight)
     }
 
     private func beginTitleEdit() {
@@ -1039,9 +1050,7 @@ struct RecordingDetailView: View {
     /// pointer). Transcribing again waits for a pass that is queued or running.
     @ViewBuilder
     private var transcriptMenuItems: some View {
-        let other = RecordingLanguage.fromCode(recording.language).other
-        Button("Re-process in \(other.displayName)") { reprocess(in: other) }
-        .disabled(isTranscriptionBusy)
+        reprocessInMenu
         Button("Copy transcript") { copyTranscript() }
             .disabled(recording.fullText.isEmpty)
     }

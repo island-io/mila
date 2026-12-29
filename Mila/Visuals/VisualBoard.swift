@@ -40,7 +40,7 @@ struct Slide: Codable, Hashable, Identifiable {
         ([title, text] + nodes.map(\.text) + items.map(\.text)).joined(separator: " ")
     }
 
-    var isRightToLeft: Bool { words.isPredominantlyHebrew }
+    var isRightToLeft: Bool { words.isPredominantlyRTL }
 }
 
 /// A stretch of the recording, in seconds, that was said to Mila and not to

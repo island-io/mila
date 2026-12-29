@@ -751,7 +751,7 @@ actor RemoteWhisperEngine: RemoteTranscribing {
         }
         let lang = language.lowercased()
         if !lang.isEmpty && lang != "auto" {
-            // OpenAI expects ISO-639-1; Mila already uses "he"/"en".
+            // OpenAI expects ISO-639-1; Mila's codes are those.
             appendField("language", lang)
         }
 

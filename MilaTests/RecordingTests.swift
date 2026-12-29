@@ -417,7 +417,7 @@ final class RecordingTests: XCTestCase {
                        "the summary language is independent of the transcription language")
 
         var unknown = overridden
-        unknown.summaryLanguage = "fr"
+        unknown.summaryLanguage = "xx"
         XCTAssertNil(unknown.summaryLanguageOverride,
                      "an unrecognised persisted code is not an override (and not Hebrew)")
         unknown.summaryLanguage = "he-IL"

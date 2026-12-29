@@ -92,11 +92,11 @@ struct TranscriptionServerFields: View {
                 }
             }
 
-            SettingsField(label: "Model for English",
-                          note: "Only needed when the model above knows one language, such as a Hebrew one.",
+            SettingsField(label: "Model for other languages",
+                          note: "For everything except Hebrew. Only needed when the model above knows one language, such as a Hebrew one.",
                           managed: managed(.englishModel)) {
                 MilaTextField("Same as above", text: $remote.englishModel)
-                    .accessibilityLabel("Model for English")
+                    .accessibilityLabel("Model for other languages")
                     .accessibilityIdentifier("remote.model.english")
             }
 

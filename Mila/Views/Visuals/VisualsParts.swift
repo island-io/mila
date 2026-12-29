@@ -168,7 +168,7 @@ struct ChangeField: View {
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        let isHebrew = draft.isPredominantlyHebrew
+        let isRTL = draft.isPredominantlyRTL
         let canSend = visuals.canChange && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         HStack(alignment: .bottom, spacing: 8) {
             TextField("Write what to change in the drawing", text: $draft, axis: .vertical)
@@ -176,7 +176,7 @@ struct ChangeField: View {
                 .font(Theme.text)
                 .foregroundStyle(Theme.ink)
                 .lineLimit(1...4)
-                .multilineTextAlignment(isHebrew ? .trailing : .leading)
+                .multilineTextAlignment(isRTL ? .trailing : .leading)
                 .focused($isFocused)
                 .onSubmit(send)
                 .padding(.vertical, 7)

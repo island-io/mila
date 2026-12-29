@@ -91,6 +91,11 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 - Every recording row in a list is a `RecordingRow`: delete and ⋯ under the pointer, and the same as VoiceOver actions. The ⋯ opens `RecordingMenu`, a `PopoverMenu` drawn by Mila. Rows have no right-click menu, and with several rows checked only the bar below the list acts.
 - `MilaAppDelegate.applyChrome` runs on every window of the app, and the menu bar item is one of them. Whatever it sets must skip windows without a title bar (`isChromeExempt`).
 
+### Languages
+
+- `RecordingLanguage` is every language in whisper's own table, not two cases. A menu shows `RecordingLanguageSettings.choices` and ends with `MoreLanguagesButton`; never list `RecordingLanguage.all` outside `AddLanguageSheet`. Hebrew has its own model, everything else uses the general one, and the Hebrew model never stands in for a language other than English.
+- For layout ask `isPredominantlyRTL` / `RecordingLanguage.isRTL`. `isPredominantlyHebrew` is only for words Mila adds in Hebrew: Arabic is right to left too.
+
 ### Re-process
 
 - `TranscriptionService.reprocess` is the one way to run a recording again from the UI: transcript, then summary, then name. The wish is kept as `PendingOrganizing.isRedo`, so it survives a relaunch and also runs while the AI doesn't work by itself; a run that is stopped or fails puts back what was still to do before it (`restoreRetranscriptionPriorState`). Asking for it ends what `RecordingOrganizer` is doing about the old transcript (`reprocessingStarted`), and a run that ends without a new one gives that its turn back (`rerunEndedWithoutTranscript`).

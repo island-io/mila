@@ -35,6 +35,30 @@ final class AIOverviewSummaryTests: XCTestCase {
                       "digits and punctuation alone are not a verdict either")
     }
 
+    func test_arabic_persian_urdu_and_yiddish_read_right_to_left_and_the_rest_dont() {
+        for text in ["مرحبا بالجميع في Zoom", "سلام به همه", "سب کو سلام", "גוט מאָרגן", "שלום 12:30"] {
+            XCTAssertTrue(text.isPredominantlyRTL, text)
+            XCTAssertTrue(AIOverviewSection.isRTL(summary: text, items: [], recordingLanguage: "en"), text)
+        }
+        for text in ["Привет всем", "你好", "Ça été très élégant", "Hello שלום", "Привет שלום", "٣٤ 12 🎉 — …", ""] {
+            XCTAssertFalse(text.isPredominantlyRTL, text)
+        }
+        XCTAssertTrue(AIOverviewSection.isRTL(summary: nil, items: [], recordingLanguage: "fa"))
+        XCTAssertFalse("٣٤ 12 🎉 — …".hasLetters)
+        XCTAssertTrue("Привет".hasLetters)
+    }
+
+    /// Mila has Hebrew words for its headings, and none in Arabic.
+    func test_the_headings_mila_adds_are_hebrew_only_above_hebrew() {
+        XCTAssertTrue(AIOverviewSection.isHebrew(summary: "שלום לכולם", items: []))
+        XCTAssertFalse(AIOverviewSection.isHebrew(summary: "مرحبا بالجميع", items: []))
+        let item = ActionItem(id: "a", text: "إرسال العرض", speaker: nil, timestampSeconds: 0, source: .llmInferred, addedAt: Date())
+        let message = MeetingMessage(Recording(title: "r", source: .meeting, audioFileName: "a.wav", language: "ar",
+                                               summary: "مرحبا بالجميع", actionItems: [item]))
+        XCTAssertTrue(message.html.hasPrefix("<div dir=\"rtl\""))
+        XCTAssertTrue(message.html.contains("<h3>Action items</h3>"))
+    }
+
     // MARK: - Lines
 
     private func texts(_ summary: String) -> [String] { SummaryLine.lines(in: summary).map(\.text) }

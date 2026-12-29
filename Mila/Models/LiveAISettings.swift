@@ -206,33 +206,32 @@ final class LiveAISettings: ObservableObject {
         didSet { defaults.set(summaryPrompt, forKey: Keys.summaryPrompt) }
     }
 
-    enum OutputLanguage: String, CaseIterable, Identifiable {
-        case auto = "auto"
-        case english = "en"
-        case hebrew = "he"
+    /// `auto` is the language that was spoken, the right default since most
+    /// users won't change the setting and a meeting in Hebrew shouldn't get
+    /// English action items.
+    enum OutputLanguage: RawRepresentable, Hashable, Identifiable {
+        case auto
+        case language(RecordingLanguage)
 
+        static let english = OutputLanguage.language(.english)
+        static let hebrew = OutputLanguage.language(.hebrew)
+
+        init?(rawValue: String) {
+            if rawValue == "auto" { self = .auto; return }
+            guard let language = RecordingLanguage(rawValue: rawValue) else { return nil }
+            self = .language(language)
+        }
+
+        var rawValue: String { language?.rawValue ?? "auto" }
         var id: String { rawValue }
 
-        /// Name we substitute into the prompt's `{{LANGUAGE}}` slot. For
-        /// `.auto` we tell the LLM to match whichever language the
-        /// transcript itself is in — that's the right default since
-        /// most users won't change the setting and a meeting in Hebrew
-        /// shouldn't get English action items.
-        var promptName: String {
-            switch self {
-            case .auto:    return "the same language as the transcript below"
-            case .english: return "English"
-            case .hebrew:  return "Hebrew"
-            }
+        /// Nil for `auto`.
+        var language: RecordingLanguage? {
+            if case .language(let language) = self { return language }
+            return nil
         }
 
-        var displayName: String {
-            switch self {
-            case .auto:    return "Auto"
-            case .english: return "English"
-            case .hebrew:  return "Hebrew"
-            }
-        }
+        var displayName: String { language?.displayName ?? "Auto" }
     }
 
     private let defaults: UserDefaults

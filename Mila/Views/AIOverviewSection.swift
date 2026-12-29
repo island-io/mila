@@ -17,6 +17,8 @@ struct AIOverviewSection: View {
     /// The recording's own summary language (nil = the one in Settings).
     var summaryLanguage: RecordingLanguage? = nil
     var globalOutputLanguage: LiveAISettings.OutputLanguage = .auto
+    /// What the summary language menu offers.
+    var languages: [RecordingLanguage] = [.hebrew, .english]
     var onSetSummaryLanguage: ((RecordingLanguage?) -> Void)? = nil
     /// The transcript is about to change. A summary started now would
     /// describe the old one, and could be the one that is kept (#313).
@@ -30,11 +32,18 @@ struct AIOverviewSection: View {
 
     /// The recording's language decides only while there is nothing to read.
     static func isRTL(summary: String?, items: [ActionItem], recordingLanguage: String) -> Bool {
-        let blob = (summary ?? "") + " " + items.map(\.text).joined(separator: " ")
-        if blob.hasHebrewOrLatinLetters {
-            return blob.isPredominantlyHebrew
-        }
-        return recordingLanguage == "he"
+        let text = words(summary, items)
+        return text.hasLetters ? text.isPredominantlyRTL : RecordingLanguage.isRTL(code: recordingLanguage)
+    }
+
+    /// Whether the words Mila adds, such as the heading above the action
+    /// items, are in Hebrew. In every other language they are in English.
+    static func isHebrew(summary: String?, items: [ActionItem]) -> Bool {
+        words(summary, items).isPredominantlyHebrew
+    }
+
+    private static func words(_ summary: String?, _ items: [ActionItem]) -> String {
+        (summary ?? "") + " " + items.map(\.text).joined(separator: " ")
     }
 
     var body: some View {
@@ -50,7 +59,7 @@ struct AIOverviewSection: View {
             }
             if !text.isEmpty { summaryText(text) }
             if !items.isEmpty {
-                Text(isRTL ? "משימות" : "Action items")
+                Text(Self.isHebrew(summary: summary, items: items) ? "משימות" : "Action items")
                     .font(Theme.sectionHeading)
                     .foregroundStyle(Theme.ink)
                     .accessibilityAddTraits(.isHeader)
@@ -60,7 +69,7 @@ struct AIOverviewSection: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        // Mirrors `.leading`, bullets and boxes to the right for Hebrew.
+        // Mirrors `.leading`, bullets and boxes to the right for Hebrew or Arabic.
         .environment(\.layoutDirection, isRTL ? .rightToLeft : .leftToRight)
     }
 
@@ -86,6 +95,7 @@ struct AIOverviewSection: View {
             if let onSetSummaryLanguage {
                 SummaryLanguageMenu(current: summaryLanguage,
                                     global: globalOutputLanguage,
+                                    languages: languages,
                                     isDisabled: isSummarizing || isTranscribing,
                                     onPick: onSetSummaryLanguage)
             }

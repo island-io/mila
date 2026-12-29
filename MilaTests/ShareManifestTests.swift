@@ -314,6 +314,18 @@ final class ShareManifestTests: XCTestCase {
         XCTAssertNil(try m.validated().recording.summaryLanguage)
     }
 
+    /// From a Mila that knows more languages: kept, never turned into Hebrew.
+    func test_the_language_travels_even_when_this_build_doesnt_know_it() throws {
+        for code in ["fr", "xx"] {
+            var m = sampleManifest()
+            m.recording.language = code
+            m.recording.summaryLanguage = "fr"
+            let read = try JSONDecoder().decode(ShareManifest.RecordingPayload.self, from: JSONEncoder().encode(m.validated().recording))
+            XCTAssertEqual(read.language, code)
+            XCTAssertEqual(read.summaryLanguage, "fr")
+        }
+    }
+
     func test_unknown_source_and_action_source_fall_back_instead_of_failing() {
         var payload = ShareManifest.RecordingPayload(sharing: fullyPopulatedRecording())
         payload.source = "hologram"

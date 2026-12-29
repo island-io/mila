@@ -38,6 +38,10 @@ running through `whisper.cpp` (GPU via Metal).
     - `⌘2` — English dictation (OpenAI `large-v3-turbo`)
     - `⌘3` — Hebrew dictation (ivrit.ai `large-v3`)
   Both hotkeys are user-configurable in **Settings → General**.
+- **Record in other languages too.** Hebrew and English are always in the
+  language menus. Add any other language Whisper knows in **Settings → Recording
+  → Languages**; it uses the same model as English. Some are much less accurate,
+  and the list says which.
 - **Transcribe on-device** with ivrit.ai `large-v3` (Hebrew) or OpenAI
   `large-v3-turbo` (English / multilingual). Audio never leaves your Mac.
 - **Transcribe on a remote server** — point Mila at any OpenAI-compatible
@@ -72,7 +76,7 @@ running through `whisper.cpp` (GPU via Metal).
 - **Transcription queue** — view queued, in-progress, and recently-deleted jobs;
   stop or remove any item from the queue at any time.
 - **SRT export** (including mid-recording), per-segment timestamps, click to seek,
-  copy/share transcript, RTL rendering for Hebrew.
+  copy/share transcript, RTL rendering for Hebrew, Arabic, Persian and other right-to-left languages.
 - **Auto-discard accidental clips** — very short recordings with no speech are
   dropped automatically (threshold configurable in **Settings → Storage**).
 - **Opt into pre-release builds** via **Settings → General → Get test versions**.
