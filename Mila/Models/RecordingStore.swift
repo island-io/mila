@@ -527,6 +527,18 @@ final class RecordingStore: ObservableObject {
         ) != nil
     }
 
+    /// When Mila made this file, from its name. Nil for one Mila didn't name.
+    nonisolated static func mintedDate(ofAudioFileName name: String) -> Date? {
+        guard isMintedAudioFileName(name) else { return nil }
+        // "… 2026-12-29T10-05-00Z-0A1B2C"
+        let stem = (name as NSString).deletingPathExtension
+        return try? Date(String(stem.suffix(27).prefix(20)), strategy: audioNameStamp)
+    }
+
+    private nonisolated static let audioNameStamp = Date.VerbatimFormatStyle(
+        format: "\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits)T\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased))-\(minute: .twoDigits)-\(second: .twoDigits)Z",
+        locale: Locale(identifier: "en_US_POSIX"), timeZone: .gmt, calendar: Calendar(identifier: .gregorian)).parseStrategy
+
     /// Written before returning, unlike an edit (#406). A crash before a
     /// background write would lose the whole row, not one change to it:
     /// orphan recovery brings back only the audio and `.txt`, without the
@@ -822,7 +834,14 @@ final class RecordingStore: ObservableObject {
         guard let prepared = prepareForRetranscription(id: id, language: language) else { return nil }
         // Without an earlier transcript this is the first run, and what that
         // still owes the recording was noted when it was saved.
-        guard withAI, prepared.hasTranscript else { return prepared }
+        guard withAI else { return prepared }
+        guard prepared.hasTranscript else {
+            setPendingOrganizing(for: id) { pending in
+                pending = pending ?? PendingOrganizing(defaultTitle: prepared.title, wantsName: false, wantsFolder: false)
+                pending?.isAsked = true
+            }
+            return recordings.first { $0.id == id }
+        }
         setPendingOrganizing(for: id) { pending in
             pending = PendingOrganizing(defaultTitle: prepared.title, wantsName: !prepared.isNamedByUser,
                                         wantsFolder: pending?.wantsFolder ?? false, isRedo: true,

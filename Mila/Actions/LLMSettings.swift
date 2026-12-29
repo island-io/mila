@@ -364,6 +364,14 @@ final class LLMSettings: ObservableObject {
     /// Nil: one was connected all along.
     private(set) var automaticSince: Date?
 
+    /// Whether this recording was in Mila before the AI was connected. Check it
+    /// wherever something is sent without being asked. False when the user
+    /// asked for this transcript with an AI connected.
+    func isFromBefore(_ recording: Recording) -> Bool {
+        guard let automaticSince, !recording.wasAskedFor else { return false }
+        return recording.arrivedAt < automaticSince
+    }
+
     private func leaveEarlierRecordingsAlone(now: Date = Date()) {
         // Whole seconds, as recordings.json saves dates: after a relaunch a
         // recording from the same second must not look older.

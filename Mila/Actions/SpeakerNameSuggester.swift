@@ -88,6 +88,9 @@ final class SpeakerNameSuggester {
     /// request must not be dropped either: it runs once the call in flight
     /// has finished (`runEnded`), like the summarizer's follow-up.
     private var rerunRequested: Set<UUID> = []
+    /// Recordings whose transcript the user asked for, so their age doesn't
+    /// matter. The recording itself forgets that once it has its name.
+    private var asked: Set<UUID> = []
 
     /// One call at a time. This is a background nicety, not something the
     /// user is waiting on, and it already runs next to the summarizer's own
@@ -172,8 +175,10 @@ final class SpeakerNameSuggester {
             store.mergeSpeakerNameSuggestions([me], recordingID: id)
             suggesterLog.log("\(Self.shortID(id), privacy: .public): suggested the local user for the only voice")
         }
-        guard llmSettings.runsByItself else {
-            suggesterLog.log("\(Self.shortID(id), privacy: .public): the AI is not connected or on hold")
+        if live.wasAskedFor { asked.insert(id) }
+        guard maySend(live) else {
+            asked.remove(id)
+            suggesterLog.log("\(Self.shortID(id), privacy: .public): the AI is not connected or on hold, or came later")
             return
         }
         guard !Self.unnamedSpeakers(in: live).isEmpty else { return }
@@ -187,12 +192,17 @@ final class SpeakerNameSuggester {
         pump()
     }
 
+    private func maySend(_ recording: Recording) -> Bool {
+        llmSettings.runsByItself && (asked.contains(recording.id) || !llmSettings.isFromBefore(recording))
+    }
+
     /// Drop all work for `recordingID`: pending mark, queue entry, and the
     /// in-flight call (task cancellation is what `LLMRunner` turns into
     /// SIGTERM/SIGKILL for a CLI child).
     func cancel(recordingID: UUID) {
         pending.remove(recordingID)
         rerunRequested.remove(recordingID)
+        asked.remove(recordingID)
         queue.removeAll { $0 == recordingID }
         if let run = inFlight.removeValue(forKey: recordingID) {
             run.task.cancel()
@@ -218,8 +228,7 @@ final class SpeakerNameSuggester {
     private func start(_ id: UUID) {
         // Re-checked at start: the switch may have been turned off, or the
         // row trashed / renamed, while it waited.
-        guard llmSettings.runsByItself,
-              let live = liveRecording(id), Self.isEligible(live) else { return }
+        guard let live = liveRecording(id), Self.isEligible(live), maySend(live) else { return }
         let unnamed = Self.unnamedSpeakers(in: live)
         guard !unnamed.isEmpty else { return }
 
@@ -276,6 +285,8 @@ final class SpeakerNameSuggester {
         // already cleared the request with everything else.
         if ownedSlot, rerunRequested.remove(id) != nil {
             suggest(recordingID: id)
+        } else if ownedSlot {
+            asked.remove(id)
         }
         pump()
     }

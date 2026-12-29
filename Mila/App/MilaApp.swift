@@ -737,7 +737,7 @@ struct MilaApp: App {
             svc?.isAwaitingSpeakerFinalization(id) ?? false
         }
         summarizer.isAwaitingSpeakers = { [weak svc] in svc?.isAwaitingSpeakerFinalization($0) ?? false }
-        svc.onTranscriptionCompleted = { [weak summarizer, weak llm, weak obsidianSettings, weak obsidian, weak sidecarWriter, weak nameSuggester, weak organizer] rec, wasRetranscription in
+        svc.onTranscriptionCompleted = { [weak summarizer, weak obsidianSettings, weak obsidian, weak sidecarWriter, weak nameSuggester] rec, wasRetranscription in
             // Speaker-name suggestions for this pass's (re-keyed) speakers,
             // once the summary attempt below settles. With no summarizer
             // there is no settle signal to wait for, so run them now rather
@@ -758,27 +758,8 @@ struct MilaApp: App {
             // Mark this fresh completion pending so the hook knows to write it
             // (backfilled recordings are never marked, hence never re-filed).
             let obsidianOn = (obsidianSettings?.enabled == true) && (obsidianSettings?.vaultURL != nil)
-            // "Re-process": the user asked, so this doesn't depend on what
-            // Mila may do by itself.
-            let isRedo = rec.pendingOrganizing?.isRedo == true && llm?.isConfigured == true
-            if wasRetranscription || isRedo {
-                // `regenerate` bypasses the "already has a summary" gate by
-                // design (it's also the manual on-demand path), so whether the
-                // AI may run by itself is checked here.
-                guard isRedo || llm?.runsByItself ?? false else {
-                    // No summary will be regenerated, so no hook will fire:
-                    // go on to what follows it now.
-                    if obsidianOn { obsidian?.markPending(rec.id) }
-                    nameSuggester?.suggestIfPending(rec)
-                    organizer?.summaryFinished(rec)
-                    return
-                }
-                if obsidianOn { obsidian?.markPending(rec.id) }
-                summarizer?.regenerate(rec)
-            } else {
-                if obsidianOn { obsidian?.markPending(rec.id) }
-                summarizer?.summarizeIfNeeded(rec)
-            }
+            if obsidianOn { obsidian?.markPending(rec.id) }
+            summarizer?.transcriptFinished(rec, wasRetranscription: wasRetranscription)
         }
         // Cross-recording voice recognition. Opt-in and off by default:
         // `voiceSettings.isConfigured` is the single gate, and it means

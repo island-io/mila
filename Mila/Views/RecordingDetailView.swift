@@ -1158,7 +1158,7 @@ struct RecordingDetailView: View {
             }
         case .split(let segmentID, _, _):
             selection = TranscriptSelection()
-            let summarizeNew = llmSettings.runsByItself
+            let summarizeNew = regenerate || llmSettings.runsByItself && !llmSettings.isFromBefore(recording)
             Task { @MainActor in
                 guard let result = await store.splitConversation(atSegment: segmentID,
                                                                  recordingID: recordingID) else { return }

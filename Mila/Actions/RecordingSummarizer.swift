@@ -364,7 +364,7 @@ final class RecordingSummarizer: ObservableObject {
     /// Public so callers + tests can ask the same question we ask
     /// internally without re-deriving the predicate.
     func shouldSummarize(_ recording: Recording) -> Bool {
-        guard llmSettings.runsByItself else { return false }
+        guard llmSettings.runsByItself, !llmSettings.isFromBefore(recording) else { return false }
         let transcript = recording.fullText
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if transcript.isEmpty { return false }
@@ -411,6 +411,17 @@ final class RecordingSummarizer: ObservableObject {
 
     // MARK: - Public API
 
+    /// A pass over the audio ended. A summary of the transcript from before is
+    /// written again.
+    func transcriptFinished(_ recording: Recording, wasRetranscription: Bool) {
+        // "Re-process": the user asked, so this doesn't depend on what Mila
+        // may do by itself.
+        let isRedo = recording.pendingOrganizing?.isRedo == true && llmSettings.isConfigured
+        guard wasRetranscription || isRedo else { return summarizeIfNeeded(recording) }
+        guard isRedo || llmSettings.runsByItself && !llmSettings.isFromBefore(recording) else { return skip(recording) }
+        regenerate(recording)
+    }
+
     /// Kick off a background summary for `recording` if the gate above
     /// allows. Returns immediately — the caller doesn't await the LLM.
     /// Idempotent: a second call while one is in flight is a no-op so a
@@ -423,12 +434,21 @@ final class RecordingSummarizer: ObservableObject {
         let recording = latestRecording(recording.id, fallback: recording)
         guard shouldSummarize(recording) else {
             logSkip(recording, force: false)
-            // No summary will be generated — signal completion now so a
-            // pending Obsidian export falls back to the transcript.
-            signalSkipped(recording.id)
+            skip(recording)
             return
         }
         runSummary(for: recording, force: false)
+    }
+
+    /// No summary will be generated — signal completion now so a pending
+    /// Obsidian export falls back to the transcript.
+    private func skip(_ recording: Recording) {
+        // The name and folder it still wanted were for the AI that was there
+        // then. Asking for them would send the transcript to this one.
+        if llmSettings.isConfigured, llmSettings.isFromBefore(recording) {
+            store.setPendingOrganizing(for: recording.id) { $0 = nil }
+        }
+        signalSkipped(recording.id)
     }
 
     /// Force-regenerate a summary for `recording`, bypassing the
@@ -513,13 +533,12 @@ final class RecordingSummarizer: ObservableObject {
             summarizerLog.log("backfill: skipped, the AI is not connected or on hold")
             return
         }
-        let since = llmSettings.automaticSince ?? .distantPast
         // Newest-first: scan in the same order RecordingStore keeps its
         // array (createdAt descending) so the recording the user just
         // made gets attention before the months-old archive.
         let candidates: [Recording] = store.recordings.filter { rec in
             guard rec.status == .completed else { return false }
-            guard !rec.isTrashed, rec.createdAt >= since, !isAwaitingSpeakers(rec.id) else { return false }
+            guard !rec.isTrashed, !llmSettings.isFromBefore(rec), !isAwaitingSpeakers(rec.id) else { return false }
             let transcript = rec.fullText
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !transcript.isEmpty else { return false }
@@ -1059,6 +1078,10 @@ final class RecordingSummarizer: ObservableObject {
         let id = recording.id
         if !llmSettings.runsByItself {
             summarizerLog.log("skipped \(self.shortID(id), privacy: .public): the AI is not connected or on hold")
+            return
+        }
+        if llmSettings.isFromBefore(recording) {
+            summarizerLog.log("skipped \(self.shortID(id), privacy: .public): from before the AI was connected")
             return
         }
         let transcript = recording.fullText

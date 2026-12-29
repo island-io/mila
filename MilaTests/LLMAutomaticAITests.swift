@@ -1,4 +1,5 @@
 import XCTest
+import TranscriptionCore
 @testable import Mila
 
 /// When the AI may work by itself, and which model it is asked for.
@@ -160,6 +161,177 @@ final class LLMAutomaticAITests: XCTestCase {
         let later = settings()
         XCTAssertTrue(later.runsByItself)
         XCTAssertNil(later.automaticSince)
+    }
+
+    // MARK: - Connected while something is being transcribed
+
+    private let summary = "A summary."
+
+    /// The library, and an AI that remembers which transcripts it got.
+    @MainActor
+    private final class Library {
+        let root: URL
+        let llm: LLMSettings
+        var store: RecordingStore
+        private(set) var summarizer: RecordingSummarizer!
+        private(set) var suggester: SpeakerNameSuggester!
+        private(set) var summarized: [String] = []
+        private(set) var askedWho = 0
+        private let defaults: UserDefaults
+
+        init(_ llm: LLMSettings, _ defaults: UserDefaults) throws {
+            root = TestSupport.makeTempRoot(label: "LLMAutomaticAITests")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            self.llm = llm
+            self.defaults = defaults
+            store = RecordingStore(rootDirectory: root)
+            wire()
+        }
+
+        /// As in `MilaApp`.
+        private func wire() {
+            let liveAI = LiveAISettings(defaults: defaults)
+            summarizer = RecordingSummarizer(store: store, llmSettings: llm, liveAISettings: liveAI,
+                                             runLLM: { [unowned self] _, _, transcript, _, _, _, _, _, _, _, _ in
+                                                 summarized.append(transcript)
+                                                 return "A summary."
+                                             })
+            suggester = SpeakerNameSuggester(store: store, llmSettings: llm, liveAISettings: liveAI,
+                                             identity: SpeakerIdentitySettings(defaults: defaults),
+                                             runLLM: { [unowned self] _ in askedWho += 1; return "" })
+            summarizer.onSummaryFinished = { [unowned self] in suggester.suggestIfPending($0) }
+        }
+
+        func relaunch() {
+            store.waitForPendingWrites()
+            store = RecordingStore(rootDirectory: root)
+            wire()
+        }
+
+        func add(createdAt: Date = Date(), audio: String = "a.wav", memo: String? = nil, text: String = "",
+                 status: TranscriptionStatus = .pending, pending: PendingOrganizing? = nil) -> UUID {
+            let recording = Recording(title: "R", createdAt: createdAt, duration: 60, source: memo == nil ? .meeting : .voiceMemo,
+                                      audioFileName: audio, status: status, fullText: text, voiceMemoUniqueID: memo,
+                                      pendingOrganizing: pending)
+            store.add(recording)
+            return recording.id
+        }
+
+        func row(_ id: UUID) -> Recording { store.recordings.first { $0.id == id }! }
+
+        /// The transcript is ready. Two people speak, and neither has a name.
+        func transcribed(_ id: UUID, wasRetranscription: Bool = false) async {
+            var done = row(id)
+            done.status = .completed
+            done.segments = [TranscriptSegment(start: 0, end: 2, text: "Hello.", speaker: "SPEAKER_00"),
+                             TranscriptSegment(start: 2, end: 4, text: "Hi.", speaker: "SPEAKER_01")]
+            done.fullText = "Hello. Hi."
+            done.retranscriptionPriorState = nil
+            store.update(done)
+            suggester.markPending(id)
+            summarizer.transcriptFinished(row(id), wasRetranscription: wasRetranscription)
+            await summarizer.awaitInFlight(id)
+            await suggester.awaitIdle()
+        }
+    }
+
+    private func library() throws -> Library {
+        let library = try Library(settings(), defaults)
+        addTeardownBlock { @MainActor in
+            library.store.waitForPendingWrites()
+            try? FileManager.default.removeItem(at: library.root)
+        }
+        return library
+    }
+
+    private let minuteAgo = Date().addingTimeInterval(-60)
+    private let lastYear = Date().addingTimeInterval(-365 * 86400)
+
+    /// The name `RecordingStore.freshAudioURL` gives to a file made then.
+    private func audio(_ date: Date) -> String {
+        "Memo " + ISO8601DateFormatter().string(from: date).replacingOccurrences(of: ":", with: "-") + "-0A1B2C.wav"
+    }
+
+    func test_what_was_recorded_before_connecting_is_not_sent_when_its_transcript_is_ready() async throws {
+        for relaunches in [false, true] {
+            for (name, memo) in [("recording or import", nil), ("Voice Memo", "memo")] as [(String, String?)] {
+                UserDefaults().removePersistentDomain(forName: suite)
+                let library = try library()
+                let id = library.add(createdAt: memo == nil ? minuteAgo : lastYear, audio: audio(minuteAgo), memo: memo)
+                library.llm.tool = .claude
+                if relaunches { library.relaunch() }
+                await library.transcribed(id)
+                XCTAssertEqual(library.summarized, [], name)
+                XCTAssertEqual(library.askedWho, 0, name)
+                // By hand, it is.
+                library.summarizer.regenerate(library.row(id))
+                await library.summarizer.awaitInFlight(id)
+                XCTAssertEqual(library.row(id).summary, summary, name)
+            }
+        }
+    }
+
+    func test_what_comes_in_after_connecting_is_sent_however_old_it_is() async throws {
+        let library = try library()
+        library.llm.tool = .claude
+        for memo in [nil, "memo"] as [String?] {
+            let id = library.add(createdAt: memo == nil ? Date() : lastYear, audio: audio(Date()), memo: memo)
+            await library.transcribed(id)
+            XCTAssertEqual(library.row(id).summary, summary, memo ?? "import")
+        }
+        XCTAssertEqual(library.askedWho, 2)
+        // Its transcript was ready while the AI had to wait.
+        let late = library.add(createdAt: lastYear, audio: audio(Date()), memo: "late")
+        library.llm.noteFailure(OpenAIRequestError.server(status: 429, message: "slow down"))
+        await library.transcribed(late)
+        XCTAssertNil(library.row(late).summary)
+        library.llm.noteSuccess()
+        library.relaunch()
+        library.summarizer.backfillIfNeeded()
+        await library.summarizer.awaitInFlight(late)
+        XCTAssertEqual(library.row(late).summary, summary)
+    }
+
+    /// The user asked, so its age doesn't matter.
+    func test_reprocessing_an_old_recording_sends_it() async throws {
+        for relaunches in [false, true] {
+            for (name, text, status) in [("has a transcript", "Before.", .completed), ("never had one", "", .failed)]
+                as [(String, String, TranscriptionStatus)] {
+                UserDefaults().removePersistentDomain(forName: suite)
+                let library = try library()
+                let id = library.add(createdAt: lastYear, text: text, status: status)
+                library.llm.tool = .claude
+                XCTAssertNotNil(library.store.prepareForReprocessing(id: id, withAI: true))
+                if relaunches { library.relaunch() }
+                await library.transcribed(id)
+                XCTAssertEqual(library.row(id).summary, summary, name)
+                XCTAssertEqual(library.row(id).title, "R", name)
+                XCTAssertEqual(library.askedWho, 1, name)
+            }
+        }
+    }
+
+    /// Processed again without an AI, and one was connected meanwhile.
+    func test_connecting_while_an_old_recording_is_processed_again() async throws {
+        let library = try library()
+        let id = library.add(createdAt: lastYear, text: "Before.", status: .completed)
+        XCTAssertNotNil(library.store.prepareForReprocessing(id: id, withAI: false))
+        library.llm.tool = .claude
+        await library.transcribed(id, wasRetranscription: true)
+        XCTAssertEqual(library.summarized, [])
+        XCTAssertEqual(library.askedWho, 0)
+    }
+
+    /// What it still had to get was meant for the AI that was there then.
+    func test_nothing_is_owed_by_an_ai_connected_later() async throws {
+        let library = try library()
+        library.llm.tool = .claude
+        let id = library.add(createdAt: minuteAgo, pending: PendingOrganizing(defaultTitle: "R", wantsName: true, wantsFolder: true))
+        library.llm.tool = .none
+        library.llm.tool = .gemini
+        await library.transcribed(id)
+        XCTAssertEqual(library.summarized, [])
+        XCTAssertNil(library.row(id).pendingOrganizing, "or the name and the folder are still asked for")
     }
 
     // MARK: - The notice, and an AI that isn't ready

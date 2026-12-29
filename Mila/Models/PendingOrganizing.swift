@@ -17,6 +17,9 @@ struct PendingOrganizing: Codable, Hashable {
     /// name, whoever gave it but the user, is replaced, and the summary is
     /// written even where Mila would not do it by itself.
     var isRedo: Bool?
+    /// The user asked for the first transcript of a recording that had none, so
+    /// it gets a summary however old it is. Nothing else changes.
+    var isAsked: Bool?
     /// With `isRedo`: the name to replace is still the time-based one.
     var isFirstName: Bool?
 
@@ -26,6 +29,15 @@ struct PendingOrganizing: Codable, Hashable {
 }
 
 extension Recording {
+    /// The user asked for the transcript, with an AI connected.
+    var wasAskedFor: Bool { pendingOrganizing?.isRedo == true || pendingOrganizing?.isAsked == true }
+
+    /// When this came into Mila. A Voice Memo is dated by when it was recorded,
+    /// so for one the name of its audio tells: Mila made that file.
+    var arrivedAt: Date {
+        voiceMemoUniqueID == nil ? createdAt : RecordingStore.mintedDate(ofAudioFileName: audioFileName) ?? createdAt
+    }
+
     /// The title is a placeholder the AI is about to replace.
     var isNameTemporary: Bool {
         guard let pending = pendingOrganizing else { return false }
