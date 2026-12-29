@@ -73,8 +73,8 @@ struct RecordingSettingsPage: View {
                         ForEach(microphones.devices ?? [], id: \.uid) { device in
                             Text(name(of: device)).tag(device.uid)
                         }
-                        if let saved = input.preferredUID, microphones.isUnplugged(saved) {
-                            Text("Saved microphone (unplugged)").tag(saved)
+                        if let saved = input.preferredUID, !microphones.isListed(saved) {
+                            Text(microphones.isUnplugged(saved) ? "Saved microphone (unplugged)" : "Saved microphone").tag(saved)
                         }
                     }
                     .pickerStyle(.inline)

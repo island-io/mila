@@ -15,10 +15,18 @@ final class InputDeviceList: ObservableObject {
     @Published private(set) var devices: [AudioDeviceManager.Device]?
 
     private let read: @Sendable () -> [AudioDeviceManager.Device]
-    private var isReading = false
+    /// When the reading that is going on began.
+    private var readingSince: Date?
+    private var reading = 0
     private var readAgain = false
 
-    init(read: @escaping @Sendable () -> [AudioDeviceManager.Device] = AudioDeviceManager.inputDevices) {
+    /// Some calls to a stuck device never return. After this long without an
+    /// answer the next menu that asks starts over.
+    private let patience: TimeInterval
+
+    init(patience: TimeInterval = 300,
+         read: @escaping @Sendable () -> [AudioDeviceManager.Device] = AudioDeviceManager.inputDevices) {
+        self.patience = patience
         self.read = read
     }
 
@@ -26,26 +34,34 @@ final class InputDeviceList: ObservableObject {
     /// however often a menu asks. Asked meanwhile, it reads once more: a
     /// microphone may have been plugged in after it had looked.
     func refresh() {
-        guard !isReading else {
+        if let since = readingSince, Date().timeIntervalSince(since) < patience {
             readAgain = true
             return
         }
-        isReading = true
+        readingSince = Date()
+        readAgain = false
+        reading += 1
+        let number = reading
         BlockingWork.onDedicatedThread(named: "input-devices", qualityOfService: .userInitiated) { [read] in
             let found = read()
-            Task { @MainActor in self.finished(found) }
+            Task { @MainActor in self.finished(found, reading: number) }
         }
     }
 
     /// Known, and not connected. Before the first answer nobody can say.
     func isUnplugged(_ uid: String) -> Bool {
-        guard let devices else { return false }
-        return !devices.contains { $0.uid == uid }
+        devices != nil && !isListed(uid)
     }
 
-    private func finished(_ found: [AudioDeviceManager.Device]) {
+    func isListed(_ uid: String) -> Bool {
+        devices?.contains { $0.uid == uid } ?? false
+    }
+
+    private func finished(_ found: [AudioDeviceManager.Device], reading number: Int) {
+        // A newer one is on its way.
+        guard number == reading else { return }
         if devices != found { devices = found }
-        isReading = false
+        readingSince = nil
         guard readAgain else { return }
         readAgain = false
         refresh()

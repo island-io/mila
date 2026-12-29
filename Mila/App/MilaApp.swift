@@ -1277,6 +1277,8 @@ struct MilaApp: App {
                 .environment(\.menuBarWindow, appDelegate.menuBarWindow)
                 .tint(Theme.accent)
         }
+        // The first time; after that macOS remembers the user's size.
+        .defaultSize(width: 1000, height: 700)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") {

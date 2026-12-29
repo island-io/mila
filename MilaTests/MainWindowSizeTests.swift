@@ -72,11 +72,26 @@ final class MainWindowSizeTests: XCTestCase {
 
     func test_atNormalWidths_everythingHasItsFullSize() {
         for room in [room(window: 1000, sidebar: 244), room(window: 1000, sidebar: 0), room(window: 1700, sidebar: 320)] {
-            XCTAssertEqual(room.breadcrumbWidth(isRecording: false), 420)
-            XCTAssertEqual(room.breadcrumbWidth(isRecording: true), 420)
+            XCTAssertGreaterThanOrEqual(room.breadcrumbWidth(isRecording: false), 390)
             XCTAssertEqual(room.liveNameWidth, 260)
             XCTAssertFalse(room.hasShortLiveActions)
-            XCTAssertFalse(room.hasShortMicrophone)
+        }
+        let wide = room(window: 1700, sidebar: 320)
+        XCTAssertEqual(wide.breadcrumbWidth(isRecording: true), 420)
+        XCTAssertFalse(wide.hasShortMicrophone)
+    }
+
+    /// Between 744 and 1000 a long name and the microphone's name took the
+    /// room of the recording chip.
+    func test_atEveryWidth_theItemsFitTogether() {
+        for width in stride(from: CGFloat(436), through: 1100, by: 1) {
+            let room = ToolbarRoom()
+            room.set(min(ToolbarRoom.wide, width))
+            // "MacBook Pro Microphone" instead of only the icon.
+            let microphone: CGFloat = room.hasShortMicrophone ? 0 : 200
+            XCTAssertLessThanOrEqual(room.breadcrumbWidth(isRecording: true) + 375 + microphone, width)
+            XCTAssertLessThanOrEqual(room.breadcrumbWidth(isRecording: false) + 350, width)
+            XCTAssertLessThanOrEqual(room.liveNameWidth + (room.hasShortLiveActions ? 325 : 483), width)
         }
     }
 
@@ -86,7 +101,7 @@ final class MainWindowSizeTests: XCTestCase {
             XCTAssertTrue(room.hasShortLiveActions)
             XCTAssertTrue(room.hasShortMicrophone)
             XCTAssertLessThanOrEqual(room.breadcrumbWidth(isRecording: true) + 375, room.width)
-            XCTAssertLessThanOrEqual(room.breadcrumbWidth(isRecording: false) + 324, room.width)
+            XCTAssertLessThanOrEqual(room.breadcrumbWidth(isRecording: false) + 350, room.width)
             XCTAssertLessThanOrEqual(room.liveNameWidth + 325, room.width)
             XCTAssertGreaterThanOrEqual(room.breadcrumbWidth(isRecording: true), 60, "something of the name is left")
         }
@@ -111,7 +126,7 @@ final class MainWindowSizeTests: XCTestCase {
                     ToolbarItem(placement: .navigation) { Name() }
                     ToolbarItem(placement: .primaryAction) { Text("Stop").frame(width: 200) }
                 }
-                .background(ToolbarItemsMeasurer())
+                .background(ToolbarItemsMeasurer(isRecording: false))
                 .environmentObject(room)
         }
     }
@@ -130,7 +145,7 @@ final class MainWindowSizeTests: XCTestCase {
         window.contentViewController = host
         defer { window.close() }
 
-        for (width, name) in [(1000, 420), (620, 163), (1000, 420), (620, 163)] as [(CGFloat, CGFloat)] {
+        for (width, name) in [(1000, 420), (620, 137), (1000, 420), (620, 137)] as [(CGFloat, CGFloat)] {
             window.setFrame(NSRect(x: 0, y: 0, width: width, height: 640), display: true)
             var isRight: Bool {
                 window.toolbar?.items.first?.view?.frame.width == name && window.toolbar?.visibleItems?.count == 2

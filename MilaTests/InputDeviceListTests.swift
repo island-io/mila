@@ -13,6 +13,7 @@ final class InputDeviceListTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 1)
         XCTAssertNil(list.devices)
         XCTAssertFalse(list.isUnplugged("usb"), "not known yet")
+        XCTAssertFalse(list.isListed("usb"))
 
         try await waitFor { audio.readings == 1 }
         audio.answer.signal()
@@ -34,6 +35,26 @@ final class InputDeviceListTests: XCTestCase {
         try await waitFor { list.devices?.count == 2 }
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(audio.readings, 2)
+    }
+
+    /// Some calls never return. The list came back only after a relaunch.
+    func test_a_reading_that_never_ends_doesnt_block_the_next_ones() async throws {
+        let audio = StuckAudio()
+        let list = InputDeviceList(patience: 0.2, read: audio.read)
+        list.refresh()
+        try await waitFor { audio.readings == 1 }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        audio.plugIn("usb")
+        let asked = Date()
+        list.refresh()
+        try await waitFor { audio.readings == 2 }
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 3, "it waited for the stuck one")
+        // Both answer now. The old one doesn't know the new microphone.
+        audio.answer.signal()
+        audio.answer.signal()
+        try await waitFor { list.devices != nil }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(list.devices?.count, 2)
     }
 
     private func waitFor(_ condition: () -> Bool, line: UInt = #line) async throws {

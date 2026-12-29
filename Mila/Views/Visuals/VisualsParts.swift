@@ -194,6 +194,8 @@ struct ChangeField: View {
         .overlay { shape.strokeBorder(isFocused ? Theme.accent : Theme.line) }
         .contentShape(shape)
         .onTapGesture { isFocused = true }
+        .onAppear { if draft.isEmpty { draft = visuals.draft } }
+        .onChange(of: draft) { visuals.draft = draft }
         .onChange(of: visuals.state, initial: true) { _, state in
             // Sent: the caption shows it. It comes back if nothing came of it.
             guard let typed = visuals.typed else { return }

@@ -47,6 +47,9 @@ final class VisualsController: ObservableObject {
     /// The change the user typed, until the drawing has it. The text box takes
     /// it back when it failed.
     private(set) var typed: String?
+    /// What is in the text box and not sent. In a narrow window the box goes
+    /// away while the transcript shows.
+    var draft = ""
 
     init(isLive: Bool, board: VisualBoard = .init(), capture: any TalkCapture,
          talkLimit: Duration = .seconds(60), ask: @escaping Ask) {
@@ -343,6 +346,7 @@ final class VisualsController: ObservableObject {
         stop()
         capture.cancel()
         board = VisualBoard()
+        draft = ""
         state = .idle
         viewed = nil
         selectedSlideID = nil

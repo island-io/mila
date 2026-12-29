@@ -85,7 +85,9 @@ struct HomeView: View {
             HStack(spacing: 8) {
                 recordButtons
                 if !actions.isRecording { recordMenus }
-                Spacer(minLength: 12)
+                // "Starting…" with its spinner is 26 wider than "Record".
+                // Room for it is kept, or a click could move the menus.
+                Spacer(minLength: actions.isStartingRecording ? 12 : 38)
                 importButton
             }
             VStack(alignment: .leading, spacing: 10) {

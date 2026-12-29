@@ -75,8 +75,9 @@ struct WidenedWindowStaysOnScreen: NSViewRepresentable {
 final class ToolbarRoom: ObservableObject {
     @Published private(set) var width = wide
 
-    /// With this much every item has its full size.
-    nonisolated static let wide: CGFloat = 744
+    /// With this much every item has its full size, the microphone's name
+    /// beside the recording chip included.
+    nonisolated static let wide: CGFloat = 1000
 
     /// The page's left and right edge in the window. Without a sidebar the
     /// window's buttons and the sidebar's button come first.
@@ -91,7 +92,7 @@ final class ToolbarRoom: ObservableObject {
 
     /// An open recording's folder and name.
     func breadcrumbWidth(isRecording: Bool) -> CGFloat {
-        width >= Self.wide ? 420 : min(420, max(60, width - (isRecording ? 375 : 324)))
+        min(420, max(60, width - (isRecording ? 375 : 350)))
     }
 
     /// The name on the live page.
@@ -103,18 +104,25 @@ final class ToolbarRoom: ObservableObject {
 
 /// macOS measures a toolbar item once and keeps that size, so after a resize
 /// the items would stay cut off in a wide window, or behind ">>" in a narrow
-/// one. This has them measured again when their room changes.
+/// one. This has them measured again when their room changes, and when a
+/// recording starts or ends: the chip takes some of the name's room.
 struct ToolbarItemsMeasurer: NSViewRepresentable {
+    let isRecording: Bool
     @EnvironmentObject private var room: ToolbarRoom
 
-    final class Coordinator { var width: CGFloat? }
+    struct Measured: Equatable {
+        let width: CGFloat
+        let isRecording: Bool
+    }
+    final class Coordinator { var last: Measured? }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> NSView { NSView() }
 
     func updateNSView(_ view: NSView, context: Context) {
-        guard context.coordinator.width != room.width else { return }
-        context.coordinator.width = room.width
+        let now = Measured(width: room.width, isRecording: isRecording)
+        guard context.coordinator.last != now else { return }
+        context.coordinator.last = now
         // After the items themselves got the new width.
         DispatchQueue.main.async {
             for case let item? in view.window?.toolbar?.items.map(\.view) ?? [] {

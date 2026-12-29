@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Mila
 
@@ -285,6 +286,41 @@ final class VisualsControllerTests: XCTestCase {
         visuals.tryAgain(); await visuals.settle()
         XCTAssertEqual(limit(visuals), "Over 700?")
         XCTAssertNil(visuals.typed)
+    }
+
+    /// In a narrow window "Show transcript" takes the text box away for a while.
+    func test_what_is_typed_and_not_sent_is_still_there_when_the_text_box_comes_back() async throws {
+        let visuals = make()
+        func textBox() async throws -> (NSWindow, NSTextField) {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: ChangeField(visuals: visuals).frame(width: 400)))
+            window.isReleasedWhenClosed = false
+            func find(_ view: NSView?) -> NSTextField? {
+                (view as? NSTextField) ?? view?.subviews.lazy.compactMap { find($0) }.first
+            }
+            for _ in 0..<100 where find(window.contentView) == nil {
+                window.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            return (window, try XCTUnwrap(find(window.contentView)))
+        }
+        func wait(_ condition: () -> Bool) async throws {
+            for _ in 0..<100 where !condition() { try await Task.sleep(for: .milliseconds(20)) }
+        }
+
+        let (first, box) = try await textBox()
+        box.stringValue = "make it 700"
+        box.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: box))
+        try await wait { visuals.draft == "make it 700" }
+        XCTAssertEqual(visuals.draft, "make it 700")
+        first.close()
+
+        let (second, again) = try await textBox()
+        defer { second.close() }
+        try await wait { again.stringValue == "make it 700" }
+        XCTAssertEqual(again.stringValue, "make it 700")
+
+        _ = visuals.finish()
+        XCTAssertEqual(visuals.draft, "", "the next recording starts empty")
     }
 
     func test_a_spoken_change_after_a_written_one_is_told_apart() async {

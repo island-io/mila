@@ -11,7 +11,11 @@ struct LiveCanvas: View {
                 ScrollView(.horizontal) { HStack(spacing: 4) { SlideTabs(visuals: visuals) } }
                     .scrollIndicators(.never)
                 if !showsTranscript {
-                    Button("Show transcript") { showsTranscript = true }.buttonStyle(.milaPlain).fixedSize()
+                    Button("Show transcript") { showsTranscript = true }
+                        .buttonStyle(.milaPlain)
+                        .fixedSize()
+                        // It can take the drawing's place, "Done talking" included.
+                        .disabled(visuals.isListening)
                 }
                 Button { visuals.isOpen = false } label: { MilaIcon.close.view(size: 15) }
                     .buttonStyle(.milaIcon)

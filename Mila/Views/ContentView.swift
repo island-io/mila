@@ -172,7 +172,7 @@ struct ContentView: View {
         setupOrNavigation
         .mainWindowMinimum(showsSidebar: MainWindowSize.showsSidebar(
             columnVisibility, hiddenByUser: sidebarHiddenByUser, isSetup: setupStep != nil))
-        .background(ToolbarItemsMeasurer())
+        .background(ToolbarItemsMeasurer(isRecording: actions.isRecording))
         .environmentObject(multiSelection)
         .environmentObject(toolbarRoom)
         .background(RecordingListKeyMonitor(handler: handleListKey))
@@ -820,11 +820,8 @@ private struct InputDevicePickerToolbarItem: View {
     /// name if there is one, else "Auto" so users always see *something*
     /// (an empty-looking toolbar item is easy to miss).
     private var displayName: String {
-        guard let uid = settings.preferredUID,
-              let device = microphones.devices?.first(where: { $0.uid == uid }) else {
-            return "Auto"
-        }
-        return device.name
+        guard let uid = settings.preferredUID, !microphones.isUnplugged(uid) else { return "Auto" }
+        return microphones.devices?.first { $0.uid == uid }?.name ?? "Saved microphone"
     }
 }
 
@@ -843,8 +840,8 @@ struct InputDeviceMenuItems: View {
             ForEach(microphones.devices ?? [], id: \.uid) { device in
                 Text(label(for: device)).tag(device.uid)
             }
-            if let pinned = settings.preferredUID, microphones.isUnplugged(pinned) {
-                Text("Saved device (unplugged)").tag(pinned)
+            if let pinned = settings.preferredUID, !microphones.isListed(pinned) {
+                Text(microphones.isUnplugged(pinned) ? "Saved device (unplugged)" : "Saved microphone").tag(pinned)
             }
         }
         .pickerStyle(.inline)
