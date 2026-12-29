@@ -237,15 +237,11 @@ final class TranscriptTrimTests: XCTestCase {
         let segs = fourLines()
         let rec = recording(segments: segs)
         store.add(rec)
-        var hookSaw: Recording?
-        store.onTranscriptLinesRemoved = { hookSaw = $0 }
 
         let updated = try XCTUnwrap(store.deleteSegments([segs[2].id], recordingID: rec.id))
 
         XCTAssertEqual(updated.segments.map(\.text), [" one", " two", " four"])
         XCTAssertEqual(store.recordings.first?.segments.count, 3)
-        XCTAssertEqual(hookSaw?.segments.map(\.id), updated.segments.map(\.id),
-                       "copies outside the store (the live snapshot) are told what remains")
 
         // The `.txt` sidecar the MCP helper reads first.
         let txt = try String(contentsOf: store.transcriptURL(for: updated), encoding: .utf8)
@@ -518,69 +514,6 @@ final class TranscriptTrimTests: XCTestCase {
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: leftover.path))
         XCTAssertTrue(relaunched.recordings.isEmpty)
-    }
-
-    // MARK: - Retained live snapshot lines
-
-    func test_completed_live_snapshot_drops_its_lines_after_an_edit() throws {
-        let writer = LiveTranscriptSidecarWriter(root: tempRoot, minWriteInterval: 0)
-        let recordingID = UUID()
-        writer.begin(title: nil, source: "meeting", liveAvailable: true)
-        writer.update(segments: fourLines(), speakerNames: ["SPEAKER_00": "Dana"])
-        writer.finish(recordingID: recordingID)
-        let before = try XCTUnwrap(LiveTranscriptSnapshot.read(root: tempRoot))
-
-        writer.dropRetainedLines(afterEditOf: recordingID)
-
-        let after = try XCTUnwrap(LiveTranscriptSnapshot.read(root: tempRoot))
-        XCTAssertTrue(after.segments.isEmpty, "the deleted text must not stay on disk")
-        XCTAssertTrue(after.speakerNames.isEmpty)
-        XCTAssertEqual(after.state, .completed)
-        XCTAssertEqual(after.finalRecordingID, recordingID, "the handoff is untouched")
-        XCTAssertEqual(after.revision, before.revision, "nothing a poller reads changed")
-    }
-
-    func test_completed_live_snapshot_of_another_recording_is_left_alone() throws {
-        let writer = LiveTranscriptSidecarWriter(root: tempRoot, minWriteInterval: 0)
-        writer.begin(title: nil, source: "meeting", liveAvailable: true)
-        writer.update(segments: fourLines(), speakerNames: [:])
-        writer.finish(recordingID: UUID())
-
-        writer.dropRetainedLines(afterEditOf: UUID())
-
-        XCTAssertEqual(try XCTUnwrap(LiveTranscriptSnapshot.read(root: tempRoot)).segments.count, 4)
-    }
-
-    func test_interrupted_live_snapshot_drops_its_lines_after_any_edit() throws {
-        // What a crash mid-meeting leaves: a `recording` snapshot nobody
-        // closed. Written directly — a live writer would keep heartbeating.
-        let lines = fourLines().map {
-            LiveTranscriptSnapshot.Segment(start: $0.start, end: $0.end, text: $0.text, speaker: $0.speaker)
-        }
-        try LiveTranscriptSnapshot(recordingStartedAt: Date(), updatedAt: Date(), segments: lines)
-            .write(root: tempRoot)
-        // Next launch: the leftover `recording` snapshot becomes `interrupted`.
-        let relaunched = LiveTranscriptSidecarWriter(root: tempRoot, minWriteInterval: 0)
-        relaunched.cleanupAtLaunch()
-        XCTAssertEqual(try XCTUnwrap(LiveTranscriptSnapshot.read(root: tempRoot)).state, .interrupted)
-
-        relaunched.dropRetainedLines(afterEditOf: UUID())
-
-        let after = try XCTUnwrap(LiveTranscriptSnapshot.read(root: tempRoot))
-        XCTAssertEqual(after.state, .interrupted)
-        XCTAssertTrue(after.segments.isEmpty)
-    }
-
-    func test_live_snapshot_of_a_recording_in_progress_is_left_alone() throws {
-        let writer = LiveTranscriptSidecarWriter(root: tempRoot, minWriteInterval: 0)
-        writer.begin(title: nil, source: "meeting", liveAvailable: true)
-        writer.update(segments: fourLines(), speakerNames: [:])
-
-        writer.dropRetainedLines(afterEditOf: UUID())
-
-        let after = try XCTUnwrap(LiveTranscriptSnapshot.read(root: tempRoot))
-        XCTAssertEqual(after.state, .recording)
-        XCTAssertEqual(after.segments.count, 4)
     }
 
     // MARK: - Helpers

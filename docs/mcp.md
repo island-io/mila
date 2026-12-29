@@ -217,6 +217,8 @@ How the polling works under the hood:
   lands. Stop therefore keeps the snapshot in `recording` (heartbeat
   still ticking) for the second or two the post-stop drain takes, and
   publishes the handoff last.
+  The lines themselves leave the file at Stop: what was said is in it only
+  while the recording runs.
 
 - `~/Library/Application Support/Mila/mcp-access.json` — the consent
   flags, written by the app whenever a setting changes and re-mirrored

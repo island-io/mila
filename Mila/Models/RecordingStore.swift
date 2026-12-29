@@ -59,18 +59,8 @@ final class RecordingStore: ObservableObject {
     /// without its name (#433).
     var onSpeakerChangeHandedOff: ((_ recordingID: UUID) -> Void)?
 
-    /// Called after the user removed lines from a recording's transcript
-    /// ("Delete line(s)" / "End Conversation Here", island-io/mila#357),
-    /// with the row as it now stands. The recording's own files are already
-    /// rewritten by then; this is for copies of the transcript the store
-    /// does not own — in production the completed live sidecar
-    /// (`live/current.json`), which keeps the meeting's live lines on disk
-    /// until the next recording starts and is served to mila-mcp. Deleted
-    /// lines must not stay readable there
-    /// (`bugbot-rules/deleted-data-stays-deleted.md`).
-    var onTranscriptLinesRemoved: ((Recording) -> Void)?
-
-    /// The same moment, for an open drawing of that recording.
+    /// The user removed lines from a recording's transcript ("Delete line(s)" /
+    /// "End Conversation Here", island-io/mila#357): for an open drawing of it.
     let transcriptLinesRemoved = PassthroughSubject<UUID, Never>()
 
     /// Emits the ids of recordings that were just permanently deleted, from
@@ -1575,8 +1565,7 @@ final class RecordingStore: ObservableObject {
     /// view captured, which can carry a stale `audioFileName` (see
     /// `prepareForRetranscription`) — and write everything derived from the
     /// segments: `recordings.json` and the `.txt` sidecar (both via
-    /// `update`), the `.srt`, and copies outside the store
-    /// (`onTranscriptLinesRemoved`).
+    /// `update`) and the `.srt`.
     private func applyTranscriptEdit(recordingID: UUID,
                                      _ edit: (Recording) -> Recording?) -> Recording? {
         guard let live = recordings.first(where: { $0.id == recordingID }),
@@ -1603,7 +1592,6 @@ final class RecordingStore: ObservableObject {
             transcript edit on \(recordingID, privacy: .public): \
             \(live.segments.count, privacy: .public) → \(stored.segments.count, privacy: .public) segments
             """)
-        onTranscriptLinesRemoved?(stored)
         transcriptLinesRemoved.send(recordingID)
         // Not a success when recordings.json did not take it: the caller then
         // skips what follows a saved edit (the audio cut, the summary

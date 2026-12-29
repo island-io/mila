@@ -64,15 +64,20 @@ final class LiveTranscriptSidecarWriter: ObservableObject {
     /// app died mid-recording — rewrite it as `interrupted` so a poller
     /// doesn't sit on a transcript that will never grow. (Crash recovery
     /// re-transcribes the orphan WAV through the normal batch queue.)
+    /// The lines go too, see `dropLines`: a crash or an older Mila left them.
     func cleanupAtLaunch() {
-        guard var stale = LiveTranscriptSnapshot.read(root: root),
-              stale.state == .recording else { return }
-        stale.state = .interrupted
-        stale.revision += 1
-        stale.updatedAt = Date()
+        guard var stale = LiveTranscriptSnapshot.read(root: root) else { return }
+        let died = stale.state == .recording
+        guard died || !stale.segments.isEmpty || !stale.speakerNames.isEmpty else { return }
+        stale.dropLines()
+        if died {
+            stale.state = .interrupted
+            stale.revision += 1
+            stale.updatedAt = Date()
+        }
         do {
             try stale.write(root: root)
-            sidecarLog.log("marked leftover live snapshot interrupted (session \(stale.sessionID, privacy: .public))")
+            sidecarLog.log("cleaned up the leftover live snapshot (session \(stale.sessionID, privacy: .public), interrupted: \(died, privacy: .public))")
         } catch {
             sidecarLog.error("cleanupAtLaunch write failed: \(error.localizedDescription, privacy: .public)")
         }
@@ -154,6 +159,7 @@ final class LiveTranscriptSidecarWriter: ObservableObject {
         cancelTimers()
         guard var current = snapshot, current.state == .recording else { return }
         current.state = .completed
+        current.dropLines()
         if let recordingID, !transcriptIsFinal {
             current.finalRecordingID = nil
             awaitingBatchHandoff = (session: current.sessionID, recordingID: recordingID)
@@ -209,56 +215,6 @@ final class LiveTranscriptSidecarWriter: ObservableObject {
         }
     }
 
-    /// The user cut lines out of a saved recording's transcript
-    /// (island-io/mila#357). A finished session's snapshot keeps its live
-    /// lines on disk until the next recording overwrites it, although no
-    /// reader is served them any more — `get_live_transcript` answers a
-    /// `completed` or `interrupted` snapshot with status and handoff only.
-    /// So the lines are simply dropped, rather than kept in sync, and the
-    /// deleted text does not sit in `live/current.json`
-    /// (`bugbot-rules/deleted-data-stays-deleted.md`). Status, session and
-    /// handoff id are untouched; nothing a poller reads changes, so neither
-    /// does `revision`.
-    ///
-    /// Which snapshot qualifies:
-    ///   * `completed` — only when it provably belongs to `recordingID`
-    ///     (its published handoff id, or the handoff still awaited for that
-    ///     exact session), as in `attachHandoff`.
-    ///   * `interrupted` — always. A crashed session's audio comes back as a
-    ///     recovered recording with a NEW id, so it cannot be matched, and
-    ///     its lines are unreachable anyway.
-    ///   * `recording`, or any snapshot while this writer has a session
-    ///     open — never: that file belongs to a live meeting.
-    func dropRetainedLines(afterEditOf recordingID: UUID) {
-        guard snapshot == nil,
-              var onDisk = LiveTranscriptSnapshot.read(root: root),
-              !onDisk.segments.isEmpty || !onDisk.speakerNames.isEmpty else { return }
-        switch onDisk.state {
-        case .recording:
-            return
-        case .interrupted:
-            break
-        case .completed:
-            let isThisRecording: Bool
-            if let published = onDisk.finalRecordingID {
-                isThisRecording = published == recordingID
-            } else if let awaited = awaitingBatchHandoff {
-                isThisRecording = awaited.recordingID == recordingID && awaited.session == onDisk.sessionID
-            } else {
-                isThisRecording = false
-            }
-            guard isThisRecording else { return }
-        }
-        onDisk.segments = []
-        onDisk.speakerNames = [:]
-        do {
-            try onDisk.write(root: root)
-            sidecarLog.log("dropped retained live snapshot lines after a transcript edit of \(recordingID, privacy: .public)")
-        } catch {
-            sidecarLog.error("transcript-edit snapshot write failed: \(error.localizedDescription, privacy: .public)")
-        }
-    }
-
     // MARK: - Write scheduling
 
     private func scheduleWrite() {
@@ -308,5 +264,16 @@ final class LiveTranscriptSidecarWriter: ObservableObject {
         heartbeatTask = nil
         trailingWriteTask?.cancel()
         trailingWriteTask = nil
+    }
+}
+
+private extension LiveTranscriptSnapshot {
+    /// What was said is in the file only while the recording runs. Nobody is
+    /// given the lines afterwards, and left here they would outlive the
+    /// recording: Discard, deleting it or cutting lines out of it says the
+    /// text is gone (`bugbot-rules/deleted-data-stays-deleted.md`).
+    mutating func dropLines() {
+        segments = []
+        speakerNames = [:]
     }
 }
