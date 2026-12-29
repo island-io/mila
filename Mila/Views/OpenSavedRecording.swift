@@ -57,7 +57,7 @@ extension EnvironmentValues {
 
 /// The window a view is in, and whether a sheet, alert or popover is open there.
 @MainActor
-private final class HostWindow: ObservableObject {
+final class HostWindow: ObservableObject {
     private(set) weak var window: NSWindow?
     /// Fires when the view has got its window and whenever a dialog closes.
     let mayBeFree = PassthroughSubject<Void, Never>()
@@ -102,7 +102,7 @@ private final class HostWindow: ObservableObject {
     }
 }
 
-private struct HostWindowReader: NSViewRepresentable {
+struct HostWindowReader: NSViewRepresentable {
     let host: HostWindow
 
     func makeNSView(context: Context) -> NSView {

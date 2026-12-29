@@ -8,9 +8,11 @@ struct SaveRecordingDialog: View {
     @EnvironmentObject private var coordinator: PostRecordingCoordinator
     @EnvironmentObject private var calendar: CalendarEvents
     @State private var name = ""
+    @State private var hasTyped = false
     @State private var isDiscarding = false
     @State private var isDone = false
     @FocusState private var isNameFocused: Bool
+    @StateObject private var host = HostWindow()
 
     var body: some View {
         Group {
@@ -18,10 +20,14 @@ struct SaveRecordingDialog: View {
         }
         .milaDialog(width: 420)
         .fixedSize(horizontal: false, vertical: true)
+        .background(HostWindowReader(host: host))
         .onAppear {
             name = coordinator.typedName
+            hasTyped = !name.isEmpty
+            showSuggestion()
             if coordinator.pendingFollowsClick { isNameFocused = true }
         }
+        .onChange(of: coordinator.suggestedName) { showSuggestion() }
         // Closed from outside, with the window for example.
         .onDisappear { if !isDone { save() } }
     }
@@ -37,7 +43,9 @@ struct SaveRecordingDialog: View {
     private var form: some View {
         VStack(alignment: .leading, spacing: 0) {
             DialogTitle(title: "Save recording", detail: detail)
-            MilaTextField("Name (optional)", text: $name)
+            MilaTextField("Name (optional)", text: Binding(get: { name }, set: { new in
+                if new != name { (name, hasTyped) = (new, true) }
+            }))
                 .focused($isNameFocused)
                 .onSubmit(save)
                 .accessibilityLabel("Recording name, optional")
@@ -77,6 +85,15 @@ struct SaveRecordingDialog: View {
             }
             .padding(.top, 20)
         }
+    }
+
+    /// The name Mila has for it, unless the user got there first. Selected,
+    /// so that typing replaces it.
+    private func showSuggestion() {
+        let editor = isNameFocused ? host.window?.firstResponder as? NSTextView : nil
+        guard !hasTyped, !coordinator.suggestedName.isEmpty, editor?.hasMarkedText() != true else { return }
+        name = coordinator.suggestedName
+        if let editor { DispatchQueue.main.async { editor.selectAll(nil) } }
     }
 
     private func save() {

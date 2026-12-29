@@ -626,10 +626,9 @@ struct MilaApp: App {
         // One that still has to be named waits for `onSettled`.
         afterMeetingRunner.isSettled = { $0.pendingOrganizing.map(\.isGivenUp) ?? true }
         afterMeetingRunner.onSent = { [weak toasts] in toasts?.show($0) }
-        // Names and files a new recording after its summary (#504, #505).
+        // Names and files a new recording with its summary (#504, #505).
         let organizer = RecordingOrganizer(store: store, llm: llm, liveAI: liveAI, toasts: toasts)
-        organizer.isWaitingForUser = { [weak coordinator] in coordinator?.isOpen(for: $0) ?? false }
-        organizer.writeSummary = { [weak summarizer] in summarizer?.regenerate($0) }
+        organizer.connect(to: summarizer, saveDialog: coordinator)
         organizer.findInvite = { [weak calendarEvents] in await calendarEvents?.invite(for: $0) }
         summarizer.cachedInvite = { [weak calendarEvents] in calendarEvents?.cachedInvite(for: $0) }
         coordinator.onSaved = { [weak organizer, weak afterMeetingRunner] id in
@@ -925,13 +924,13 @@ struct MilaApp: App {
 
         // The summary the callback above starts waits, bounded, for the
         // names this match writes and (when its prompt uses `{{TITLE}}`) for
-        // the recording's name, so neither arrives mid-call and makes it run
+        // the meeting's name in the calendar, so neither arrives mid-call and makes it run
         // twice. The match is registered in the same synchronous turn as the
         // summary request, before the summary's task body can run. See
         // `RecordingSummarizer.awaitAutomaticUpdates`.
         summarizer.awaitAutomaticUpdates = { [weak offlineEmbedder, weak organizer] recordingID, includingTitle in
             var waited = await offlineEmbedder?.awaitMatch(for: recordingID) ?? false
-            if includingTitle, await organizer?.nameBeforeSummary(recordingID) ?? false {
+            if includingTitle, await organizer?.nameFromCalendar(recordingID) ?? false {
                 waited = true
             }
             return waited

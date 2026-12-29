@@ -2729,7 +2729,12 @@ final class RecordingSummarizerTests: XCTestCase {
         await summarize(new)
         XCTAssertEqual(store.recordings.first { $0.id == new.id }?.summary, "with")
         XCTAssertNotNil(store.recordings.first { $0.id == new.id }?.meetingInvite)
-        // Imported by hand, or from before this: its date may be another one.
+        // Processed again, from before Mila read the calendar.
+        let again = addMeeting()
+        store.setPendingOrganizing(for: again.id) { $0?.isRedo = true }
+        await summarize(again)
+        XCTAssertEqual(store.recordings.first { $0.id == again.id }?.summary, "with")
+        // Nothing is owed to one that was finished earlier.
         let old = addMeeting(isNew: false)
         await summarize(old)
         XCTAssertEqual(store.recordings.first { $0.id == old.id }?.summary, "without")

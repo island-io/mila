@@ -96,6 +96,13 @@ final class RecordingSummarizer: ObservableObject {
     /// The calendar event of a recording, if Mila knows it without waiting.
     var cachedInvite: (Recording) -> MeetingInvite? = { _ in nil }
 
+    /// What to ask for besides the summary: a name and a folder for the
+    /// recording (`RecordingOrganizer.summaryRules`).
+    var nameAndFolderRules: (Recording) -> (text: String, asksName: Bool)? = { _ in nil }
+    /// The answer to that, just before `onSummaryFinished`. Not called when
+    /// there was none.
+    var onNameAndFolder: (UUID, RecordingOrganizer.Answer) -> Void = { _, _ in }
+
     private var inFlight: [UUID: InFlightRun] = [:]
 
     /// One in-flight summary call, with the snapshot it was built from.
@@ -166,6 +173,15 @@ final class RecordingSummarizer: ObservableObject {
         let openAIBaseURL: String
         let aboutMe: String
         let contextFilePath: String
+        let extra: Extra
+
+        /// The rules for the name and the folder. Never a difference between
+        /// two requests: a new folder isn't worth a second summary.
+        struct Extra: Equatable {
+            let rules: String
+            let asksName: Bool
+            static func == (_: Extra, _: Extra) -> Bool { true }
+        }
     }
 
     /// How a completed call is handled — see `completion(of:token:produced:)`.
@@ -257,8 +273,8 @@ final class RecordingSummarizer: ObservableObject {
     /// transcription pass, and says whether there was anything to wait for:
     /// the voice match that names recognised speakers
     /// (`OfflineVoiceEmbedder.matchAfterPass`) and, when the summary prompt
-    /// uses `{{TITLE}}` (`includingTitle`), the recording's name
-    /// (`RecordingOrganizer.nameBeforeSummary`).
+    /// uses `{{TITLE}}` (`includingTitle`), the recording's name in the
+    /// calendar (`RecordingOrganizer.nameFromCalendar`).
     ///
     /// Both start in the same turn as the summary and usually finish while
     /// its call is out. The completion compares the row's speaker-labelled
@@ -601,9 +617,9 @@ final class RecordingSummarizer: ObservableObject {
             summarizerLog.log("skipped \(self.shortID(recording.id), privacy: .public): recording is gone")
             return
         }
-        // The calendar was still being read when a short recording stopped.
-        // Only for one Mila just made: others can have a date of their own.
-        if live.meetingInvite == nil, let pending = live.pendingOrganizing, pending.isRedo != true,
+        // The calendar was still being read when a short recording stopped,
+        // or the recording is from before Mila looked.
+        if live.meetingInvite == nil, live.pendingOrganizing != nil,
            let invite = cachedInvite(live), let noted = store.setMeetingInvite(invite, recordingID: live.id) {
             live = noted
         }
@@ -616,7 +632,7 @@ final class RecordingSummarizer: ObservableObject {
         // the running call (same inputs) or gets a follow-up (new inputs).
         if var run = inFlight[id] {
             if force {
-                if run.inputs.contextFilePath.isEmpty, run.inputs == summaryInputs(for: recording) {
+                if run.inputs.contextFilePath.isEmpty, run.inputs == summaryInputs(for: recording, asksName: run.inputs.extra.asksName) {
                     run.regenerateFolded = true
                     summarizerLog.log("\(self.shortID(id), privacy: .public): already in flight — regenerate folded into it")
                 } else {
@@ -634,7 +650,7 @@ final class RecordingSummarizer: ObservableObject {
         let inputs = summaryInputs(for: recording)
         let metadataTemplate = liveAISettings.summaryPrompt
         let metadataFacts = SummaryPromptContext.resolveVariables(
-            in: metadataTemplate, recording: recording, myName: myName())
+            in: metadataTemplate, recording: Self.described(recording, asksName: inputs.extra.asksName), myName: myName())
         let hasLanguageOverride = recording.summaryLanguage != nil
         let timeout = timeoutSeconds
         let contextTimeout = contextReadTimeout
@@ -732,7 +748,8 @@ final class RecordingSummarizer: ObservableObject {
                     // A keyword, never the path or the file's text.
                     summarizerLog.log("\(self?.shortID(id) ?? "?", privacy: .public): context file not used (\(context.logName, privacy: .public)) — summarizing without it")
                 }
-                let request = callInputs.meeting.isEmpty ? callInputs.prompt : callInputs.meeting + "\n\n" + callInputs.prompt
+                let request = [callInputs.meeting, callInputs.prompt, callInputs.extra.rules]
+                    .filter { !$0.isEmpty }.joined(separator: "\n\n")
                 let prompt = SummaryPromptContext.prompt(request, withContext: SummaryPromptContext.background(
                     aboutMe: callInputs.aboutMe, file: context?.text))
                 let sent = callInputs
@@ -759,7 +776,8 @@ final class RecordingSummarizer: ObservableObject {
                 // never surfaces a raw `{...}` blob as the summary when the
                 // model emits malformed JSON (unescaped quotes / newlines in
                 // a long summary value, which broke the object decode).
-                let (summaryText, parsedItems, origin) = Self.parseSummaryAndItems(from: raw)
+                let (body, nameAndFolder) = sent.extra.rules.isEmpty ? (raw, nil) : RecordingOrganizer.Answer.take(from: raw)
+                let (summaryText, parsedItems, origin) = Self.parseSummaryAndItems(from: body)
                 guard !summaryText.isEmpty else {
                     // `origin` distinguishes "the CLI printed nothing" from
                     // "the CLI printed a JSON object we could not read a
@@ -776,6 +794,7 @@ final class RecordingSummarizer: ObservableObject {
                     case .proceed: break
                     }
                     self.failures[id] = "The AI sent an answer Mila couldn't read."
+                    if let nameAndFolder { self.onNameAndFolder(id, nameAndFolder) }
                     // No summary came back — let a pending export fall back to
                     // the transcript rather than waiting forever. Skip the
                     // signal entirely if the recording went away mid-flight.
@@ -803,6 +822,7 @@ final class RecordingSummarizer: ObservableObject {
                 case .rerun: followUp = true; return
                 case .proceed(let owned): run = owned
                 }
+                if let nameAndFolder { self.onNameAndFolder(id, nameAndFolder) }
                 let existing = (current.summary ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 // `run.force` includes a `regenerate` folded into this run.
@@ -891,7 +911,7 @@ final class RecordingSummarizer: ObservableObject {
         run.inputs = refreshed
         run.metadataTemplate = liveAISettings.summaryPrompt
         run.metadataFacts = SummaryPromptContext.resolveVariables(
-            in: run.metadataTemplate, recording: live, myName: myName())
+            in: run.metadataTemplate, recording: Self.described(live, asksName: refreshed.extra.asksName), myName: myName())
         run.globalLanguage = liveAISettings.outputLanguage
         // A `regenerate` that arrived during the wait asked for the current
         // row under the current settings, which is what this snapshot is.
@@ -904,7 +924,12 @@ final class RecordingSummarizer: ObservableObject {
     /// Everything `runSummary` builds a call from, resolved now. Also used
     /// to decide whether a `regenerate` hitting the dedup guard asks for the
     /// same call as the one in flight.
-    private func summaryInputs(for recording: Recording) -> SummaryInputs {
+    ///
+    /// `asksName`: whether the call asks for a name too, where that was
+    /// decided before.
+    private func summaryInputs(for recording: Recording, asksName: Bool? = nil) -> SummaryInputs {
+        let rules = nameAndFolderRules(recording)
+        let asksName = asksName ?? rules?.asksName ?? false
         let tool = llmSettings.tool
         let executableOverride = llmSettings.executablePath.isEmpty
             ? nil
@@ -922,7 +947,7 @@ final class RecordingSummarizer: ObservableObject {
         let facts = SummaryPromptContext.resolveVariables(
             in: liveAISettings.summaryPrompt
                 .replacingOccurrences(of: "{{LANGUAGE}}", with: promptLanguageName),
-            recording: recording,
+            recording: Self.described(recording, asksName: asksName),
             myName: myName())
         let basePrompt = facts
         // Wrap the user's plain-text summary prompt so the one-shot call
@@ -944,7 +969,18 @@ final class RecordingSummarizer: ObservableObject {
                              transcript: Self.promptTranscript(for: recording),
                              openAIBaseURL: llmSettings.openAIBaseURL,
                              aboutMe: llmSettings.aboutMe,
-                             contextFilePath: llmSettings.summaryContextFile)
+                             contextFilePath: llmSettings.summaryContextFile,
+                             extra: .init(rules: rules?.text ?? "", asksName: asksName))
+    }
+
+    /// The recording as `{{TITLE}}` sees it. While the AI is choosing the
+    /// name in the same answer, that is the one to use, whatever the
+    /// recording is called when the answer arrives.
+    private static func described(_ recording: Recording, asksName: Bool) -> Recording {
+        guard asksName else { return recording }
+        var recording = recording
+        recording.title = "(the name you choose for this recording below)"
+        return recording
     }
 
     /// The transcript a summary call is built from: one line per speaker
@@ -1001,7 +1037,8 @@ final class RecordingSummarizer: ObservableObject {
         if Self.promptTranscript(for: live) != run.inputs.transcript
             || liveLanguage != run.inputs.promptLanguageName
             || SummaryPromptContext.resolveVariables(in: run.metadataTemplate,
-                                                       recording: live, myName: myName()) != run.metadataFacts {
+                                                       recording: Self.described(live, asksName: run.inputs.extra.asksName),
+                                                       myName: myName()) != run.metadataFacts {
             reason = "transcript, metadata or summary language changed mid-flight"
         } else if run.regenerateWithNewInputs {
             reason = "regenerate with new inputs requested mid-flight"
@@ -1105,7 +1142,7 @@ final class RecordingSummarizer: ObservableObject {
 
         Write the summary as plain text — do NOT wrap it in JSON or quotes. \
         Output the marker \(actionItemsSentinel) verbatim on its own line, then \
-        ONLY the JSON array and nothing after it. An action item is a concrete \
+        ONLY the JSON array. An action item is a concrete \
         task someone committed to do (with or without a deadline) or an \
         explicit follow-up or request. When someone says a task directly to \
         the app, for example "Mila, remind me to call Dana" or "מילה, תוסיפי \
@@ -1139,9 +1176,15 @@ final class RecordingSummarizer: ObservableObject {
     ) -> (summary: String, items: [ActionItem], origin: SummaryParseOrigin) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if let sentinel = trimmed.range(of: actionItemsSentinel) {
-            let summary = String(trimmed[..<sentinel.lowerBound])
+            var summary = String(trimmed[..<sentinel.lowerBound])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let items = AIAnswer.parseActionItems(from: String(trimmed[sentinel.upperBound...]))
+            let after = String(trimmed[sentinel.upperBound...])
+            let items = AIAnswer.parseActionItems(from: after)
+            // The other way around: the summary comes last.
+            if summary.isEmpty, let array = AIAnswer.findFirstJSONArray(in: after) {
+                let rest = after[array.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if rest.contains(where: \.isLetter) { summary = rest }
+            }
             return (summary, items, .sentinel)
         }
         // No sentinel — the model returned a JSON envelope (or prose).
@@ -1399,7 +1442,8 @@ final class RecordingSummarizer: ObservableObject {
         // produces) fell through to `lastIndex(of:)` and dragged the entire
         // items array into the summary, i.e. exactly the scaffolding leak
         // this function exists to prevent.
-        if let itemsKey = rest.range(of: "\"items\"") {
+        // Or the name and the folder, which can come before the items.
+        if let itemsKey = rest.range(of: #""items"|"(?:name|folder|new_folder)"\s*:"#, options: .regularExpression) {
             let head = rest[..<itemsKey.lowerBound]
             endIdx = head.lastIndex(of: "\"") ?? itemsKey.lowerBound
         } else if let lastQuote = rest.lastIndex(of: "\"") {

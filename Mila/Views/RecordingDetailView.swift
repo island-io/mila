@@ -238,6 +238,11 @@ struct RecordingDetailView: View {
                 } ?? "Shared recording")
                 .accessibilityIdentifier("detail.sharedBy")
         }
+        if organizer.isNaming(recording) {
+            Text("Naming…")
+                .lineLimit(1)
+                .accessibilityIdentifier("detail.naming")
+        }
     }
 
     private var nameSuggestions: some View {

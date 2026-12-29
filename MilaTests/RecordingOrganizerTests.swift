@@ -285,37 +285,29 @@ final class RecordingOrganizerTests: XCTestCase {
         XCTAssertEqual(settled, [id])
     }
 
-    /// The name a summary prompt with `{{TITLE}}` asks for has no turn in the
-    /// queue, and can come back after the new transcript is there.
-    func test_reprocessing_while_a_name_for_the_summary_is_on_its_way() async {
+    /// The calendar name a summary prompt with `{{TITLE}}` asks for has no turn
+    /// in the queue, and can come back after the new transcript is there.
+    func test_reprocessing_while_the_calendar_is_read_for_the_summary() async {
         let id = add(folder: "Work")
-        respond = { [unowned self] in
-            XCTAssertNotNil(store.prepareForReprocessing(id: id, withAI: true))
-            // A summary of the old transcript that only starts now.
-            answer(name: "Another old name")
-            let asked = await organizer.nameBeforeSummary(id)
-            XCTAssertFalse(asked)
-            finish(id)
-            return #"{"name": "Old name"}"#
-        }
-        _ = await organizer.nameBeforeSummary(id)
-        XCTAssertEqual(row(id).title, temporary)
-        XCTAssertEqual(row(id).pendingOrganizing?.wantsName, true)
-
-        // The same while it is still waiting for the calendar.
         organizer.findInvite = { [unowned self] _ in
             XCTAssertNotNil(store.prepareForReprocessing(id: id, withAI: true))
+            // A summary of the old transcript that only starts now.
+            let asked = await organizer.nameFromCalendar(id)
+            XCTAssertFalse(asked)
             finish(id)
             return invite("Old event")
         }
-        _ = await organizer.nameBeforeSummary(id)
+        var isNamed = await organizer.nameFromCalendar(id)
+        XCTAssertFalse(isNamed)
         XCTAssertEqual(row(id).title, temporary)
-        XCTAssertEqual(calls.count, 1)
+        XCTAssertNil(row(id).meetingInvite)
+        XCTAssertEqual(row(id).pendingOrganizing?.wantsName, true)
 
-        organizer.findInvite = { _ in nil }
-        answer(name: "Budget review")
-        await organize(id)
+        organizer.findInvite = { [unowned self] _ in invite("Budget review") }
+        isNamed = await organizer.nameFromCalendar(id)
+        XCTAssertTrue(isNamed)
         XCTAssertEqual(row(id).title, "Budget review")
+        XCTAssertTrue(calls.isEmpty, "the calendar is enough")
     }
 
     func test_reprocessing_without_an_ai_only_transcribes() {
@@ -753,9 +745,9 @@ final class RecordingOrganizerTests: XCTestCase {
     // MARK: - Problems
 
     func test_a_failure_is_told_and_given_up_after_three() async {
-        respond = { [unowned self] in throw calls.count % 2 == 0 ? Offline() : LLMRunnerError.timedOut(seconds: 300) }
         let id = add()
         for attempt in 1...3 {
+            respond = { throw attempt == 2 ? Offline() : LLMRunnerError.timedOut(seconds: 60) }
             await organize(id)
             XCTAssertEqual(row(id).pendingOrganizing?.attempts, attempt)
             XCTAssertNotNil(organizer.failures[id])
@@ -768,13 +760,135 @@ final class RecordingOrganizerTests: XCTestCase {
         await organize(id)
         organizer.resume()
         await organizer.finish()
-        XCTAssertEqual(calls.count, 3, "only the user starts another")
+        XCTAssertEqual(calls.count, 5, "only the user starts another")
 
         answer(name: "Launch plan")
         organizer.retry(id)
         await organizer.finish()
         XCTAssertEqual(row(id).title, "Launch plan")
         XCTAssertNil(organizer.failures[id])
+    }
+
+    // MARK: Slow and empty answers
+
+    func test_a_slow_answer_is_given_up_after_a_minute_and_asked_for_again_once() async {
+        llm.cliTimeout = 300
+        respond = { [unowned self] in
+            if calls.count == 1 { throw LLMRunnerError.timedOut(seconds: 60) }
+            return #"{"name": "Launch plan"}"#
+        }
+        let id = add()
+        await organize(id)
+        XCTAssertEqual(calls.map(\.timeout), [60, 60])
+        XCTAssertEqual(row(id).title, "Launch plan")
+        XCTAssertTrue(organizer.failures.isEmpty)
+
+        llm.cliTimeout = 45
+        (calls, respond) = ([], { throw LLMRunnerError.timedOut(seconds: 45) })
+        let slow = add()
+        await organize(slow)
+        XCTAssertEqual(calls.map(\.timeout), [45, 45], "the user's own limit when it is shorter")
+        XCTAssertEqual(row(slow).pendingOrganizing?.attempts, 1, "at the next launch again")
+        XCTAssertNotNil(organizer.failures[slow])
+
+        llm.cliTimeout = 600
+        calls = []
+        answer(name: "Launch plan")
+        await organize(add())
+        XCTAssertEqual(calls.map(\.timeout), [600], "allowed by the user, for a slow model")
+    }
+
+    // MARK: "Naming…"
+
+    func test_naming_is_shown_while_the_ai_is_asked_for_a_name() async {
+        let id = add()
+        XCTAssertFalse(organizer.isNaming(row(id)))
+        var during: [Bool] = []
+        respond = { [unowned self] in
+            during.append(organizer.isNaming(row(id)))
+            store.rename(row(id), to: "Budget")
+            during.append(organizer.isNaming(row(id)))
+            throw LLMRunnerError.emptyOutput
+        }
+        await organize(id)
+        XCTAssertEqual(during, [true, false], "gone when the user names it")
+        XCTAssertFalse(organizer.isNaming(row(id)))
+
+        let failed = add()
+        respond = { throw LLMRunnerError.emptyOutput }
+        await organize(failed)
+        XCTAssertNotNil(organizer.failures[failed])
+        XCTAssertFalse(organizer.isNaming(row(failed)))
+
+        let named = add("Budget", wantsName: false)
+        respond = { [unowned self] in
+            XCTAssertFalse(organizer.isNaming(row(named)), "only a folder")
+            return "{}"
+        }
+        await organize(named)
+    }
+
+    func test_an_empty_name_is_asked_for_once_more() async {
+        for first in [#"{"name": "", "folder": "", "new_folder": ""}"#, "There is too little here to name."] {
+            calls = []
+            respond = { [unowned self] in calls.count == 1 ? first : #"{"name": "Buying milk"}"# }
+            let id = add(summary: "A short note.", text: "Buy milk")
+            await organize(id)
+            XCTAssertEqual(row(id).title, "Buying milk")
+            XCTAssertNil(row(id).pendingOrganizing)
+            XCTAssertEqual(calls.count, 2)
+            XCTAssertTrue(calls[1].prompt.contains("needs a name"))
+            XCTAssertEqual(calls[1].summary, "A short note.")
+            XCTAssertEqual(calls[1].transcript, "Buy milk", "one line says little")
+        }
+    }
+
+    func test_a_name_that_stays_empty_is_still_owed() async {
+        respond = { #"{"name": "", "folder": "", "new_folder": "Shopping"}"# }
+        let id = add()
+        await organize(id)
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(row(id).title, temporary)
+        XCTAssertEqual(row(id).folder, "Shopping", "what did come back is used")
+        XCTAssertEqual(row(id).pendingOrganizing?.attempts, 1)
+        XCTAssertEqual(settled, [id])
+        // The next launch.
+        (calls, organizer) = ([], makeOrganizer())
+        answer(name: "Buying milk", folder: "Other")
+        organizer.resume()
+        await organizer.finish()
+        XCTAssertEqual(row(id).title, "Buying milk")
+        XCTAssertEqual(row(id).folder, "Shopping")
+    }
+
+    /// Only a folder was asked for, and none is a good answer.
+    func test_no_folder_is_no_reason_to_ask_again() async {
+        answer()
+        let id = add("Budget", wantsName: false)
+        await organize(id)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertNil(row(id).pendingOrganizing)
+    }
+
+    func test_quitting_while_the_name_is_on_its_way() async throws {
+        let id = add()
+        let gate = TestGate()
+        respond = { await gate.wait(); return #"{"name": "Too late"}"# }
+        organizer.summaryFinished(row(id))
+        await until { calls.count == 1 }
+        store.waitForPendingWrites()
+        // The files as they are now, as after a crash.
+        let copy = root.deletingLastPathComponent().appendingPathComponent("copy-\(UUID())")
+        try FileManager.default.copyItem(at: root, to: copy)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        let reopened = RecordingStore(rootDirectory: copy)
+        answer(name: "Launch plan")
+        let relaunched = makeOrganizer(store: reopened)
+        relaunched.resume()
+        await relaunched.finish()
+        XCTAssertEqual(reopened.recordings.first?.title, "Launch plan")
+        XCTAssertNil(reopened.recordings.first?.pendingOrganizing)
+        gate.open()
     }
 
     func test_an_unreadable_answer_is_a_failure() async {

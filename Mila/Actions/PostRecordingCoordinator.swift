@@ -14,6 +14,9 @@ final class PostRecordingCoordinator: ObservableObject {
     private(set) var pendingFollowsClick = true
     /// The name typed while recording, to start the dialog's field with.
     private(set) var typedName = ""
+    /// The name the recording gets if the user types none: the meeting's in
+    /// the calendar, or the AI's. Empty until it is known.
+    @Published private(set) var suggestedName = ""
 
     /// Called when a recording has been saved, by the dialog or without it.
     var onSaved: ((UUID) -> Void)?
@@ -51,17 +54,29 @@ final class PostRecordingCoordinator: ObservableObject {
         guard pending == nil else { return }
         self.typedName = typedName
         self.defaultTitle = defaultTitle
+        suggestedName = recording.pendingOrganizing?.wantsName == true
+            ? RecordingOrganizer.title(from: recording.meetingInvite?.title ?? "") : ""
         pendingFollowsClick = userIsActing
         pending = recording
     }
 
     func isOpen(for id: UUID) -> Bool { pending?.id == id }
 
+    func suggest(_ name: String, for id: UUID) {
+        if isOpen(for: id), suggestedName != name { suggestedName = name }
+    }
+
     /// Save, and every other way the dialog closes except Discard.
     func save(name: String) {
         guard let recording = pending else { return }
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !name.isEmpty {
+        if !name.isEmpty, name == suggestedName {
+            // Not typed, so Re-process may still replace it.
+            if store.recordings.first(where: { $0.id == recording.id })?.isNamedByUser == false {
+                store.rename(recording, to: name, byUser: false)
+                store.setPendingOrganizing(for: recording.id) { $0?.wantsName = false }
+            }
+        } else if !name.isEmpty {
             store.rename(recording, to: name)
         } else if !typedName.isEmpty, !defaultTitle.isEmpty,
                   store.recordings.first(where: { $0.id == recording.id })?.title == typedName {

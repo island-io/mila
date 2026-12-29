@@ -158,6 +158,8 @@ struct RecordingRowLabel: View {
     /// Off while the row's buttons are in its place.
     var showsFolder = true
 
+    @EnvironmentObject private var organizer: RecordingOrganizer
+
     var body: some View {
         HStack(spacing: 12) {
             icon.view()
@@ -226,6 +228,8 @@ struct RecordingRowLabel: View {
             parts.append("Not transcribed")
         } else if recording.status == .running || recording.status == .pending {
             parts.append("Transcribing…")
+        } else if organizer.isNaming(recording) {
+            parts.append("Naming…")
         }
         return parts.joined(separator: " · ")
     }
