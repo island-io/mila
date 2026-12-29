@@ -123,8 +123,9 @@ extension View {
 enum LengthText {
     /// "42 min", as people say it.
     static func length(_ seconds: Double) -> String {
+        let whole = Int(seconds.rounded())
+        if whole < 60 { return "\(whole) sec" }
         let minutes = Int((seconds / 60).rounded())
-        if minutes == 0 { return "\(Int(seconds.rounded())) sec" }
         if minutes < 60 { return "\(minutes) min" }
         return minutes % 60 == 0 ? "\(minutes / 60) h" : "\(minutes / 60) h \(minutes % 60) min"
     }
