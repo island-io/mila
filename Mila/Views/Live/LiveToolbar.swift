@@ -11,6 +11,9 @@ struct LiveToolbarStatus: View {
             LiveNameField()
         }
         .padding(.horizontal, 8)
+        // Without a group the toolbar gives everything in here the first
+        // one's label, as it was when the page opened: "Recording, 0:00".
+        .accessibilityElement(children: .contain)
     }
 }
 

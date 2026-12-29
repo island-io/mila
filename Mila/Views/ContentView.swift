@@ -747,6 +747,8 @@ private struct Breadcrumb: View {
         .lineLimit(1)
         .frame(maxWidth: width, alignment: .leading)
         .padding(.horizontal, 8)
+        // Or the name is read as the folder's (`LiveToolbarStatus`).
+        .accessibilityElement(children: .contain)
     }
 }
 
