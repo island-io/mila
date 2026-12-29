@@ -469,15 +469,20 @@ final class QuickActionsController: ObservableObject {
     /// a new recording would exceed the configured storage cap. Called at
     /// the top of every record-start path.
     private func storageCapReached() -> Bool {
-        guard let storageSettings else { return false }
-        let used = store.currentUsageBytes()
-        guard used >= storageSettings.limitBytes else { return false }
-        let usedGB = Double(used) / 1_073_741_824.0
-        transcription.report(String(
-            format: "Storage limit reached (%.1f of %.0f GB used). Free up space or raise the limit in Settings ▸ Storage.",
-            usedGB, storageSettings.limitGigabytes), title: "Couldn't start recording")
-        quickActionsLog.error("recording blocked — storage cap reached (used=\(used, privacy: .public) limit=\(storageSettings.limitBytes, privacy: .public))")
+        guard let message = storageCapMessage() else { return false }
+        transcription.report(message, title: "Couldn't start recording")
         return true
+    }
+
+    private func storageCapMessage() -> String? {
+        guard let storageSettings else { return nil }
+        let used = store.currentUsageBytes()
+        guard used >= storageSettings.limitBytes else { return nil }
+        let usedGB = Double(used) / 1_073_741_824.0
+        quickActionsLog.error("blocked — storage cap reached (used=\(used, privacy: .public) limit=\(storageSettings.limitBytes, privacy: .public))")
+        return String(
+            format: "Storage limit reached (%.1f of %.0f GB used). Free up space or raise the limit in Settings ▸ Storage.",
+            usedGB, storageSettings.limitGigabytes)
     }
 
     init(session: RecordingSession,
@@ -2413,9 +2418,7 @@ final class QuickActionsController: ObservableObject {
             }
         }
         guard panel.runModal() == .OK else { return }
-        for url in panel.urls {
-            await transcribeFile(url)
-        }
+        await transcribeFiles(panel.urls)
     }
 
     /// Video → SRT entry point exposed on the Home screen. Restricts the
@@ -2431,18 +2434,63 @@ final class QuickActionsController: ObservableObject {
         panel.canChooseFiles = true
         panel.title = "Choose a video to generate subtitles for"
         if #available(macOS 11.0, *) {
-            let exts = ["mp4", "mov", "m4v", "mkv", "webm"]
+            let exts = ["mp4", "mov", "m4v"]
             panel.allowedContentTypes = exts.compactMap { UTType(filenameExtension: $0) }
         }
         guard panel.runModal() == .OK, let url = panel.urls.first else { return }
-        await transcribeFile(url)
+        await subtitle(url)
+    }
+
+    func subtitle(_ url: URL) async {
+        guard await transcribeFile(url) else { return }
         toasts?.show("Transcribing \(url.lastPathComponent). You can export subtitles when it's done.", icon: .wave)
     }
 
-    func transcribeFile(_ url: URL) async {
-        // Storage cap applies to imports too — they copy a new audio file
-        // into the library, same as a recording.
-        if storageCapReached() { return }
+    /// Import one file and transcribe it. False when it couldn't be imported.
+    @discardableResult
+    func transcribeFile(_ url: URL) async -> Bool {
+        await transcribeFiles([url])
+    }
+
+    /// Import files one after the other. What failed is told in one message at
+    /// the end: there is only one alert, and it shows the last thing reported.
+    @discardableResult
+    func transcribeFiles(_ urls: [URL]) async -> Bool {
+        var failed: [(files: [URL], reason: String)] = []
+        for (index, url) in urls.enumerated() {
+            // Storage cap applies to imports too — they copy a new audio file
+            // into the library, same as a recording.
+            if let full = storageCapMessage() {
+                failed.append((Array(urls[index...]), full))
+                break
+            }
+            do {
+                try await importFile(url)
+            } catch {
+                failed.append(([url], error.localizedDescription))
+            }
+        }
+        let files = failed.flatMap(\.files)
+        if files.count == 1 {
+            transcription.report(failed[0].reason, title: "Couldn't import \(files[0].lastPathComponent)")
+        } else if !files.isEmpty {
+            transcription.report(Self.list(failed), title: "Couldn't import \(files.count) files")
+        }
+        return files.isEmpty
+    }
+
+    private static func list(_ failed: [(files: [URL], reason: String)]) -> String {
+        let shown = 8
+        var lines = failed.prefix(shown).map { files, reason in
+            let more = files.count > shown ? " and \(files.count - shown) more" : ""
+            return files.prefix(shown).map(\.lastPathComponent).joined(separator: ", ") + more + ": " + reason
+        }
+        let left = failed.dropFirst(shown).flatMap(\.files).count
+        if left > 0 { lines.append("And \(left) more.") }
+        return lines.joined(separator: "\n")
+    }
+
+    private func importFile(_ url: URL) async throws {
         // An import is legitimately concurrent with a recording (⌘O during a
         // meeting), and `activeJob` is what backs
         // `isRecording`. Claim it only when nothing else owns it, and hand
@@ -2462,16 +2510,12 @@ final class QuickActionsController: ObservableObject {
             // the check keeps the release honest if that ever changes.
             if claimed, activeJob == .importingFile(url) { activeJob = .none }
         }
-        do {
-            let recording = try await FileTranscriber.importFile(
-                at: url,
-                into: store,
-                language: languageSettings.current
-            )
-            transcription.enqueue(recording)
-        } catch {
-            transcription.report(error.localizedDescription, title: "Couldn't import \(url.lastPathComponent)")
-        }
+        let recording = try await FileTranscriber.importFile(
+            at: url,
+            into: store,
+            language: languageSettings.current
+        )
+        transcription.enqueue(recording)
     }
 
     // MARK: - Silence watch

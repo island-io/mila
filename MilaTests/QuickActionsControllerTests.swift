@@ -554,6 +554,52 @@ final class QuickActionsControllerTests: XCTestCase {
         XCTAssertNotNil(service.lastError)
     }
 
+    /// Only the last one was told: there is one alert.
+    func test_all_files_that_could_not_be_imported_are_in_one_message() async throws {
+        let good = tempRoot.appendingPathComponent("good.wav")
+        try TestSupport.writeSineWav(at: good, durationSeconds: 0.4)
+        let empty = tempRoot.appendingPathComponent("empty.wav"), video = tempRoot.appendingPathComponent("talk.mkv")
+        try Data().write(to: empty)
+        try Data([1, 2, 3]).write(to: video)
+
+        await controller.transcribeFiles([empty, good, video])
+        XCTAssertEqual(service.lastErrorTitle, "Couldn't import 2 files")
+        XCTAssertEqual(service.lastError, """
+            empty.wav: The file is empty.
+            talk.mkv: Mila can't read this kind of file. Convert it to MP3 or MP4 and try again.
+            """)
+        XCTAssertEqual(store.recordings.map(\.title), ["good"])
+
+        await controller.transcribeFiles([empty])
+        XCTAssertEqual(service.lastErrorTitle, "Couldn't import empty.wav")
+        XCTAssertEqual(service.lastError, "The file is empty.")
+
+        // The library is full: said once for all of them.
+        let storage = RecordingStorageSettings(defaults: languageDefaults)
+        storage.limitBytes = 0
+        controller.storageSettings = storage
+        await controller.transcribeFiles([good, video])
+        XCTAssertEqual(service.lastErrorTitle, "Couldn't import 2 files")
+        XCTAssertTrue(service.lastError?.hasPrefix("good.wav, talk.mkv: Storage limit reached") == true, service.lastError ?? "")
+        await service.waitForIdle()
+    }
+
+    func test_subtitles_are_promised_only_for_a_video_that_was_imported() async throws {
+        let toasts = ToastCenter()
+        controller.toasts = toasts
+        let empty = tempRoot.appendingPathComponent("empty.mp4")
+        try Data().write(to: empty)
+        await controller.subtitle(empty)
+        XCTAssertTrue(toasts.toasts.isEmpty)
+        XCTAssertNotNil(service.lastError)
+
+        let good = tempRoot.appendingPathComponent("good.wav")
+        try TestSupport.writeSineWav(at: good, durationSeconds: 0.4)
+        await controller.subtitle(good)
+        XCTAssertEqual(toasts.toasts.map(\.text), ["Transcribing good.wav. You can export subtitles when it's done."])
+        await service.waitForIdle()
+    }
+
     /// File imports must adopt whatever language is currently selected in
     /// the toolbar dropdown — otherwise the user picks "English" but their
     /// dragged-in WAV gets routed to the Hebrew model.
