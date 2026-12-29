@@ -809,7 +809,7 @@ final class QuickActionsController: ObservableObject {
         activeJob == .none && !isStoppingRecording && !modelPreparationBlocksRecordStart
     }
 
-    /// "Join and record" on a meeting in Home. `open` runs once the recording
+    /// "Join and transcribe" on a meeting in Home. `open` runs once the recording
     /// is running: nobody joins thinking it is recorded, and the meeting's
     /// window doesn't cover the reason why it isn't.
     func joinAndRecord(open: () -> Void) async {

@@ -56,7 +56,7 @@ final class QuickActionsControllerTests: XCTestCase {
         try await super.tearDown()
     }
 
-    // MARK: - Join and record
+    // MARK: - Join and transcribe
 
     func test_a_meeting_opens_only_when_the_recording_can_start() async {
         // Quit with the library full: "Storage limit reached".

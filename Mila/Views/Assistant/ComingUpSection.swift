@@ -38,7 +38,7 @@ struct ComingUpSection: View {
                 VStack(spacing: 0) {
                     ForEach(next) { event in
                         MeetingRow(event: event, detail: event.details(withApp: true)) {
-                            Button(event.joinLink == nil ? "Record" : "Join and record") { join(event) }
+                            Button(event.joinLink == nil ? "Record" : "Join and transcribe") { join(event) }
                                 .buttonStyle(.milaNormal)
                                 .fixedSize()
                                 .disabled(!canRecord)

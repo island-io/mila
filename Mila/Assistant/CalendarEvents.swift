@@ -28,7 +28,7 @@ final class CalendarEvents: ObservableObject {
     private let connections: ToolConnections
     private let now: () -> Date
     private let calendar: Calendar
-    /// The meeting the user pressed "Join and record" for.
+    /// The meeting the user pressed "Join and transcribe" for.
     private var joined: (event: CalendarEvent, at: Date)?
     private var covered: DateInterval?
     private var fetchedAt: Date?
@@ -74,7 +74,7 @@ final class CalendarEvents: ObservableObject {
         if generation == started { current = nil }
     }
 
-    /// "Join and record": the recording that starts now is of this meeting.
+    /// "Join and transcribe": the recording that starts now is of this meeting.
     func willRecord(_ event: CalendarEvent) { joined = (event, now()) }
 
     private func joinedEvent(start: Date) -> CalendarEvent? {
