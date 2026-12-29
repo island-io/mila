@@ -21,6 +21,11 @@ final class FakeClaude: AssistantProgram {
     /// The program dies before it does anything.
     var diesAtOnce = false
     var signIn = "claude.ai"
+    /// The user's own copy is too old.
+    var isTooOld = false
+    var updateWorks = true
+    var onUpdating: ((Int?) -> Void)?
+    private(set) var updates = 0
     var onSignIn: ((FakeClaude, String) -> Void)?
     var beforeRun: (() async -> Void)?
     /// The server got the call, and Claude hasn't noted it yet.
@@ -34,7 +39,14 @@ final class FakeClaude: AssistantProgram {
     private(set) var removed: [String] = []
     private(set) var signedIn: [String] = []
 
-    func servers() async throws -> [ToolServer] { known }
+    func servers() async throws -> [ToolServer] {
+        if isTooOld { throw AssistantError.needsUpdate }
+        return known
+    }
+    func update() async {
+        updates += 1
+        if updateWorks { isTooOld = false }
+    }
     func signInMethod() async -> String { signIn }
     func signIn(to server: String) async throws { signedIn.append(server); onSignIn?(self, server) }
     func addSlack(named name: String) async throws {

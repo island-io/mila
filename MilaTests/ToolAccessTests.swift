@@ -222,6 +222,11 @@ final class ToolGateTests: XCTestCase {
         XCTAssertNil(rules["allow"], "nothing may be allowed ahead of the gate")
     }
 
+    func test_a_run_with_tools_waits_for_its_server() throws {
+        let launch = try ToolAccess.gate(gate()).launch(tool: .claude, prompt: "P", model: nil, session: .none, extraArgs: [])
+        XCTAssertEqual(launch.environment["MCP_CONNECTION_NONBLOCKING"], "0")
+    }
+
     func test_listing_the_servers_cannot_use_them() throws {
         let args = try ClaudeProgram.listArguments()
         XCTAssertEqual(args[try XCTUnwrap(args.firstIndex(of: "--tools")) + 1], "")

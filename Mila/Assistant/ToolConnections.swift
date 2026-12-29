@@ -12,9 +12,18 @@ final class ToolConnections: ObservableObject {
         case connecting(String)
         case connected(String)
         case broken(String)
+        /// The user's own Claude is too old, and Mila can update it.
+        case outdated(String)
 
         var isConnected: Bool { if case .connected = self { return true } else { return false } }
         var isConnecting: Bool { if case .connecting = self { return true } else { return false } }
+        var isOutdated: Bool { if case .outdated = self { return true } else { return false } }
+        var problem: String? {
+            switch self {
+            case .broken(let why), .outdated(let why): return why
+            case .notConnected, .connecting, .connected: return nil
+            }
+        }
     }
 
     struct Connection: Codable, Equatable {
@@ -59,6 +68,7 @@ final class ToolConnections: ObservableObject {
             connections[service] = saved
             states[service] = .connected(saved.server)
         }
+        program.onUpdating = { [weak self] in self?.showUpdate($0) }
     }
 
     private static func key(_ service: ToolService) -> String { "assistant.connection.\(service.rawValue)" }
@@ -68,11 +78,14 @@ final class ToolConnections: ObservableObject {
 
     // MARK: Connecting
 
+    /// For one that is outdated, this updates Claude first.
     func connect(_ service: ToolService) {
         guard !state(service).isConnecting else { return }
-        states[service] = .connecting("Asking \(assistantName()) to set it up")
+        let updates = state(service).isOutdated
+        states[service] = .connecting(updates ? "Updating \(assistantName())" : asking)
         work[service] = Task {
             do {
+                if updates { await program.update() }
                 let made = try await makeConnection(service)
                 try Task.checkCancellation()
                 save(made, for: service)
@@ -80,9 +93,22 @@ final class ToolConnections: ObservableObject {
                 onChange?(service, true)
             } catch {
                 guard !Task.isCancelled else { return }
-                states[service] = .broken(message(for: error, service))
+                if updates, error as? AssistantError == .needsUpdate {
+                    states[service] = .outdated("Mila couldn't update \(assistantName()). Open Terminal and run “claude update”, or “brew upgrade claude-code” if you installed it with Homebrew. Then try again.")
+                } else {
+                    states[service] = problem(error, service)
+                }
             }
             work[service] = nil
+        }
+    }
+
+    private var asking: String { "Asking \(assistantName()) to set it up" }
+
+    private func showUpdate(_ percent: Int?) {
+        let text = "Updating \(assistantName())" + (percent.map { ", \($0)%" } ?? "")
+        for (service, state) in states where state.isConnecting && state != .connecting(text) {
+            states[service] = .connecting(text)
         }
     }
 
@@ -106,7 +132,7 @@ final class ToolConnections: ObservableObject {
     func report(_ error: Error, for service: ToolService) {
         guard isConnected(service) else { return }
         switch error as? AssistantError {
-        case .needsSignIn, .noServer, .needsUpdate, .unreadable: states[service] = .broken(message(for: error, service))
+        case .needsSignIn, .noServer, .needsUpdate, .unreadable: states[service] = problem(error, service)
         default: break
         }
     }
@@ -120,7 +146,11 @@ final class ToolConnections: ObservableObject {
     private func makeConnection(_ service: ToolService) async throws -> Connection {
         guard program.isSupported else { throw AssistantError.notSupported }
         var known = try await program.servers()
+        try Task.checkCancellation()
+        // An update may have changed it.
+        if state(service) != .connecting(asking) { states[service] = .connecting(asking) }
         if usable(service, in: known) == nil {
+            guard !known.contains(where: { service.mayBe($0) && $0.isStarting }) else { throw AssistantError.stillStarting }
             try await askUser(service, known: known)
             known = try await waitUntilUsable(service)
         }
@@ -178,6 +208,11 @@ final class ToolConnections: ObservableObject {
         defaults.set(connection.flatMap { try? JSONEncoder().encode($0) }, forKey: Self.key(service))
     }
 
+    private func problem(_ error: Error, _ service: ToolService) -> State {
+        let text = message(for: error, service)
+        return error as? AssistantError == .needsUpdate ? .outdated(text) : .broken(text)
+    }
+
     private func message(for error: Error, _ service: ToolService) -> String {
         let ai = assistantName()
         if error is NeedsClaudeAccount {
@@ -186,7 +221,9 @@ final class ToolConnections: ObservableObject {
         switch error as? AssistantError {
         case .notSupported: return LLMTool.noToolsNote
         case .notInstalled: return "Mila can't find \(ai) on this Mac."
-        case .needsUpdate: return "This needs a newer \(ai). Update it, then try again."
+        case .needsUpdate: return "The \(ai) on this Mac is too old for this. Mila can update it for you."
+        case .updateFailed(let why): return "Mila couldn't update its copy of \(ai). \(why)"
+        case .stillStarting: return "\(service.title) is taking long to start in \(ai). Try again in a minute."
         case .needsSignIn: return "\(service.title) wants you to sign in again."
         case .noServer:
             return service == .slack

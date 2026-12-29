@@ -60,18 +60,14 @@ struct ComingUpSection: View {
                 ProgressView().controlSize(.small).padding(.trailing, 6)
                 Button("Cancel") { connections.cancelConnecting(.calendar) }.buttonStyle(.milaPlain)
             } else {
-                Button("Connect") { connections.connect(.calendar) }
-                    .buttonStyle(.milaNormal)
-                    .accessibilityLabel(Text("Connect Google Calendar"))
+                ConnectButton(service: .calendar)
                     .accessibilityIdentifier("home.connectCalendar")
             }
         }
     }
 
     private func offerDetail(_ state: ToolConnections.State) -> String {
-        switch state {
-        case .connecting(let message), .broken(let message): return message
-        default: return "Connect your calendar and Mila knows who is in each one."
-        }
+        if case .connecting(let message) = state { return message }
+        return state.problem ?? "Connect your calendar and Mila knows who is in each one."
     }
 }

@@ -605,7 +605,8 @@ struct MilaApp: App {
         #endif
         // The calendar, Slack and Gmail through the user's own Claude.
         let afterMeeting = AfterMeetingSettings()
-        let connections = ToolConnections(program: ClaudeProgram(settings: llm),
+        let claudeProgram = ClaudeProgram(settings: llm)
+        let connections = ToolConnections(program: claudeProgram,
                                           assistantName: { llm.tool.assistantName },
                                           openURL: { NSWorkspace.shared.open($0) })
         let calendarEvents = CalendarEvents(connections: connections)
@@ -679,6 +680,7 @@ struct MilaApp: App {
         let claudeSetup = ClaudeSetupSettings(openURL: { url in
             NSWorkspace.shared.open(url)
         })
+        claudeProgram.updateMilasCopy = { [weak claudeSetup] in try await claudeSetup?.update(progress: $0) }
         let obsidian = ObsidianExporter(settings: obsidianSettings)
         summarizer.onSummaryFinished = { [weak organizer, weak nameSuggester] rec in
             // A no-op unless a fresh completion marked this recording (never

@@ -172,6 +172,7 @@ final class CalendarEvents: ObservableObject {
     private static func kind(of error: Error) -> String {
         guard let error = error as? AssistantError else { return String(describing: type(of: error)) }
         if case .refused = error { return "refused" }
+        if case .updateFailed = error { return "updateFailed" }
         return "\(error)"
     }
 

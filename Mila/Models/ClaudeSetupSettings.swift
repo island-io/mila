@@ -248,10 +248,11 @@ final class ClaudeSetupSettings: ObservableObject {
 
     /// Re-download the binary, keeping any existing credential.
     ///
-    /// The v1 update story: there is no background updater and no version
-    /// check against the release feed, because the failure this has to cover is
-    /// "my CLI stopped working", not "my CLI is 3 days old". A user who sees a
-    /// failure presses this and gets the current release.
+    /// There is no background updater and no version check against the release
+    /// feed, because the failure this has to cover is "my CLI stopped working",
+    /// not "my CLI is 3 days old". A user who sees a failure presses this and
+    /// gets the current release. A copy too old for the calendar, Slack or
+    /// Gmail is updated without asking: see `update(progress:)`.
     func reinstall() {
         guard !state.isBusy else { return }
         let previous = installTask
@@ -265,6 +266,22 @@ final class ClaudeSetupSettings: ObservableObject {
             await previous?.value
             _ = await self?.performInstall(generation: generation)
         }
+    }
+
+    struct UpdateFailed: LocalizedError {
+        let errorDescription: String?
+    }
+
+    /// Reinstalls and waits for it. Joins one that is already running.
+    /// `progress` gets the percentage, or nil before the download starts.
+    func update(progress: @escaping (Int?) -> Void) async throws {
+        let watching = $state.sink {
+            if case .installing(let part) = $0 { progress(part >= 0 ? Int(part * 100) : nil) }
+        }
+        defer { watching.cancel() }
+        reinstall()
+        await installTask?.value
+        if case .failed(let why) = state { throw UpdateFailed(errorDescription: why) }
     }
 
     private func performInstall(generation: Int) async -> Bool {

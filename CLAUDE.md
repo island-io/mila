@@ -109,6 +109,7 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 - `AfterMeetingRunner` decides what happened from the gate's files, not from what the AI says. A call that started but was not confirmed becomes `maybe` and is never repeated unless the user asks. `sending` is saved with `persistNow` before anything leaves the Mac. Deleting the recording closes the gate and ends the program if no call has started; `RecordingStore.restored` (undo) sends it after all.
 - `Recording.afterMeeting` is written only by `RecordingStore.setAfterMeeting`; `update` keeps the live value, so a stale copy can't undo a send. Replacing a recording from a `.milashare` keeps what was done and drops what was waiting; a split leaves it all on the first part. It is not in `StoredRecording` or a `.milashare` (allowlisted in both tests).
 - Connecting an AI edits nothing that is in use until the new one answered (`AIConnector.connect`, `ModelEndpoint` as the draft). Changing `LLMSettings.tool` clears the program path, extra options and model, which belong to the old program.
+- A Claude older than `ToolGate.oldestClaude` can't do this. Mila's own copy (`ClaudeManagedInstall`) is updated without asking, inside `ClaudeProgram.servers()`; the user's own only when they press "Update Claude". Every run that uses servers needs `ToolGate.waitForServers`, or a slow one is reported as "pending" with no tools.
 - "Something else" may use only tools the user ticked, and `CustomTools` never offers ones that write to people.
 
 ### Tests

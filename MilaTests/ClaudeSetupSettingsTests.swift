@@ -78,6 +78,25 @@ final class ClaudeSetupSettingsTests: XCTestCase {
                             systemCLILookup: { systemCLI })
     }
 
+    // MARK: - Update
+
+    private struct NoInternet: ClaudeBinaryDownloading {
+        func data(from url: URL) async throws -> Data { throw URLError(.notConnectedToInternet) }
+        func downloadFile(from url: URL, to destination: URL, progress: @escaping (Double) -> Void) async throws {}
+    }
+
+    func test_an_update_that_fails_says_so_and_keeps_the_old_copy() async throws {
+        try installFakeBinary()
+        let settings = ClaudeSetupSettings(defaults: defaults, tokenStore: InMemoryTokenStore(),
+                                           installer: ClaudeBinaryInstaller(downloader: NoInternet(), appSupportRoot: root),
+                                           appSupportRoot: root, systemCLILookup: { nil })
+        do {
+            try await settings.update { _ in }
+            XCTFail("there was no internet")
+        } catch { XCTAssertFalse((error as? LocalizedError)?.errorDescription?.isEmpty ?? true) }
+        XCTAssertTrue(settings.isInstalled)
+    }
+
     // MARK: - Status
 
     func test_status_is_not_set_up_with_no_binary() {

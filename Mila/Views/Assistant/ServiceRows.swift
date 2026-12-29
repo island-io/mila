@@ -56,7 +56,7 @@ struct ServiceRow<Connected: View>: View {
         let state = connections.state(service)
         VStack(alignment: .leading, spacing: 0) {
             SettingsRow(icon: service.icon, title: service.title, detail: detail(state),
-                        showsLine: showsLine && problem(state) == nil) {
+                        showsLine: showsLine && state.problem == nil) {
                 switch state {
                 case .connected:
                     connected
@@ -65,13 +65,11 @@ struct ServiceRow<Connected: View>: View {
                         ProgressView().controlSize(.small)
                         Button("Cancel") { connections.cancelConnecting(service) }.buttonStyle(.milaPlain)
                     }
-                case .notConnected, .broken:
-                    Button("Connect") { connections.connect(service) }
-                        .buttonStyle(isPrimary ? .milaPrimary : .milaNormal)
-                        .accessibilityLabel(Text("Connect \(service.title)"))
+                case .notConnected, .broken, .outdated:
+                    ConnectButton(service: service, isPrimary: isPrimary)
                 }
             }
-            if let problem = problem(state) { SettingsWarning(problem) }
+            if let problem = state.problem { SettingsWarning(problem) }
         }
         .accessibilityIdentifier("assistant.\(service.rawValue)")
     }
@@ -80,10 +78,22 @@ struct ServiceRow<Connected: View>: View {
         if case .connecting(let message) = state { return message }
         return service.purpose
     }
+}
 
-    private func problem(_ state: ToolConnections.State) -> String? {
-        if case .broken(let why) = state { return why }
-        return nil
+/// "Connect", or "Update Claude" when that has to come first.
+struct ConnectButton: View {
+    let service: ToolService
+    var isPrimary = false
+
+    @EnvironmentObject private var connections: ToolConnections
+    @EnvironmentObject private var llm: LLMSettings
+
+    var body: some View {
+        let updates = connections.state(service).isOutdated
+        Button(updates ? "Update \(llm.tool.assistantName)" : "Connect") { connections.connect(service) }
+            .buttonStyle(isPrimary ? .milaPrimary : .milaNormal)
+            .accessibilityLabel(Text(updates ? "Update \(llm.tool.assistantName) and connect \(service.title)"
+                                             : "Connect \(service.title)"))
     }
 }
 

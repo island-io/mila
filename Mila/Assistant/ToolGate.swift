@@ -30,6 +30,10 @@ struct ToolGate: Equatable, Sendable {
     /// The first version that was tested to obey all of the above.
     static let oldestClaude = "2.1.270"
 
+    /// Claude normally doesn't wait for a server that is slow to start, and
+    /// then acts as if it had no tools. This makes it wait, up to 15 seconds.
+    static let waitForServers = ["MCP_CONNECTION_NONBLOCKING": "0", "MCP_CONNECT_TIMEOUT_MS": "15000"]
+
     /// Goes ahead of anything the user allows in their own settings. Without
     /// a hook to say yes, asking means no.
     static let askAboutEverything = ["mcp__*"]

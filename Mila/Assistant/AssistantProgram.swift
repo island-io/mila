@@ -7,8 +7,13 @@ protocol AssistantProgram: AnyObject {
     /// The program can be limited to single tools. See `LLMTool.canUseTools`.
     var isSupported: Bool { get }
     /// Every server the program knows, with its tools. Asks no AI, so it is
-    /// free and quick.
+    /// free and quick. Mila's own copy is updated first when it is too old.
     func servers() async throws -> [ToolServer]
+    /// Mila's own copy is being updated. The number is the percentage.
+    var onUpdating: ((Int?) -> Void)? { get set }
+    /// Updates the program because the user asked for it. Whether it helped
+    /// shows in the next `servers()`.
+    func update() async
     /// Runs the program behind a prepared gate.
     func run(_ gate: ToolGate, prompt: String) async throws -> ToolReply
     /// "claude.ai", "oauth_token" and so on.
@@ -21,6 +26,10 @@ protocol AssistantProgram: AnyObject {
 
 enum AssistantError: Error, Equatable {
     case notSupported, needsUpdate, notInstalled
+    /// Mila couldn't update its own copy. The text says why.
+    case updateFailed(String)
+    /// The server is there but wasn't ready in time.
+    case stillStarting
     /// The server is gone, or doesn't have the tool.
     case noServer
     case needsSignIn
@@ -37,6 +46,7 @@ extension AssistantProgram {
         let known = try await servers()
         guard let found = known.first(where: { $0.name == server }) else { throw AssistantError.noServer }
         guard !found.needsSignIn else { throw AssistantError.needsSignIn }
+        guard !found.isStarting else { throw AssistantError.stillStarting }
         guard found.tools.contains(tool) else { throw AssistantError.noServer }
         let gate = ToolGate(folder: FileManager.default.temporaryDirectory
                                 .appendingPathComponent("mila-read-\(UUID().uuidString)", isDirectory: true),
@@ -59,14 +69,47 @@ final class ClaudeProgram: AssistantProgram {
     private static let model = "haiku"
 
     private let settings: LLMSettings
+    private let managedBinary: URL
 
-    init(settings: LLMSettings) { self.settings = settings }
+    var onUpdating: ((Int?) -> Void)?
+    /// Downloads the newest version over the copy Mila installed.
+    var updateMilasCopy: ((@escaping (Int?) -> Void) async throws -> Void)?
+
+    init(settings: LLMSettings, managedBinary: URL = ClaudeManagedInstall.binaryURL()) {
+        self.settings = settings
+        self.managedBinary = managedBinary
+    }
 
     var isSupported: Bool { settings.isConfigured && settings.tool.canUseTools }
 
+    func servers() async throws -> [ToolServer] {
+        do {
+            return try await list()
+        } catch AssistantError.needsUpdate {
+            // The user never sees this copy and can't update it, so Mila does.
+            guard try isMilasCopy(), let updateMilasCopy else { throw AssistantError.needsUpdate }
+            do {
+                try await updateMilasCopy { [weak self] in self?.onUpdating?($0) }
+            } catch {
+                throw AssistantError.updateFailed((error as? LocalizedError)?.errorDescription ?? "")
+            }
+            return try await list()
+        }
+    }
+
+    func update() async {
+        // `servers()` updates Mila's own copy by itself.
+        guard (try? isMilasCopy()) == false else { return }
+        _ = try? await claude(["update"], timeout: 600)
+    }
+
+    private func isMilasCopy() throws -> Bool {
+        try findProgram().standardizedFileURL.path == managedBinary.standardizedFileURL.path
+    }
+
     /// Starts Claude and stops it before the question reaches the AI: the
     /// list of servers and tools is printed first.
-    func servers() async throws -> [ToolServer] {
+    private func list() async throws -> [ToolServer] {
         let output = try await claude(try Self.listArguments(), timeout: 60)
         let reply = ToolReply(output)
         guard !reply.version.isEmpty else { throw AssistantError.noAnswer }
@@ -128,16 +171,20 @@ final class ClaudeProgram: AssistantProgram {
     /// The output is never logged: it can name servers and accounts.
     private func claude(_ arguments: [String], timeout: TimeInterval) async throws -> String {
         guard isSupported else { throw AssistantError.notSupported }
-        let program: URL
+        let program = try findProgram()
+        let environment = LLMRunner.childEnvironment(for: program).merging(ToolGate.waitForServers) { $1 }
+        let result = try await SubprocessRunner.run(executable: program, arguments: arguments,
+                                                    environment: environment, timeout: timeout)
+        guard !result.timedOut, result.exitCode == 0 else { throw AssistantError.noAnswer }
+        return String(decoding: result.stdout, as: UTF8.self)
+    }
+
+    private func findProgram() throws -> URL {
         do {
-            program = try LLMRunner.resolveExecutable(tool: .claude, override: settings.executablePath)
+            return try LLMRunner.resolveExecutable(tool: .claude, override: settings.executablePath,
+                                                   managedBinary: managedBinary)
         } catch {
             throw AssistantError.notInstalled
         }
-        let result = try await SubprocessRunner.run(executable: program, arguments: arguments,
-                                                    environment: LLMRunner.childEnvironment(for: program),
-                                                    timeout: timeout)
-        guard !result.timedOut, result.exitCode == 0 else { throw AssistantError.noAnswer }
-        return String(decoding: result.stdout, as: UTF8.self)
     }
 }

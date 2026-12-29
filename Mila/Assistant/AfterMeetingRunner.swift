@@ -296,6 +296,7 @@ final class AfterMeetingRunner: ObservableObject {
         let known = try await connections.program.servers()
         guard let server = known.first(where: { $0.name == connection.server }) else { throw AssistantError.noServer }
         guard !server.needsSignIn else { throw AssistantError.needsSignIn }
+        guard !server.isStarting else { throw AssistantError.stillStarting }
         guard server.tools.contains(connection.tools.work) else { throw AssistantError.noServer }
         return Plan(servers: [server.name],
                     otherServers: known.map(\.name).filter { $0 != server.name },
@@ -398,7 +399,7 @@ final class AfterMeetingRunner: ObservableObject {
         switch error as? AssistantError {
         case .noServer, .needsSignIn: return "\(what) isn't connected anymore. Connect it again in Settings."
         case .notSupported, .notInstalled: return "Not \(kind == .custom ? "done" : "sent"). This needs Claude, and it isn't connected."
-        case .needsUpdate: return "Not \(kind == .custom ? "done" : "sent"). This needs a newer Claude."
+        case .needsUpdate: return "Not \(kind == .custom ? "done" : "sent"). Your Claude is too old for this. Update it in Settings → After meetings."
         default: return kind == .custom ? "Claude didn't do your own step." : "Not sent. Claude didn't answer."
         }
     }

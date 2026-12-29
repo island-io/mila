@@ -59,6 +59,7 @@ struct ToolServer: Equatable, Sendable, Identifiable {
 
     var id: String { name }
     var isConnected: Bool { status == "connected" }
+    var isStarting: Bool { status == "pending" }
     var needsSignIn: Bool { status.lowercased().contains("auth") }
 
     /// "claude.ai Notion" → "Notion", "my-jira" → "My jira".

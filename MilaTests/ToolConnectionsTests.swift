@@ -114,6 +114,66 @@ final class ToolConnectionsTests: XCTestCase {
         XCTAssertThrowsError(try ToolService.slack.account(from: "Status: my User ID: U0AAAAAAA is cool"))
     }
 
+    func test_an_old_claude_is_updated_with_one_click() async {
+        let claude = FakeClaude()
+        claude.isTooOld = true
+        let connections = make(claude)
+        await connect(.calendar, connections)
+        XCTAssertTrue(connections.state(.calendar).isOutdated)
+        XCTAssertEqual(claude.updates, 0, "the user's own copy is only updated when they ask")
+        connections.connect(.calendar)
+        XCTAssertEqual(connections.state(.calendar), .connecting("Updating Claude"))
+        await until { !connections.state(.calendar).isConnecting }
+        XCTAssertEqual(claude.updates, 1)
+        XCTAssertEqual(connections.state(.calendar), .connected("google-calendar"))
+    }
+
+    func test_an_update_that_did_not_help_says_what_to_do() async throws {
+        let claude = FakeClaude()
+        claude.isTooOld = true
+        claude.updateWorks = false
+        let connections = make(claude)
+        await connect(.calendar, connections)
+        await connect(.calendar, connections)
+        XCTAssertTrue(connections.state(.calendar).isOutdated)
+        XCTAssertTrue(try XCTUnwrap(connections.state(.calendar).problem).contains("claude update"))
+    }
+
+    func test_shows_how_far_an_update_is() async {
+        let claude = FakeClaude()
+        let connections = make(claude)
+        connections.connect(.calendar)
+        claude.onUpdating?(43)
+        XCTAssertEqual(connections.state(.calendar), .connecting("Updating Claude, 43%"))
+        XCTAssertEqual(connections.state(.slack), .notConnected)
+        await until { !connections.state(.calendar).isConnecting }
+        claude.onUpdating?(50)
+        XCTAssertTrue(connections.isConnected(.calendar))
+    }
+
+    func test_a_slow_calendar_is_not_taken_for_a_missing_one() async throws {
+        let claude = FakeClaude()
+        claude.known = [ToolServer(name: "google-calendar", status: "pending", tools: [])]
+        claude.signIn = "oauth_token"
+        let connections = make(claude)
+        await connect(.calendar, connections)
+        let problem = try XCTUnwrap(connections.state(.calendar).problem)
+        XCTAssertFalse(problem.contains("Claude account"), problem)
+        XCTAssertTrue(problem.contains("Try again"), problem)
+    }
+
+    func test_a_slow_start_does_not_end_a_connection() async {
+        let claude = FakeClaude()
+        let connections = make(claude)
+        await connect(.calendar, connections)
+        claude.known = [ToolServer(name: "google-calendar", status: "pending", tools: [])]
+        do {
+            _ = try await claude.read("mcp__google-calendar__list-events", on: "google-calendar", input: [:])
+            XCTFail("it isn't ready")
+        } catch { connections.report(error, for: .calendar) }
+        XCTAssertTrue(connections.isConnected(.calendar))
+    }
+
     func test_cancel_goes_back() async {
         let claude = FakeClaude()
         claude.known = []
