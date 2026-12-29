@@ -211,6 +211,7 @@ final class VisualsController: ObservableObject {
             me.start(.changing(heard: words)) { [weak me] run in await me?.change(words, run: run) }
         }
         let prompt = VisualsPrompt.change(current: version.slides, showing: slide?.id, changes: version.changes, request: words)
+        let heard = lines().map(\.start).max()
         await answer(run, prompt: prompt, transcript: recentTranscript(), retry: retry) { me, answer in
             if answer.isUndo { return me.undo(from: base) }
             let slides = SlideMerge.merge(answer, into: version.slides, mode: .change)
@@ -219,7 +220,7 @@ final class VisualsController: ObservableObject {
                 return me.fail("Nothing changed for “\(words)”. Try saying it another way.") { $0.startTalking() }
             }
             me.apply(.init(slides: slides, note: answer.note.isEmpty ? "Changed the drawing" : answer.note,
-                           coveredUntil: version.coveredUntil, changes: version.changes + [words]),
+                           coveredUntil: version.coveredUntil, heardUntil: heard, changes: version.changes + [words]),
                      from: base, diff: diff)
         }
     }

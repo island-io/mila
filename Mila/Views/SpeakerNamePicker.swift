@@ -169,8 +169,7 @@ struct SpeakerNamePicker: View {
             .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
             .contentShape(Rectangle())
         }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
+        .milaMenu(.plain)
         .menuIndicator(.hidden)
         .padding(.horizontal, 6)
     }

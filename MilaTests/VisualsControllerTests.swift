@@ -85,6 +85,21 @@ final class VisualsControllerTests: XCTestCase {
         XCTAssertNil(visuals.finish())
     }
 
+    /// A spoken change is made from the newest lines too, which the drawing
+    /// before it didn't have.
+    func test_a_line_a_spoken_change_was_made_from_takes_that_version_with_it() async {
+        let visuals = make()
+        ai.answers = [answer("500"), answer("700")]
+        visuals.draw(); await visuals.settle()
+        lines.append(.init(start: 65, speaker: nil, text: "Make it 700"))
+        await say("Add what they just said", to: visuals)
+        XCTAssertEqual(limit(visuals), "Over 700?")
+        XCTAssertEqual(visuals.newLineCount(in: lines.map(\.start)), 1, "still to be drawn")
+
+        visuals.linesRemoved(from: 65)
+        XCTAssertEqual(limit(visuals), "Over 500?")
+    }
+
     func test_a_drawing_under_way_starts_again_without_the_deleted_line() async {
         let visuals = make()
         lines.append(.init(start: 65, speaker: nil, text: "My salary"))

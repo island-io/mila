@@ -786,8 +786,7 @@ private struct InputDevicePickerToolbarItem: View {
         } label: {
             MenuLabel(icon: .mic, text: displayName)
         }
-        .menuStyle(.button)
-        .buttonStyle(.milaPlain)
+        .milaMenu(.milaPlain)
         .fixedSize()
         .help("Microphone used for new recordings and dictation")
         .onAppear(perform: refresh)
@@ -1057,8 +1056,7 @@ private struct QueueRow: View {
             } label: {
                 MilaIcon.more.menuLabel(size: 18)
             }
-            .menuStyle(.button)
-            .buttonStyle(.milaIcon)
+            .milaMenu(.milaIcon)
             .menuIndicator(.hidden)
             .fixedSize()
             .accessibilityLabel(Text("More"))

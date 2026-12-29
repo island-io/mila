@@ -869,8 +869,7 @@ struct MeetingPromptView: View {
         } label: {
             MilaIcon.more.menuLabel(size: 16)
         }
-        .menuStyle(.button)
-        .buttonStyle(.milaIcon)
+        .milaMenu(.milaIcon)
         .menuIndicator(.hidden)
         .fixedSize()
         .padding(.top, -6)

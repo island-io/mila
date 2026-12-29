@@ -245,8 +245,7 @@ struct SettingsMenu<Items: View>: View {
                 MilaIcon.chevronDown.view(size: 13)
             }
         }
-        .menuStyle(.button)
-        .buttonStyle(SettingsMenuButtonStyle())
+        .milaMenu(SettingsMenuButtonStyle())
         .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel(Text(label))

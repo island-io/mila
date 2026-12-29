@@ -304,8 +304,7 @@ struct RecordingDetailView: View {
         } label: {
             MilaIcon.more.menuLabel(size: 18)
         }
-        .menuStyle(.button)
-        .buttonStyle(.milaIcon)
+        .milaMenu(.milaIcon)
         .menuIndicator(.hidden)
         .fixedSize()
         .help("More")
@@ -1235,8 +1234,7 @@ struct RecordingDetailView: View {
                 .frame(width: 44, height: Theme.Height.button)
                 .contentShape(Rectangle())
         }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
+        .milaMenu(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .help("Playback speed")

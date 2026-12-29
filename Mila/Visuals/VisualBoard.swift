@@ -62,6 +62,10 @@ struct VisualBoard: Codable, Hashable {
         var note: String
         /// Start of the last transcript line this drawing covers, in seconds.
         var coveredUntil: Double?
+        /// Start of the last line the AI saw for a spoken change, which can be
+        /// newer than what is drawn. Not saved: deleting a line of a saved
+        /// recording drops every drawing.
+        var heardUntil: Double?
         /// Every spoken change that is part of this drawing, oldest first.
         /// The next drawing is told about all of them.
         var changes: [String] = []
@@ -106,7 +110,7 @@ struct VisualBoard: Codable, Hashable {
     mutating func forgetDrawings(covering start: Double?) {
         versions.removeAll { version in
             guard let start, let covered = version.coveredUntil else { return true }
-            return covered >= start
+            return max(covered, version.heardUntil ?? covered) >= start
         }
     }
 

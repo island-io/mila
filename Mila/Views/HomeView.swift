@@ -242,8 +242,7 @@ struct RecordingLanguageMenu: View {
         } label: {
             MenuLabel(icon: .language, text: languageSettings.current.displayName)
         }
-        .menuStyle(.button)
-        .buttonStyle(.milaPlain)
+        .milaMenu(.milaPlain)
         .fixedSize()
         .disabled(languageSettings.isManaged(.recordingLanguage))
         .help(languageSettings.recordingLanguageHelp)
@@ -296,8 +295,7 @@ private struct RecordingSourceMenu: View {
         } label: {
             MenuLabel(icon: .mic, text: source.wrappedValue?.rawValue ?? "Choose what to record")
         }
-        .menuStyle(.button)
-        .buttonStyle(.milaPlain)
+        .milaMenu(.milaPlain)
         .fixedSize()
         .help("App audio is everything playing on this Mac, such as the other people in a meeting.")
         .accessibilityIdentifier("home.record.source.menu")

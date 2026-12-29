@@ -97,8 +97,7 @@ struct RecordingFolderMenu: View {
         } label: {
             FolderChip(name: currentFolder ?? "No folder", opensMenu: true)
         }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
+        .milaMenu(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .help("Choose the folder this recording is filed under")
