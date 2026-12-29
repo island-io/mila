@@ -100,6 +100,7 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 ### The main window's width
 
 - The window goes down to 620 points without the sidebar and 840 with it (`MainWindowSize`). Look at a new page or card at both.
+- It is a `Window`, not a `WindowGroup`: a group opens another window for every file opened from Finder, with the same dialog in each. Closing it only hides it, so what shows a dialog there calls `restoreMainWindow()`.
 - macOS never shrinks a toolbar item: what doesn't fit goes behind ">>", Stop included. A toolbar item that is new or gets wider must be counted in `ToolbarRoom`, where names get shorter and buttons lose their text first.
 
 ### Languages

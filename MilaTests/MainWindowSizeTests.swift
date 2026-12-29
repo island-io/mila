@@ -22,6 +22,27 @@ final class MainWindowSizeTests: XCTestCase {
         XCTAssertEqual(minimum(.automatic, hidden: true), 620)
     }
 
+    /// The window has another name since it is the only one.
+    func test_theSizeFromAnOlderMila_isKept_once() throws {
+        let suite = "MainWindowSizeTests"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        MainWindowSize.keepSavedSize(in: defaults)
+        XCTAssertNil(defaults.string(forKey: "NSWindow Frame main"))
+
+        defaults.set("10 20 900 700 0 0 1512 900 ", forKey: "NSWindow Frame main-AppWindow-1")
+        defaults.set(["0, 0, 240, 700"], forKey: "NSSplitView Subview Frames main-AppWindow-1, SidebarNavigationSplitView")
+        MainWindowSize.keepSavedSize(in: defaults)
+        XCTAssertEqual(defaults.string(forKey: "NSWindow Frame main"), "10 20 900 700 0 0 1512 900 ")
+        XCTAssertEqual(defaults.stringArray(forKey: "NSSplitView Subview Frames main, SidebarNavigationSplitView"),
+                       ["0, 0, 240, 700"])
+
+        defaults.set("newer", forKey: "NSWindow Frame main")
+        MainWindowSize.keepSavedSize(in: defaults)
+        XCTAssertEqual(defaults.string(forKey: "NSWindow Frame main"), "newer")
+    }
+
     private final class Sidebar: ObservableObject { @Published var isShown = true }
     private struct Page: View {
         @ObservedObject var sidebar: Sidebar

@@ -416,6 +416,7 @@ struct MilaApp: App {
         // Read before anything below writes its first setting.
         let ranBefore = UserDefaults.standard
             .persistentDomain(forName: Bundle.main.bundleIdentifier ?? "")?.isEmpty == false
+        MainWindowSize.keepSavedSize(in: .standard)
         let store = RecordingStore()
         let storage = RecordingStorageSettings()
         if let custom = storage.customDirectory {
@@ -1129,7 +1130,9 @@ struct MilaApp: App {
         // this body when it publishes, and each evaluation re-diffs every
         // scene below — see `AppSceneChurnProbe` for why that is counted.
         let _ = AppSceneChurnProbe.noteBodyEvaluation()
-        WindowGroup("Mila", id: "main") {
+        // One window, not a `WindowGroup`: a group opens another window for
+        // every file opened from Finder, and its dialog shows in all of them.
+        Window("Mila", id: "main") {
             ContentView()
                 .environmentObject(store)
                 .environmentObject(storageSettings)
@@ -1464,7 +1467,7 @@ struct MilaApp: App {
     }
 
     /// Start watching for meetings, as far as the user's settings allow.
-    /// Called from the main `WindowGroup`
+    /// Called from the main window's
     /// `.task` so the work is tied to the app's lifetime rather than
     /// to any single view.
     private func startMeetingDetectionIfNeeded() {
@@ -2678,6 +2681,8 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         guard !configURLs.isEmpty || !shareURLs.isEmpty else { return }
         Task { @MainActor in
             self.route(configURLs: configURLs, shareURLs: shareURLs)
+            // The dialog is in the main window, which can be closed.
+            self.menuBarWindow.restoreMainWindow()
         }
     }
 

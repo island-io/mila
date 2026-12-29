@@ -18,6 +18,19 @@ enum MainWindowSize {
         guard before.maxX <= screen.maxX, window.maxX > screen.maxX else { return nil }
         return max(screen.minX, screen.maxX - window.width)
     }
+
+    /// The main window was a `WindowGroup` until 2.1, and macOS saved its size
+    /// and the sidebar's width under that name.
+    static func keepSavedSize(in defaults: UserDefaults) {
+        for (old, new) in [
+            ("NSWindow Frame main-AppWindow-1", "NSWindow Frame main"),
+            ("NSSplitView Subview Frames main-AppWindow-1, SidebarNavigationSplitView",
+             "NSSplitView Subview Frames main, SidebarNavigationSplitView")
+        ] where defaults.object(forKey: new) == nil {
+            guard let saved = defaults.object(forKey: old) else { continue }
+            defaults.set(saved, forKey: new)
+        }
+    }
 }
 
 extension View {
