@@ -387,10 +387,10 @@ final class TranscriptionService: ObservableObject {
             .sink { [weak self] ids in self?.cancelRuns(forDeleting: ids) }
             .store(in: &cancellables)
         store.trashed
-            .sink { [weak self] ids in ids.forEach { self?.stopForTrash($0) } }
+            .sink { [weak self] ids in self?.stopForTrash(ids) }
             .store(in: &cancellables)
         store.restored
-            .sink { [weak self] ids in ids.forEach { self?.goOnAfterTrash($0) } }
+            .sink { [weak self] ids in self?.goOnAfterTrash(ids) }
             .store(in: &cancellables)
     }
 
@@ -1656,47 +1656,64 @@ final class TranscriptionService: ObservableObject {
     ///    UI only offers Stop while `isQueuedOrActive` is true.
     @discardableResult
     func deferTranscription(of recordingID: UUID) -> Bool {
-        if queue.contains(where: { $0.id == recordingID }) {
-            // Never started: dropping it from the queue is the whole stop.
-            queue.removeAll { $0.id == recordingID }
-            retranscriptionIDs.remove(recordingID)
+        guard !stopRuns(of: [recordingID]).isEmpty else { return false }
+        store.markTranscriptionDeferred(recordingID)
+        return true
+    }
+
+    /// Returns the ones that were in line or running.
+    private func stopRuns(of ids: [UUID]) -> [UUID] {
+        let wanted = Set(ids)
+        // Never started: dropping it from the queue is the whole stop.
+        var stopped = Set(queue.map(\.id)).intersection(wanted)
+        if !stopped.isEmpty {
+            queue.removeAll { stopped.contains($0.id) }
+            retranscriptionIDs.subtract(stopped)
             publishPending()
-        } else if processingID == recordingID {
+        }
+        if let id = processingID, wanted.contains(id), !stopped.contains(id) {
             // Mid-pass. whisper polls the flag through its abort callback and
             // the diarization step polls it through `withPolledCancellation`;
             // `process` then unwinds without writing a status, and `run()`
             // clears the flag once it has.
-            cancellation.insert(recordingID)
-            stoppingRecordingID = recordingID
-        } else {
-            return false
+            cancellation.insert(id)
+            stoppingRecordingID = id
+            stopped.insert(id)
         }
-        serviceLog.log("deferred \(recordingID.uuidString.prefix(8), privacy: .public) — stopped by the user to transcribe later")
-        store.markTranscriptionDeferred(recordingID)
-        return true
+        for id in stopped {
+            serviceLog.log("deferred \(id.uuidString.prefix(8), privacy: .public) — stopped by the user to transcribe later")
+        }
+        return Array(stopped)
     }
 
     /// Moving a recording to the trash stops its transcription as "Later"
     /// does, so nothing is worked on that the user threw away and the
     /// recording is usable when it is restored.
-    private func stopForTrash(_ id: UUID) {
-        guard deferTranscription(of: id) else { return }
-        noteStoppedForTrash(id)
+    private func stopForTrash(_ ids: [UUID]) {
+        let stopped = stopRuns(of: ids)
+        noteStoppedForTrash(store.markTranscriptionsDeferred(stopped, savesNow: false))
     }
 
-    private func noteStoppedForTrash(_ id: UUID) {
+    /// `settled` are the rows the trash settled. One the user had put off is
+    /// not among them, even while its run is still stopping.
+    private func noteStoppedForTrash(_ settled: [UUID]) {
+        let settled = Set(settled)
         // Processing a recording again was undone, and stays so.
-        guard store.recordings.first(where: { $0.id == id })?.isTranscriptionDeferred == true else { return }
-        stoppedForTrash.insert(id)
+        stoppedForTrash.formUnion(store.recordings.filter { settled.contains($0.id) && $0.isTranscriptionDeferred }.map(\.id))
     }
 
     /// Undo, or Restore: a recording that was still waiting for its transcript
     /// goes back in line.
-    private func goOnAfterTrash(_ id: UUID) {
-        guard stoppedForTrash.remove(id) != nil, !isBusy(id) || stoppingRecordingID == id,
-              store.recordings.first(where: { $0.id == id })?.isTranscriptionDeferred == true,
-              let prepared = store.prepareForRetranscription(id: id) else { return }
-        enqueue(prepared, isRetranscription: true)
+    private func goOnAfterTrash(_ ids: [UUID]) {
+        let stopped = stoppedForTrash.intersection(ids)
+        guard !stopped.isEmpty else { return }
+        stoppedForTrash.subtract(stopped)
+        let waiting = store.recordings.filter {
+            stopped.contains($0.id) && $0.isTranscriptionDeferred && (!isBusy($0.id) || stoppingRecordingID == $0.id)
+        }
+        for prepared in store.prepareForRetranscription(ids: waiting.map(\.id)) {
+            enqueue(prepared, isRetranscription: true)
+        }
     }
 
     /// Whether the recording is in the queue or being transcribed right now,
@@ -1847,8 +1864,7 @@ final class TranscriptionService: ObservableObject {
                 (\(working.title, privacy: .private)): deleted before processing
                 """)
             // Trashed before it was in line, while Stop was still saving it.
-            store.markTranscriptionDeferred(working.id)
-            noteStoppedForTrash(working.id)
+            noteStoppedForTrash(store.markTranscriptionsDeferred([working.id]))
             return
         }
 

@@ -1,3 +1,4 @@
+import os
 import XCTest
 import TranscriptionCore
 @testable import Mila
@@ -25,12 +26,19 @@ final class TranscriptionDeferralTests: XCTestCase {
     private var store: RecordingStore!
     private var stub: StubWhisperEngine!
     private var service: TranscriptionService!
+    /// How often the library was written.
+    private var writes: OSAllocatedUnfairLock<Int>!
 
     override func setUp() async throws {
         try await super.setUp()
         tempRoot = TestSupport.makeTempRoot(label: suitePrefix)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
-        store = RecordingStore(rootDirectory: tempRoot)
+        let writes = OSAllocatedUnfairLock(initialState: 0)
+        self.writes = writes
+        store = RecordingStore(rootDirectory: tempRoot, writer: RecordingLibraryWriter(encode: {
+            writes.withLock { $0 += 1 }
+            return try RecordingStore.encodeLibrary($0)
+        }))
         let manager = TestSupport.isolatedModelManager(
             modelsDirectory: tempRoot.appendingPathComponent("Models"),
             label: suitePrefix)
@@ -387,6 +395,59 @@ final class TranscriptionDeferralTests: XCTestCase {
         store.restore(try row(target.recording.id))
         XCTAssertFalse(service.isQueuedOrActive(target.recording.id))
         try assertParkedAsStopped(target.recording.id)
+    }
+
+    /// "Later" is what the user said last about the transcription, also when
+    /// the trash comes while whisper is still stopping.
+    func test_a_recording_put_off_mid_run_does_not_start_after_an_undone_trash() async throws {
+        let target = try TestRecordingFixture.make(in: store, title: "Later")
+        await stub.setDefaultDelay(0.4)
+        service.enqueue(target.recording)
+        await waitUntilActive(target.recording.id)
+        await waitUntilWhisperStarted()
+
+        XCTAssertTrue(service.deferTranscription(of: target.recording.id))
+        store.softDelete(ids: [target.recording.id])
+        XCTAssertEqual(service.stoppingRecordingID, target.recording.id, "precondition: still stopping")
+        store.restore(ids: [target.recording.id])
+        XCTAssertFalse(service.isQueuedOrActive(target.recording.id))
+        await service.waitForIdle()
+
+        try assertParkedAsStopped(target.recording.id)
+        let runs = await stub.transcribeCalls.count
+        XCTAssertEqual(runs, 1)
+    }
+
+    /// The library was written once for each of them, on the main thread.
+    func test_trashing_many_waiting_recordings_saves_once() async throws {
+        let blocker = try TestRecordingFixture.make(in: store, title: "Blocker")
+        await stub.setDefaultDelay(0.4)
+        service.enqueue(blocker.recording)
+        await waitUntilActive(blocker.recording.id)
+        var ids: Set<UUID> = []
+        for n in 0..<20 {
+            let recording = try TestRecordingFixture.make(in: store, title: "Memo \(n)").recording
+            service.enqueue(recording)
+            ids.insert(recording.id)
+        }
+        store.waitForPendingWrites()
+        var publishes = 0
+        let counting = store.$recordings.dropFirst().sink { _ in publishes += 1 }
+        defer { counting.cancel() }
+
+        let before = writes.withLock { $0 }
+        store.softDelete(ids: ids)
+        XCTAssertEqual(writes.withLock { $0 } - before, 1)
+        XCTAssertEqual(publishes, 2, "in the trash, and stopped")
+        XCTAssertTrue(service.pendingIDs.isEmpty)
+        let onDisk = try String(contentsOf: store.storeURL, encoding: .utf8)
+        XCTAssertFalse(onDisk.contains("\"pending\""), "the launch sweep would start it")
+
+        publishes = 0
+        store.restore(ids: ids)
+        XCTAssertEqual(publishes, 2, "out of the trash, and in line")
+        XCTAssertEqual(Set(service.pendingIDs), ids)
+        store.softDelete(ids: ids)
     }
 
     // MARK: - Deleted for good

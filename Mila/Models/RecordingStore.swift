@@ -85,7 +85,8 @@ final class RecordingStore: ObservableObject {
     /// and a subject lets more than one object listen. Moving a row to
     /// Recently Deleted does NOT emit: that is reversible.
     let permanentlyDeleted = PassthroughSubject<[UUID], Never>()
-    /// Recordings that were just moved to "Recently Deleted".
+    /// Recordings that were just moved to "Recently Deleted". Sent before the
+    /// save, so what a listener changes about them is in the same write.
     let trashed = PassthroughSubject<[UUID], Never>()
     /// Recordings that just came back from "Recently Deleted".
     let restored = PassthroughSubject<[UUID], Never>()
@@ -781,17 +782,37 @@ final class RecordingStore: ObservableObject {
     /// the store-owned `audioFileName` intact. Returns nil if the recording is
     /// gone.
     func prepareForRetranscription(id: UUID, language: String? = nil) -> Recording? {
+        prepareForRetranscription(ids: [id], language: language).first
+    }
+
+    /// The same for several, in one change. Those that can't be are left out.
+    func prepareForRetranscription(ids: [UUID], language: String? = nil) -> [Recording] {
+        // A local copy, published once — see `assign(ids:toFolder:)`.
+        var updated = recordings
+        let wanted = Set(ids)
+        var prepared: [Recording] = []
+        for idx in updated.indices where wanted.contains(updated[idx].id) {
+            guard prepareForRetranscription(&updated[idx], language: language) else { continue }
+            prepared.append(updated[idx])
+        }
+        guard !prepared.isEmpty else { return [] }
+        recordings = updated
+        persist()
+        return prepared
+    }
+
+    private func prepareForRetranscription(_ row: inout Recording, language: String?) -> Bool {
         // Not while "End Conversation Here" is still cutting this recording's
         // audio (#357): the trim would give up on a `.pending` row and the
         // pass would transcribe the FULL audio, writing the lines the user
         // just removed straight back. Every UI entry point is disabled in
         // that window; this is the chokepoint behind them.
+        let id = row.id
         guard !audioTrimPendingIDs.contains(id) else {
             recStoreLog.log("re-transcription of \(id, privacy: .public) refused — an audio trim is in flight")
-            return nil
+            return false
         }
-        guard let idx = recordings.firstIndex(where: { $0.id == id }) else { return nil }
-        let before = recordings[idx]
+        let before = row
         // Remember what the kept transcript looked like, so a stop
         // (`markTranscriptionDeferred`) undoes the re-run exactly: the
         // transcript goes back to the status, language and model that
@@ -805,7 +826,7 @@ final class RecordingStore: ObservableObject {
         // run, not the transcript, and a row already in flight (the UI never
         // offers Re-transcribe on one) keeps whatever it holds.
         if before.status == .completed || before.status == .failed {
-            recordings[idx].retranscriptionPriorState = before.hasTranscript
+            row.retranscriptionPriorState = before.hasTranscript
                 ? .init(status: before.status,
                         language: before.language,
                         modelName: before.modelName,
@@ -813,15 +834,14 @@ final class RecordingStore: ObservableObject {
                         pendingOrganizing: before.pendingOrganizing)
                 : nil
         }
-        if let language { recordings[idx].language = language }
-        recordings[idx].status = .pending
+        if let language { row.language = language }
+        row.status = .pending
         // The user is starting the run they earlier put off.
-        recordings[idx].transcriptionDeferredAt = nil
+        row.transcriptionDeferredAt = nil
         // …or retrying the one that failed: its reason no longer describes
         // the row (#376).
-        recordings[idx].transcriptionFailureReason = nil
-        persist()
-        return recordings[idx]
+        row.transcriptionFailureReason = nil
+        return true
     }
 
     /// "Re-process": the transcript, the summary and the name are all made
@@ -1985,29 +2005,43 @@ final class RecordingStore: ObservableObject {
     /// a just-finished pass leaves the finished row alone. Pair with
     /// `TranscriptionService.deferTranscription(of:)`, which decides whether
     /// there is a run to stop at all.
-    func markTranscriptionDeferred(_ id: UUID) {
-        guard let idx = recordings.firstIndex(where: { $0.id == id }) else { return }
-        let row = recordings[idx]
-        guard row.status == .pending || row.status == .running else { return }
-        if !recordings[idx].restoreRetranscriptionPriorState() {
-            recordings[idx].status = .failed
-            recordings[idx].transcriptionDeferredAt = Date()
+    ///
+    /// One change for all of `ids`. `savesNow` is false only for a listener of
+    /// `trashed`, whose sender saves. Returns the rows it settled.
+    @discardableResult
+    func markTranscriptionsDeferred(_ ids: [UUID], savesNow: Bool = true) -> [UUID] {
+        let wanted = Set(ids)
+        // A local copy, published once — see `assign(ids:toFolder:)`.
+        var updated = recordings
+        var settled: [UUID] = []
+        for idx in updated.indices where wanted.contains(updated[idx].id)
+            && (updated[idx].status == .pending || updated[idx].status == .running) {
+            if !updated[idx].restoreRetranscriptionPriorState() {
+                updated[idx].status = .failed
+                updated[idx].transcriptionDeferredAt = Date()
+            }
+            // Consumed either way: the row is settled, there is no re-run left
+            // to undo.
+            updated[idx].retranscriptionPriorState = nil
+            settled.append(updated[idx].id)
         }
-        // Consumed either way: the row is settled, there is no re-run left
-        // to undo.
-        recordings[idx].retranscriptionPriorState = nil
+        guard !settled.isEmpty else { return [] }
+        recordings = updated
         // On disk now: a row still `.pending` or
         // `.running` in the file is one the launch sweep restarts.
-        persistNow()
-        rerunEndedWithoutTranscript.send(id)
+        if savesNow { persistNow() }
+        settled.forEach { rerunEndedWithoutTranscript.send($0) }
+        return settled
     }
+
+    func markTranscriptionDeferred(_ id: UUID) { markTranscriptionsDeferred([id]) }
 
     /// Move to "Recently Deleted". The audio file stays on disk until permanent delete.
     func softDelete(_ recording: Recording) {
         guard let idx = recordings.firstIndex(where: { $0.id == recording.id }) else { return }
         recordings[idx].deletedAt = Date()
-        persistNow()
         trashed.send([recording.id])
+        persistNow()
     }
 
     /// Restore from "Recently Deleted".
@@ -2033,8 +2067,8 @@ final class RecordingStore: ObservableObject {
         }
         guard !gone.isEmpty else { return 0 }
         recordings = updated
-        persistNow()
         trashed.send(gone)
+        persistNow()
         return gone.count
     }
 
