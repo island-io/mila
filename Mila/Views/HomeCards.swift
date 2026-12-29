@@ -1,19 +1,28 @@
 import SwiftUI
 
-/// One card on Home about the AI: what changed for someone who had it
-/// switched off, or an offer to connect it. Never both.
+/// One card on Home: what changed for someone who had the AI switched off, an
+/// offer to connect it, or one to sort old recordings. Never two at once.
 struct HomeSetupCard: View {
     @EnvironmentObject private var llm: LLMSettings
     @EnvironmentObject private var guide: SetupGuide
-    @AppStorage("home.hidesAICard") private var hidesAICard = false
+    @EnvironmentObject private var sorter: FolderSorter
+    @EnvironmentObject private var actions: QuickActionsController
+    /// Only so that the number of recordings follows it.
+    @EnvironmentObject private var store: RecordingStore
+    @AppStorage(Self.hidesAICardKey) private var hidesAICard = false
+
+    static let hidesAICardKey = "home.hidesAICard"
 
     var body: some View {
         if llm.needsAutomaticAINotice {
-            HomeCard(icon: .star, title: "AI now works by itself",
-                     detail: "Every new recording gets a summary, a name and a folder. You had automatic summaries off, so nothing runs until you choose.") {
-                Button("Keep AI off") { llm.keepAIOff() }
-                    .buttonStyle(.milaPlain)
-                    .accessibilityIdentifier("home.ai.keepOff")
+            HomeCard(icon: .star, title: AutomaticAINotice.title, detail: AutomaticAINotice.detail) {
+                Button("Keep AI off") {
+                    llm.keepAIOff()
+                    // That was the answer to this one too.
+                    hidesAICard = true
+                }
+                .buttonStyle(.milaPlain)
+                .accessibilityIdentifier("home.ai.keepOff")
                 Button("Turn it on") { llm.turnOnAutomaticAI() }
                     .buttonStyle(.milaNormal)
                     .accessibilityIdentifier("home.ai.turnOn")
@@ -26,8 +35,24 @@ struct HomeSetupCard: View {
                     .buttonStyle(.milaNormal)
                     .accessibilityIdentifier("home.ai.connect")
             }
+        } else if !actions.isRecording, let count = sorter.offer {
+            HomeCard(icon: .folder, title: "Sort your recordings into folders?",
+                     detail: "\(count) recordings have no folder. Your AI can pick one for each in the background. You can undo it.") {
+                Button("Not now") { sorter.endOffer() }
+                    .buttonStyle(.milaPlain)
+                    .accessibilityIdentifier("home.folders.notNow")
+                Button("Sort \(count) recordings") { sorter.start(.unfiled) }
+                    .buttonStyle(.milaNormal)
+                    .accessibilityIdentifier("home.folders.sort")
+            }
         }
     }
+}
+
+/// For someone who had automatic summaries off, on Home and in setup.
+enum AutomaticAINotice {
+    static let title = "AI now works by itself"
+    static let detail = "Every new recording gets a summary, a name and a folder. You had automatic summaries off, so nothing runs until you choose."
 }
 
 struct HomeCard<Actions: View>: View {

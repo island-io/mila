@@ -85,6 +85,8 @@ final class FolderSorter: ObservableObject {
     private let history: FiledHistory
     private let runLLM: RecordingOrganizer.RunLLM
     private let file: URL
+    private let defaults: UserDefaults
+    private let canOffer: Bool
 
     private var job: Job?
     private var task: Task<Void, Never>?
@@ -92,7 +94,7 @@ final class FolderSorter: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
 
     init(store: RecordingStore, llm: LLMSettings, liveAI: LiveAISettings, toasts: ToastCenter,
-         defaults: UserDefaults = .standard,
+         defaults: UserDefaults = .standard, canOffer: Bool = true,
          runLLM: @escaping RecordingOrganizer.RunLLM = RecordingOrganizer.ask) {
         self.store = store
         self.llm = llm
@@ -100,6 +102,8 @@ final class FolderSorter: ObservableObject {
         self.toasts = toasts
         self.history = FiledHistory(defaults: defaults)
         self.runLLM = runLLM
+        self.defaults = defaults
+        self.canOffer = canOffer
         file = store.originalRootDirectory.appendingPathComponent("folder-sort.json")
         job = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Job.self, from: $0) }
         if let job {
@@ -124,6 +128,28 @@ final class FolderSorter: ObservableObject {
             .store(in: &cancellables)
     }
 
+    // MARK: - Offering it once
+
+    /// With fewer, doing it by hand is quicker, and they say too little about
+    /// which folders fit.
+    static let leastToOffer = 5
+    private static let offerEndedKey = "folders.sort.offerEnded"
+
+    /// How many recordings to offer to sort, to someone who had them before
+    /// Mila filed by itself. Nil when there is nothing to ask, or the user
+    /// answered or sorted already. Settings can always do it.
+    var offer: Int? {
+        guard canOffer, !defaults.bool(forKey: Self.offerEndedKey), llm.isConfigured, !isActive else { return nil }
+        let count = count(.unfiled)
+        return count >= Self.leastToOffer ? count : nil
+    }
+
+    func endOffer() {
+        guard canOffer, !defaults.bool(forKey: Self.offerEndedKey) else { return }
+        objectWillChange.send()
+        defaults.set(true, forKey: Self.offerEndedKey)
+    }
+
     // MARK: - For the UI
 
     /// How many recordings a sort would look at.
@@ -143,6 +169,7 @@ final class FolderSorter: ObservableObject {
         guard !isActive, llm.isConfigured else { return }
         let chosen = candidates(scope)
         guard !chosen.isEmpty else { return }
+        endOffer()
         let before = chosen.compactMap { recording in recording.folder.map { (recording.id, $0) } }
         job = Job(scope: scope, total: chosen.count, left: chosen.map(\.id),
                   before: Dictionary(before, uniquingKeysWith: { $1 }),

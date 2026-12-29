@@ -600,7 +600,11 @@ struct MilaApp: App {
                                              myName: { [speakerIdentity] in speakerIdentity.resolvedName })
         let isTestRun = CommandLine.arguments.contains { $0 == "--uitests" || $0.hasPrefix("--ui-test") }
             || NSClassFromString("XCTestCase") != nil
-        let setup = SetupGuide(isNewUser: !ranBefore && store.recordings.isEmpty && !isTestRun,
+        if !isTestRun { llm.leaveRecordingsAlone(in: store) }
+        let folderSorter = FolderSorter(store: store, llm: llm, liveAI: liveAI, toasts: toasts, canOffer: !isTestRun)
+        folderSorter.wait(while: actions.$activeJob.map(\.isRecording))
+        let setup = SetupGuide(isNewUser: !ranBefore && store.recordings.isEmpty, isTestRun: isTestRun,
+                               sorter: folderSorter,
                                canUseTools: { [llm] in llm.isConfigured && llm.tool.canUseTools })
         #if DEBUG
         if CommandLine.arguments.contains("--ui-test-show-setup") { setup.open(at: .welcome) }
@@ -629,8 +633,6 @@ struct MilaApp: App {
         organizer.writeSummary = { [weak summarizer] in summarizer?.regenerate($0) }
         organizer.findInvite = { [weak calendarEvents] in await calendarEvents?.invite(for: $0) }
         summarizer.cachedInvite = { [weak calendarEvents] in calendarEvents?.cachedInvite(for: $0) }
-        let folderSorter = FolderSorter(store: store, llm: llm, liveAI: liveAI, toasts: toasts)
-        folderSorter.wait(while: actions.$activeJob.map(\.isRecording))
         coordinator.onSaved = { [weak organizer, weak afterMeetingRunner] id in
             afterMeetingRunner?.userSaved(id)
             organizer?.userSaved()

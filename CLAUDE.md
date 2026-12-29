@@ -123,6 +123,13 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 - `confirmNames` skips notes left by an earlier session: the naming that replaces one may still be extracting the voice, and forgetting the note first counts it twice.
 - The hooks between the two stores are in `VoiceProfileNaming.connect`, not in `MilaApp.init`, so `SpeakerNamingCrashSafetyTests` runs the real wiring. It crashes at each step by copying the folder and opening new stores on the copy. The notes are never part of a `.milashare`.
 
+### Setup, and people who upgrade
+
+- `SetupGuide` shows once to new users and once to people who used Mila before (`isUpgrade`, with their own texts and the question about folders). A new question for people who upgrade goes in there, or in the one card on Home (`HomeSetupCard`) when it has to wait. Never in a window or alert of its own.
+- "Seen" is `setup.finished`. Don't read `setup.done`: test versions set it for people who never saw the setup. A test run shows nothing by itself and saves nothing.
+- Connecting an AI is for new recordings. `LLMSettings.leaveRecordingsAlone` runs at launch before anything can connect one, or the whole library would be sent.
+- Buttons in setup that start something (`Turn it on`, `Sort N recordings`) have no Return key and ignore the second click of a double click.
+
 ### Calendar, Slack and Gmail through the user's AI program (`Mila/Assistant/`)
 
 - Mila holds no Google or Slack sign-in. `ToolConnections` stores only which server to use and who the user is there; the user's own `claude` does the calls.

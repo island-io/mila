@@ -330,7 +330,8 @@ struct ContentView: View {
         // "Check for Updates…"). "Update Now" hands back to Sparkle's install
         // flow; "Later" / dismiss records the version as seen.
         .sheet(item: Binding(
-            get: { updater.availableUpdate },
+            // After setup, not on top of it.
+            get: { setup.step == nil ? updater.availableUpdate : nil },
             set: { newValue in if newValue == nil { updater.dismissUpdate() } }
         )) { update in
             WhatsNewPopup(

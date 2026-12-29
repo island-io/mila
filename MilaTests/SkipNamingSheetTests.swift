@@ -735,6 +735,8 @@ final class SkipNamingSheetTests: XCTestCase {
             .environmentObject(live)
             .environmentObject(summarizer)
             .environmentObject(organizer)
+            .environmentObject(FolderSorter(store: store, llm: llm, liveAI: live, toasts: ToastCenter(),
+                                            defaults: isolatedDefaults()))
             .environmentObject(SpeakerProfileStore(directory: tempRoot, settings: voice))
             .environmentObject(voice)
             .environmentObject(SpeakerDirectory(directory: tempRoot))

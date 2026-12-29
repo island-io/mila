@@ -1,45 +1,254 @@
 import XCTest
 @testable import Mila
 
-/// The first-run setup, the check that connects an AI, and the short
+/// The setup, the check that connects an AI, and the short
 /// messages in the corner.
 @MainActor
 final class SetupGuideTests: XCTestCase {
     private var suite = ""
     private var defaults: UserDefaults!
+    private var root: URL!
+    private var store: RecordingStore!
+    private var llm: LLMSettings!
 
     override func setUp() async throws {
         try await super.setUp()
         suite = "SetupGuideTests.\(UUID())"
         defaults = UserDefaults(suiteName: suite)
+        root = TestSupport.makeTempRoot(label: "SetupGuideTests")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        store = RecordingStore(rootDirectory: root)
+        llm = LLMSettings(defaults: defaults, apiKeyKeychainKey: suite)
     }
 
     override func tearDown() async throws {
+        store.waitForPendingWrites()
+        try? FileManager.default.removeItem(at: root)
         UserDefaults().removePersistentDomain(forName: suite)
         try await super.tearDown()
     }
 
-    private func guide(isNewUser: Bool = true, canUseTools: Bool = true) -> SetupGuide {
-        SetupGuide(defaults: defaults, isNewUser: isNewUser, canUseTools: { canUseTools })
+    private func guide(isNewUser: Bool = true, isTestRun: Bool = false, sorter: FolderSorter? = nil,
+                       canUseTools: Bool = true) -> SetupGuide {
+        SetupGuide(defaults: defaults, isNewUser: isNewUser, isTestRun: isTestRun, sorter: sorter,
+                   canUseTools: { canUseTools })
+    }
+
+    /// What the app makes at each launch. Its AI finds no folder that fits.
+    private func sorter(canOffer: Bool = true) -> FolderSorter {
+        FolderSorter(store: store, llm: llm, liveAI: LiveAISettings(defaults: defaults), toasts: ToastCenter(),
+                     defaults: defaults, canOffer: canOffer, runLLM: { _ in #"{"folders": []}"# })
+    }
+
+    private func addRecordings(_ count: Int, folder: String? = nil, on date: Date = Date()) {
+        for number in 0..<count {
+            store.add(Recording(title: "Talk \(number)", createdAt: date, source: .meeting, audioFileName: "\(UUID()).wav",
+                                status: .completed, fullText: "hello", folder: folder))
+        }
+    }
+
+    /// Goes to the end and returns what was shown.
+    private func walk(_ guide: SetupGuide) -> [SetupGuide.Step] {
+        var seen: [SetupGuide.Step] = []
+        while let step = guide.step, seen.count < 10 {
+            seen.append(step)
+            guide.next()
+        }
+        return seen
     }
 
     // MARK: - Steps
 
     func test_a_new_user_goes_through_every_step_once() {
         let guide = guide()
-        var seen: [SetupGuide.Step] = []
-        while let step = guide.step, seen.count < 10 {
-            seen.append(step)
-            guide.next()
+        XCTAssertFalse(guide.isUpgrade)
+        XCTAssertEqual(guide.steps, [.welcome, .ai, .calendar, .afterMeetings, .ready])
+        XCTAssertEqual(walk(guide), guide.steps)
+        // By the next launch they count as someone who already uses Mila.
+        for isNewUser in [true, false] {
+            XCTAssertNil(self.guide(isNewUser: isNewUser).step, "not shown again")
         }
-        XCTAssertEqual(seen, [.welcome, .ai, .calendar, .afterMeetings, .ready])
-        XCTAssertNil(self.guide().step, "not shown again")
     }
 
-    func test_someone_who_already_uses_mila_is_not_interrupted() {
+    // MARK: - People who used Mila before
+
+    func test_someone_who_already_uses_mila_goes_through_it_once() {
+        // Test versions of 2.0 marked it as done without showing it.
+        for wasMarkedDone in [false, true] {
+            UserDefaults().removePersistentDomain(forName: suite)
+            if wasMarkedDone { defaults.set(true, forKey: "setup.done") }
+            let guide = guide(isNewUser: false)
+            XCTAssertTrue(guide.isUpgrade)
+            XCTAssertEqual(walk(guide), [.welcome, .ai, .calendar, .afterMeetings, .ready])
+            XCTAssertNil(self.guide(isNewUser: false).step, "not shown again")
+        }
+    }
+
+    func test_someone_who_leaves_at_once_is_not_asked_again() {
+        guide(isNewUser: false).finish()
         XCTAssertNil(guide(isNewUser: false).step)
-        // Even if a later launch takes them for a new user.
-        XCTAssertNil(guide(isNewUser: true).step)
+    }
+
+    func test_who_it_is_for_is_kept_when_mila_quits_halfway() {
+        for isNewUser in [true, false] {
+            UserDefaults().removePersistentDomain(forName: suite)
+            guide(isNewUser: isNewUser).next()
+            let guide = guide(isNewUser: false)
+            XCTAssertEqual(guide.step, .ai)
+            XCTAssertEqual(guide.isUpgrade, !isNewUser)
+        }
+    }
+
+    func test_a_test_run_shows_and_saves_nothing() {
+        addRecordings(5)
+        llm.tool = .claude
+        let sorter = sorter(canOffer: false)
+        let before = defaults.persistentDomain(forName: suite)! as NSDictionary
+        for isNewUser in [true, false] {
+            let guide = guide(isNewUser: isNewUser, isTestRun: true, sorter: sorter)
+            XCTAssertNil(guide.step)
+            XCTAssertNil(sorter.offer)
+            // `--ui-test-show-setup`
+            guide.open(at: .welcome)
+            XCTAssertEqual(walk(guide).last, .ready)
+        }
+        XCTAssertEqual(defaults.persistentDomain(forName: suite)! as NSDictionary, before)
+    }
+
+    func test_a_double_click_on_continue_is_noticed() {
+        let guide = guide(isNewUser: false)
+        guide.next()
+        XCTAssertTrue(guide.isDoubleClick())
+        XCTAssertFalse(guide.isDoubleClick(at: Date().addingTimeInterval(NSEvent.doubleClickInterval + 0.01)))
+    }
+
+    /// Setup is hidden while a recording runs, and Home has its own way in.
+    func test_connect_ai_during_a_recording_does_not_end_the_setup() {
+        let guide = guide(isNewUser: false)
+        guide.open(at: .ai)
+        guide.back()
+        XCTAssertEqual(guide.step, .welcome)
+    }
+
+    // MARK: - Recordings without a folder
+
+    func test_someone_with_unfiled_recordings_is_asked_once() {
+        addRecordings(5)
+        addRecordings(1, folder: "Work")
+        llm.tool = .claude
+        let sorter = sorter()
+        let guide = guide(isNewUser: false, sorter: sorter)
+        XCTAssertEqual(sorter.offer, 5)
+        for _ in 1...4 { guide.next() }
+        XCTAssertEqual(guide.step, .folders)
+        guide.back()
+        XCTAssertEqual(guide.step, .afterMeetings)
+        guide.next()
+        // "Not now"
+        sorter.endOffer()
+        guide.next()
+        XCTAssertEqual(guide.step, .ready)
+        guide.back()
+        XCTAssertEqual(guide.step, .afterMeetings, "answered")
+        guide.next()
+        XCTAssertEqual(guide.step, .ready)
+        XCTAssertNil(self.sorter().offer, "nor on Home after a relaunch")
+        XCTAssertEqual(sorter.count(.unfiled), 5, "Settings can still do it")
+    }
+
+    func test_the_folder_step_needs_an_ai_but_not_its_tools() {
+        addRecordings(5)
+        for hasAI in [false, true] {
+            UserDefaults().removePersistentDomain(forName: suite)
+            llm.tool = hasAI ? .gemini : .none
+            let seen = walk(guide(isNewUser: false, sorter: sorter(), canUseTools: false))
+            XCTAssertEqual(seen, hasAI ? [.welcome, .ai, .folders, .ready] : [.welcome, .ai, .ready])
+        }
+    }
+
+    func test_a_few_unfiled_recordings_are_not_worth_a_question() {
+        addRecordings(4)
+        addRecordings(20, folder: "Work")
+        llm.tool = .claude
+        XCTAssertFalse(walk(guide(isNewUser: false, sorter: sorter())).contains(.folders))
+    }
+
+    /// Home asks then, not the setup they opened to connect it.
+    func test_an_ai_connected_later_brings_the_question_to_home() {
+        addRecordings(5)
+        let sorter = sorter()
+        let guide = guide(isNewUser: false, sorter: sorter)
+        guide.next()
+        guide.skipToEnd()
+        guide.next()
+        XCTAssertNil(guide.step)
+        XCTAssertNil(sorter.offer)
+        guide.open(at: .ai)
+        llm.tool = .claude
+        XCTAssertEqual(walk(guide), [.ai, .calendar, .afterMeetings, .ready])
+        XCTAssertEqual(sorter.offer, 5)
+        XCTAssertEqual(self.sorter().offer, 5, "stays until it is answered")
+    }
+
+    func test_new_users_are_never_asked() {
+        llm.tool = .claude
+        XCTAssertFalse(walk(guide(sorter: sorter())).contains(.folders))
+        addRecordings(8)
+        let sorter = sorter()
+        XCTAssertNil(guide(isNewUser: false, sorter: sorter).step)
+        XCTAssertNil(sorter.offer)
+    }
+
+    func test_sorting_is_an_answer_too() async {
+        addRecordings(5)
+        llm.tool = .claude
+        let sorter = sorter()
+        sorter.start(.unfiled)
+        await sorter.settle()
+        XCTAssertFalse(sorter.isActive)
+        XCTAssertEqual(sorter.count(.unfiled), 5, "none fitted")
+        XCTAssertNil(sorter.offer)
+    }
+
+    func test_a_question_that_is_gone_after_a_relaunch_is_skipped() {
+        addRecordings(5)
+        llm.tool = .claude
+        let first = guide(isNewUser: false, sorter: sorter())
+        for _ in 1...4 { first.next() }
+        XCTAssertEqual(guide(isNewUser: false, sorter: sorter()).step, .folders)
+        llm.tool = .none
+        XCTAssertEqual(guide(isNewUser: false, sorter: sorter()).step, .ready)
+    }
+
+    // MARK: - Old recordings and a new AI
+
+    func test_connecting_an_ai_does_not_summarize_what_was_recorded_before() async {
+        addRecordings(30, on: Date().addingTimeInterval(-60))
+        llm.leaveRecordingsAlone(in: store, defaults: defaults)
+        XCTAssertFalse(llm.isConfigured)
+        XCTAssertFalse(llm.needsAutomaticAINotice)
+        var sent: [String] = []
+        let summarizer = RecordingSummarizer(store: store, llmSettings: llm,
+                                             liveAISettings: LiveAISettings(defaults: defaults),
+                                             runLLM: { _, _, transcript, _, _, _, _, _, _, _, _ in
+                                                 sent.append(transcript)
+                                                 return "A summary."
+                                             })
+        llm.tool = .claude
+        store.add(Recording(title: "New", createdAt: Date().addingTimeInterval(60), source: .meeting,
+                            audioFileName: "new.wav", status: .completed, fullText: "new"))
+        summarizer.backfillIfNeeded()
+        for recording in store.recordings { await summarizer.awaitInFlight(recording.id) }
+        XCTAssertEqual(sent, ["new"])
+        XCTAssertTrue(llm.runsByItself)
+    }
+
+    func test_an_ai_that_is_connected_keeps_catching_up() {
+        addRecordings(1)
+        llm.tool = .claude
+        llm.leaveRecordingsAlone(in: store, defaults: defaults)
+        llm.tool = .gemini
+        XCTAssertNil(llm.automaticSince)
     }
 
     func test_quitting_halfway_continues_there() {
@@ -72,6 +281,7 @@ final class SetupGuideTests: XCTestCase {
 
     func test_opened_again_later_it_does_not_come_back_after_a_restart() {
         let guide = guide(isNewUser: false)
+        guide.finish()
         guide.open(at: .ai)
         XCTAssertEqual(guide.step, .ai)
         XCTAssertNil(self.guide(isNewUser: false).step)

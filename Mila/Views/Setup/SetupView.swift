@@ -1,7 +1,8 @@
+import AVFoundation
 import SwiftUI
 
-/// First-run setup, filling the window: one question per step, a way back and
-/// a way to skip.
+/// Setup, filling the window: one question per step, a way back and a way to
+/// skip. Someone who already used Mila sees what they have done as done.
 struct SetupView: View {
     let step: SetupGuide.Step
 
@@ -9,6 +10,8 @@ struct SetupView: View {
     @EnvironmentObject private var llm: LLMSettings
     @EnvironmentObject private var connections: ToolConnections
     @EnvironmentObject private var afterMeeting: AfterMeetingSettings
+    @EnvironmentObject private var sorter: FolderSorter
+    @AppStorage(HomeSetupCard.hidesAICardKey) private var hidesAICard = false
     @StateObject private var connector = AIConnector()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -50,24 +53,36 @@ struct SetupView: View {
 
     private var title: String {
         switch step {
-        case .welcome: return "Welcome to Mila"
-        case .ai: return "Connect your AI"
-        case .calendar: return "Connect your calendar"
+        case .welcome: return guide.isUpgrade ? "Mila has changed" : "Welcome to Mila"
+        case .ai:
+            if llm.needsAutomaticAINotice { return AutomaticAINotice.title }
+            return guide.isUpgrade && llm.isConfigured ? "Your AI is connected" : "Connect your AI"
+        case .calendar:
+            return guide.isUpgrade && connections.isConnected(.calendar) ? "Your calendar is connected" : "Connect your calendar"
         case .afterMeetings: return "Where should the summary go?"
+        case .folders: return "Sort your recordings into folders?"
         case .ready: return "You're ready"
         }
     }
 
     private var detail: String {
         switch step {
+        case .welcome where guide.isUpgrade:
+            return "It has a new look, and it can now file your recordings and send the summary after a meeting. Your recordings are where you left them."
         case .welcome:
             return "It records your meetings and writes down who said what. The recording stays on this Mac."
+        case .ai where llm.needsAutomaticAINotice:
+            return AutomaticAINotice.detail
+        case .ai where guide.isUpgrade:
+            return "\(llm.isConfigured ? "Every" : "With AI, every") new recording gets a summary, a name and a folder by itself. Only the text is sent, never the audio."
         case .ai:
             return "With AI, every recording gets a summary, a name and a folder by itself. Only the text is sent, never the audio."
         case .calendar:
             return "Mila uses it to name each recording and to know who was in the meeting."
         case .afterMeetings:
             return "Connect Slack, Gmail or both. It is sent by itself after every meeting, so you never wait for it."
+        case .folders:
+            return "\(sorter.offer.map { "\($0) of your recordings have" } ?? "None of your recordings has") no folder. Your AI can read the name and a short part of each one, and pick a folder for it."
         case .ready:
             return llm.isConfigured
                 ? "Press Record, or join a meeting from Home. Mila names and files it when you save."
@@ -92,6 +107,15 @@ struct SetupView: View {
                 AfterMeetingRows(isInSettings: false)
                 AfterMeetingPlan()
             }
+        case .folders:
+            VStack(alignment: .leading, spacing: 0) {
+                SettingsRow(icon: .folder, title: "Your folders stay as they are",
+                            detail: "Recordings that are already in one don't move")
+                SettingsRow(icon: .star, title: "It runs in the background",
+                            detail: "You can use Mila meanwhile. It counts toward your AI's usage limit.")
+                SettingsRow(icon: .undo, title: "You can undo it",
+                            detail: "When it's done, or later in Settings under General")
+            }
         case .ready: ready
         }
     }
@@ -107,8 +131,27 @@ struct SetupView: View {
                 SettingsRow(icon: .calendar,
                             title: hasCalendar ? "Google Calendar connected" : "No calendar connected",
                             detail: hasCalendar ? "Your meetings are on Home" : "You can connect it later in Settings")
+                if guide.isUpgrade { sorting }
                 AfterMeetingPlan()
+            } else if guide.isUpgrade {
+                sorting
             }
+        }
+    }
+
+    /// What came of the question about folders.
+    @ViewBuilder
+    private var sorting: some View {
+        if let progress = sorter.progress {
+            let why: String? = switch sorter.state {
+            case .waiting(let why), .failed(let why): why
+            case .idle, .running: nil
+            }
+            SettingsRow(icon: .folder, title: "Sorting \(progress.total) recordings into folders",
+                        detail: why ?? "Mila tells you when it's done")
+        } else if let outcome = sorter.outcome {
+            SettingsRow(icon: .folder, title: outcome.text,
+                        detail: sorter.canUndo ? "You can undo it in Settings under General" : nil)
         }
     }
 
@@ -117,14 +160,14 @@ struct SetupView: View {
     private var footer: some View {
         ZStack {
             HStack(spacing: 6) {
-                ForEach(SetupGuide.Step.allCases, id: \.self) { bar in
+                ForEach(guide.steps.indices, id: \.self) { index in
                     Capsule()
-                        .fill(bar.rawValue <= step.rawValue ? Theme.accent : Theme.line)
+                        .fill(index <= position ? Theme.accent : Theme.line)
                         .frame(width: 26, height: 4)
                 }
             }
             .accessibilityElement()
-            .accessibilityLabel(Text("Step \(step.rawValue + 1) of \(SetupGuide.Step.allCases.count)"))
+            .accessibilityLabel(Text("Step \(position + 1) of \(guide.steps.count)"))
             HStack(spacing: 10) {
                 if step != .welcome {
                     Button("Back") { guide.back() }
@@ -132,6 +175,11 @@ struct SetupView: View {
                         .accessibilityIdentifier("setup.back")
                 }
                 Spacer()
+                if step == .welcome, guide.isUpgrade {
+                    Button("Skip for now") { guide.finish() }
+                        .buttonStyle(.milaPlain)
+                        .accessibilityIdentifier("setup.leave")
+                }
                 if step == .ai, !llm.isConfigured {
                     Button("Use Mila without AI") {
                         connector.reset()
@@ -140,20 +188,56 @@ struct SetupView: View {
                     .buttonStyle(.milaPlain)
                     .accessibilityIdentifier("setup.withoutAI")
                 }
-                Button(nextTitle) { guide.next() }
+                // No Return key for these two: they have to be meant.
+                if step == .ai, llm.needsAutomaticAINotice {
+                    Button("Keep AI off") {
+                        connector.reset()
+                        llm.keepAIOff()
+                        // Nor does Home have to offer it.
+                        hidesAICard = true
+                        guide.skipToEnd()
+                    }
+                    .buttonStyle(.milaPlain)
+                    .accessibilityIdentifier("setup.ai.keepOff")
+                    Button("Turn it on") {
+                        guard !guide.isDoubleClick() else { return }
+                        llm.turnOnAutomaticAI()
+                        guide.next()
+                    }
                     .buttonStyle(.milaPrimary)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(step == .ai && !llm.isConfigured)
-                    .accessibilityIdentifier("setup.next")
+                    .accessibilityIdentifier("setup.ai.turnOn")
+                } else if step == .folders, let count = sorter.offer {
+                    Button("Not now") {
+                        sorter.endOffer()
+                        guide.next()
+                    }
+                    .buttonStyle(.milaPlain)
+                    .accessibilityIdentifier("setup.folders.notNow")
+                    Button("Sort \(count) recordings") {
+                        guard !guide.isDoubleClick() else { return }
+                        sorter.start(.unfiled)
+                        guide.next()
+                    }
+                    .buttonStyle(.milaPrimary)
+                    .accessibilityIdentifier("setup.folders.sort")
+                } else {
+                    Button(nextTitle) { guide.next() }
+                        .buttonStyle(.milaPrimary)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(step == .ai && !llm.isConfigured)
+                        .accessibilityIdentifier("setup.next")
+                }
             }
         }
         .padding(.horizontal, 24)
         .frame(height: 64)
     }
 
+    private var position: Int { guide.steps.firstIndex(of: step) ?? 0 }
+
     private var nextTitle: String {
         switch step {
-        case .ready: return "Start using Mila"
+        case .ready: return guide.isUpgrade ? "Done" : "Start using Mila"
         case .calendar where !connections.isConnected(.calendar): return "Skip for now"
         case .afterMeetings where afterMeeting.enabledKinds(connections).isEmpty: return "Skip for now"
         default: return "Continue"
@@ -164,6 +248,7 @@ struct SetupView: View {
 /// The main language, and how far the speech model is.
 private struct WelcomeStep: View {
     @State private var isAdding = false
+    @EnvironmentObject private var guide: SetupGuide
     @EnvironmentObject private var language: RecordingLanguageSettings
     @EnvironmentObject private var models: ModelManager
     @EnvironmentObject private var server: RemoteTranscriptionSettings
@@ -195,6 +280,10 @@ private struct WelcomeStep: View {
             }
             // With a transcription server there is nothing to download.
             if !server.isActive { modelStatus }
+            // It is asked for at the first recording.
+            if guide.isUpgrade, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+                ConnectedLabel(text: "Mila can use your microphone")
+            }
         }
     }
 
@@ -216,7 +305,8 @@ private struct WelcomeStep: View {
             SettingsWarning(text: "The speech model couldn't be downloaded. \(problem)") {
                 Button("Try again") { models.download(model) }.buttonStyle(.milaNormal)
             }
-        } else {
+        } else if !guide.isUpgrade || models.downloads[model.name] != nil {
+            // Someone who already used Mila can have deleted it.
             let size = ByteCountFormatter.string(fromByteCount: Int64(model.sizeBytes), countStyle: .file)
             VStack(alignment: .leading, spacing: 9) {
                 Text("Downloading the speech model in the background, \(size)")
