@@ -208,8 +208,11 @@ final class RecordingOrganizer: ObservableObject {
 
     private func forgetUnfinished() {
         for recording in store.recordings where recording.pendingOrganizing != nil {
+            let isWaiting = queue.contains(recording.id) || running?.id == recording.id
             cancel(recording.id)
             store.setPendingOrganizing(for: recording.id) { $0 = nil }
+            // Nothing to ask the AI anymore, but `onSettled` still has to come.
+            if isWaiting { enqueue(recording.id) }
         }
     }
 

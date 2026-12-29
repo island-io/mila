@@ -124,6 +124,23 @@ final class RecordingOrganizerTests: XCTestCase {
         }
     }
 
+    /// Without the AI's part it is still written to Obsidian and sent on.
+    func test_a_recording_in_the_save_dialog_goes_on_after_the_ai_was_changed() async {
+        var isOpen = true
+        organizer.isWaitingForUser = { _ in isOpen }
+        let id = add()
+        await organize(id)
+        llm.tool = .none
+        llm.tool = .cursor
+        await settle()
+        XCTAssertEqual(settled, [])
+        isOpen = false
+        organizer.userSaved()
+        await organizer.finish()
+        XCTAssertEqual(settled, [id])
+        XCTAssertEqual(calls.count, 0)
+    }
+
     // MARK: - Names
 
     func test_a_new_recording_gets_a_name_from_its_summary() async {
