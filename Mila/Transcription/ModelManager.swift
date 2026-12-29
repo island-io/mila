@@ -11,6 +11,8 @@ struct WhisperModel: Identifiable, Hashable, Codable {
     var id: String { name }
     var name: String
     var displayName: String
+    /// At a fixed commit, never `main`: a new upload there would no longer
+    /// match `sha256`, and no new Mac could install the model.
     var url: URL
     var sizeBytes: Int64
     /// Lowercase hex SHA-256 of the file at `url`. Pinned so that a
@@ -36,7 +38,7 @@ struct WhisperModel: Identifiable, Hashable, Codable {
     static let ivritLarge = WhisperModel(
         name: "ivrit-ai-whisper-large-v3",
         displayName: "ivrit.ai · large-v3 (Hebrew)",
-        url: URL(string: "https://huggingface.co/ivrit-ai/whisper-large-v3-ggml/resolve/main/ggml-model.bin")!,
+        url: URL(string: "https://huggingface.co/ivrit-ai/whisper-large-v3-ggml/resolve/9ead614052ce13dfe5f8d0f6cd3e36787a9cf60c/ggml-model.bin")!,
         sizeBytes: 3_095_033_483,
         sha256: "09e66ec67b2e00c6933afab6684cbf78fe023e8ad153c1848f62000e4335a07f",
         languageHint: "he",
@@ -44,7 +46,7 @@ struct WhisperModel: Identifiable, Hashable, Codable {
         // convert-h5-to-coreml.py against the ivrit-ai HuggingFace
         // checkpoint, hosted by us at uriharduf/whisper-large-v3-ivrit-coreml
         // (Apache-2.0, same license as the upstream base model).
-        coreMLURL: URL(string: "https://huggingface.co/uriharduf/whisper-large-v3-ivrit-coreml/resolve/main/ivrit-ai-whisper-large-v3-encoder.mlmodelc.zip")!,
+        coreMLURL: URL(string: "https://huggingface.co/uriharduf/whisper-large-v3-ivrit-coreml/resolve/3ebed4613bb19637624a96084895a7a2b37bb43c/ivrit-ai-whisper-large-v3-encoder.mlmodelc.zip")!,
         coreMLSizeBytes: 1_174_466_438,
         coreMLSHA256: "a6cf2c2c88cfd011b981d0895d9a9b02db7c8475375d9b026f9cd4ab0d85ae78"
     )
@@ -56,12 +58,12 @@ struct WhisperModel: Identifiable, Hashable, Codable {
     static let openaiTurbo = WhisperModel(
         name: "openai-whisper-large-v3-turbo",
         displayName: "OpenAI · large-v3-turbo (English and other languages)",
-        url: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin")!,
+        url: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo.bin")!,
         sizeBytes: 1_624_555_275,
         sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
         languageHint: "en",
         // CoreML encoder published by ggerganov/whisper.cpp directly.
-        coreMLURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-encoder.mlmodelc.zip")!,
+        coreMLURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-encoder.mlmodelc.zip")!,
         coreMLSizeBytes: 1_173_393_014,
         coreMLSHA256: "84bedfe895bd7b5de6e8e89a0803dfc5addf8c0c5bc4c937451716bf7cf7988a"
     )

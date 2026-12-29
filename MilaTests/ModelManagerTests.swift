@@ -54,6 +54,10 @@ final class ModelManagerTests: XCTestCase {
                            "\(model.name) sha256 should be lowercase hex")
             XCTAssertTrue(CharacterSet(charactersIn: model.sha256).isSubset(of: hex),
                           "\(model.name) sha256 must be hex-only")
+            for url in [model.url, model.coreMLURL].compactMap({ $0 }) {
+                XCTAssertNotNil(url.path.firstMatch(of: /\/resolve\/[0-9a-f]{40}\//),
+                                "A new upload to main would no longer match the pinned hash: \(url)")
+            }
         }
     }
 
