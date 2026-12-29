@@ -44,6 +44,9 @@ final class VisualsController: ObservableObject {
     /// Goes up whenever a run stops counting; its answer is then dropped.
     private var run = 0
     private var again: ((VisualsController) -> Void)?
+    /// The change the user typed, until the drawing has it. The text box takes
+    /// it back when it failed.
+    private(set) var typed: String?
 
     init(isLive: Bool, board: VisualBoard = .init(), capture: any TalkCapture,
          talkLimit: Duration = .seconds(60), ask: @escaping Ask) {
@@ -114,6 +117,7 @@ final class VisualsController: ObservableObject {
     /// conversation again for a past one.
     func draw() {
         guard !isBusy, !isListening else { return }
+        typed = nil
         let lines = lines()
         guard !lines.isEmpty else { return fail("There is no transcript to draw yet.") { $0.draw() } }
         let base = index, version = version
@@ -157,10 +161,20 @@ final class VisualsController: ObservableObject {
         }
     }
 
-    // MARK: Saying a change
+    // MARK: Asking for a change
+
+    /// Whether a change can be asked for now.
+    var canChange: Bool { hasSlides && !isBusy && !isListening }
+
+    func write(_ text: String) {
+        guard canChange, let words = VisualsAnswer.line(text, 600) else { return }
+        typed = words
+        start(.changing(heard: words)) { [weak self] run in await self?.change(words, run: run) }
+    }
 
     func startTalking() {
-        guard hasSlides, !isBusy, !isListening else { return }
+        guard canChange else { return }
+        typed = nil
         start(.listening) { [weak self, capture] run in
             do {
                 try await capture.start()
@@ -206,18 +220,21 @@ final class VisualsController: ObservableObject {
 
     private func change(_ words: String, run: Int) async {
         guard let base = index, let version else { return }
+        let isTyped = typed != nil
         state = .changing(heard: words)
         let retry: (VisualsController) -> Void = { me in
             me.start(.changing(heard: words)) { [weak me] run in await me?.change(words, run: run) }
         }
-        let prompt = VisualsPrompt.change(current: version.slides, showing: slide?.id, changes: version.changes, request: words)
+        let prompt = VisualsPrompt.change(current: version.slides, showing: slide?.id, changes: version.changes, request: words, isTyped: isTyped)
         let heard = lines().map(\.start).max()
         await answer(run, prompt: prompt, transcript: recentTranscript(), retry: retry) { me, answer in
-            if answer.isUndo { return me.undo(from: base) }
+            if answer.isUndo { return me.undo(from: base, again: isTyped ? retry : { $0.startTalking() }) }
             let slides = SlideMerge.merge(answer, into: version.slides, mode: .change)
             let diff = SlideChanges(from: version.slides, to: slides)
             guard !diff.isSame else {
-                return me.fail("Nothing changed for “\(words)”. Try saying it another way.") { $0.startTalking() }
+                return isTyped
+                    ? me.fail("Nothing changed for “\(words)”. Try writing it another way.", again: retry)
+                    : me.fail("Nothing changed for “\(words)”. Try saying it another way.") { $0.startTalking() }
             }
             me.apply(.init(slides: slides, note: answer.note.isEmpty ? "Changed the drawing" : answer.note,
                            coveredUntil: version.coveredUntil, heardUntil: heard, changes: version.changes + [words]),
@@ -225,8 +242,8 @@ final class VisualsController: ObservableObject {
         }
     }
 
-    private func undo(from base: Int) {
-        guard base > 0 else { return fail("There is nothing to take back.") { $0.startTalking() } }
+    private func undo(from base: Int, again: @escaping (VisualsController) -> Void) {
+        guard base > 0 else { return fail("There is nothing to take back.", again: again) }
         var version = board.versions[base - 1]
         version.id = UUID()
         version.note = "Went back one version"
@@ -292,6 +309,7 @@ final class VisualsController: ObservableObject {
             board.add(version, from: base)
         }
         viewed = nil
+        typed = nil
         state = .idle
         selectedSlideID = diff.slideToShow(current: shown)
         onChange(board)
@@ -330,6 +348,7 @@ final class VisualsController: ObservableObject {
         selectedSlideID = nil
         isOpen = false
         again = nil
+        typed = nil
     }
 
     /// Stops listening and drawing, and returns what to save with the

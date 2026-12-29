@@ -160,7 +160,74 @@ struct VisualsCaption: View {
     }
 }
 
-/// Draw, and say a change.
+/// Where the user types how the drawing should change, like a message to an
+/// AI. The one place besides "Say a change", so the two sit together.
+struct ChangeField: View {
+    @ObservedObject var visuals: VisualsController
+    @State private var draft = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        let isHebrew = draft.isPredominantlyHebrew
+        let canSend = visuals.canChange && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        HStack(alignment: .bottom, spacing: 8) {
+            TextField("Write what to change in the drawing", text: $draft, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(Theme.text)
+                .foregroundStyle(Theme.ink)
+                .lineLimit(1...4)
+                .multilineTextAlignment(isHebrew ? .trailing : .leading)
+                .focused($isFocused)
+                .onSubmit(send)
+                .padding(.vertical, 7)
+                .accessibilityLabel("What to change in the drawing")
+                .accessibilityIdentifier("visuals.write")
+            Button(action: send) { MilaIcon.send.view(size: 16) }
+                .buttonStyle(SendButtonStyle())
+                .disabled(!canSend)
+                .help("Change the drawing")
+                .accessibilityLabel("Change the drawing")
+                .accessibilityIdentifier("visuals.write.send")
+        }
+        .padding(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 6))
+        .background(Theme.surface, in: shape)
+        .overlay { shape.strokeBorder(isFocused ? Theme.accent : Theme.line) }
+        .contentShape(shape)
+        .onTapGesture { isFocused = true }
+        .onChange(of: visuals.state, initial: true) { _, state in
+            // Sent: the caption shows it. It comes back if nothing came of it.
+            guard let typed = visuals.typed else { return }
+            if case .changing = state {
+                if VisualsAnswer.line(draft, 600) == typed { draft = "" }
+            } else if draft.isEmpty {
+                draft = typed
+            }
+        }
+    }
+
+    private var shape: some InsettableShape { RoundedRectangle(cornerRadius: 21, style: .continuous) }
+
+    private func send() {
+        visuals.write(draft)
+        isFocused = true
+    }
+
+    private struct SendButtonStyle: ButtonStyle {
+        @Environment(\.isEnabled) private var isEnabled
+
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .foregroundStyle(isEnabled ? .white : Theme.muted)
+                .frame(width: 32, height: 32)
+                .background(isEnabled ? Theme.fill : Theme.hover, in: Circle())
+                .contentShape(Circle())
+                .opacity(configuration.isPressed ? 0.8 : 1)
+        }
+    }
+}
+
+/// Draw, and ask for a change. Two rows, except in the Present window, which
+/// others see: there a change is only said.
 struct VisualsControls: View {
     @ObservedObject var visuals: VisualsController
     let place: VisualsPlace
@@ -168,8 +235,19 @@ struct VisualsControls: View {
     var newLines = 0
 
     var body: some View {
+        if place == .present {
+            buttons
+        } else {
+            VStack(alignment: .leading, spacing: 12) {
+                if visuals.hasSlides { ChangeField(visuals: visuals) }
+                buttons
+            }
+        }
+    }
+
+    private var buttons: some View {
         let isOff = visuals.isBusy || visuals.isListening
-        HStack(spacing: 8) {
+        return HStack(spacing: 8) {
             Button { visuals.draw() } label: {
                 label(.flow, visuals.isLive ? "Visualize now" : "Visualize again")
             }

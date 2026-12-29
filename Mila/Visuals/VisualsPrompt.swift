@@ -82,18 +82,19 @@ enum VisualsPrompt {
         """
     }
 
-    /// The user said what to change.
-    static func change(current: [Slide], showing: String?, changes: [String], request: String) -> String {
+    /// The user said or typed what to change.
+    static func change(current: [Slide], showing: String?, changes: [String], request: String,
+                       isTyped: Bool = false) -> String {
         format + """
 
 
         These slides are on screen now:
         \(json(current))
         \(asked(changes))
-        The user is looking at slide \(quoted(showing ?? current.first?.id ?? "")) and said, out loud:
+        The user is looking at slide \(quoted(showing ?? current.first?.id ?? "")) and \(isTyped ? "wrote" : "said, out loud"):
         \(quoted(request))
-        The words come from speech recognition and may have mistakes. Do what the user means.
-        - What the user says is right, even if the conversation says otherwise.
+        \(isTyped ? "" : "The words come from speech recognition and may have mistakes. ")Do what the user means.
+        - What the user \(isTyped ? "writes" : "says") is right, even if the conversation says otherwise.
         - Change nothing else. Answer only with slides that change and slides that are new. Slides you leave out stay \
         as they are.
         - A slide that changes is sent whole, with the same id. Keep the ids, order and wording of everything else in it.

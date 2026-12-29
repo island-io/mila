@@ -248,6 +248,54 @@ final class VisualsControllerTests: XCTestCase {
         await visuals.settle()
     }
 
+    // MARK: Writing a change
+
+    func test_a_written_change_reaches_the_drawing_and_the_later_ones() async {
+        let visuals = make()
+        visuals.write("too early")
+        XCTAssertEqual(visuals.state, .idle, "nothing to change yet")
+        ai.answers = [answer("500"), answer("1000", note: "Changed the limit to 1000")]
+        visuals.draw(); await visuals.settle()
+        visuals.write("  ")
+        XCTAssertEqual(visuals.state, .idle)
+
+        visuals.write(" make the limit\n1000 ")
+        XCTAssertEqual(visuals.state, .changing(heard: "make the limit 1000"))
+        visuals.write("one at a time")
+        await visuals.settle()
+        XCTAssertEqual(limit(visuals), "Over 1000?")
+        XCTAssertEqual(visuals.board.latest?.changes, ["make the limit 1000"])
+        XCTAssertNil(visuals.typed)
+        XCTAssertEqual(ai.asked.count, 2)
+        XCTAssertTrue(ai.asked[1].prompt.contains("and wrote:\n\"make the limit 1000\""))
+        XCTAssertFalse(ai.asked[1].prompt.contains("speech recognition"))
+    }
+
+    /// The text box takes the words back, and "Try again" sends them again
+    /// instead of opening the microphone.
+    func test_a_written_change_that_failed_can_be_sent_again() async {
+        let visuals = make()
+        ai.answers = [answer("500"), .failure(Down()), .success("{\"slides\":[]}"), answer("700")]
+        visuals.draw(); await visuals.settle()
+        visuals.write("make it 700"); await visuals.settle()
+        XCTAssertEqual(visuals.state, .failed("The AI didn't answer."))
+        XCTAssertEqual(visuals.typed, "make it 700")
+        visuals.tryAgain(); await visuals.settle()
+        XCTAssertEqual(visuals.state, .failed("Nothing changed for “make it 700”. Try writing it another way."))
+        visuals.tryAgain(); await visuals.settle()
+        XCTAssertEqual(limit(visuals), "Over 700?")
+        XCTAssertNil(visuals.typed)
+    }
+
+    func test_a_spoken_change_after_a_written_one_is_told_apart() async {
+        let visuals = make()
+        ai.answers = [answer("500"), .failure(Down()), answer("700")]
+        visuals.draw(); await visuals.settle()
+        visuals.write("make it 600"); await visuals.settle()
+        await say("make it 700", to: visuals)
+        XCTAssertTrue(ai.asked[2].prompt.contains("said, out loud"))
+    }
+
     func test_nothing_heard_changes_nothing() async {
         let visuals = make()
         ai.answers = [answer("500")]
