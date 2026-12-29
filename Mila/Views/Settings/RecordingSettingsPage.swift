@@ -11,7 +11,7 @@ struct RecordingSettingsPage: View {
     @EnvironmentObject private var remote: RemoteTranscriptionSettings
     @EnvironmentObject private var voiceMemos: VoiceMemosSettings
 
-    @State private var devices: [AudioDeviceManager.Device] = []
+    @ObservedObject private var microphones = InputDeviceList.shared
     @State private var showAdvanced = false
 
     /// Stands for "whatever macOS uses", because a menu tag can't be nil.
@@ -45,9 +45,9 @@ struct RecordingSettingsPage: View {
                 RecordingAdvancedOptions()
             }
         }
-        .onAppear { devices = AudioDeviceManager.inputDevices() }
+        .onAppear { microphones.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            devices = AudioDeviceManager.inputDevices()
+            microphones.refresh()
         }
         // The meter runs only while this page is open. Settings is its own
         // window, so it can't rely on Home starting or stopping it.
@@ -70,10 +70,10 @@ struct RecordingSettingsPage: View {
                 SettingsMenu(label: "Microphone", value: microphoneName) {
                     Picker("Microphone", selection: selectedMicrophone) {
                         Text("Automatic").tag(Self.automatic)
-                        ForEach(devices, id: \.uid) { device in
+                        ForEach(microphones.devices ?? [], id: \.uid) { device in
                             Text(name(of: device)).tag(device.uid)
                         }
-                        if let saved = input.preferredUID, !devices.contains(where: { $0.uid == saved }) {
+                        if let saved = input.preferredUID, microphones.isUnplugged(saved) {
                             Text("Saved microphone (unplugged)").tag(saved)
                         }
                     }
@@ -95,7 +95,8 @@ struct RecordingSettingsPage: View {
 
     private var microphoneName: String {
         guard let saved = input.preferredUID else { return "Automatic" }
-        return devices.first { $0.uid == saved }.map(name(of:)) ?? "Unplugged"
+        if let device = microphones.devices?.first(where: { $0.uid == saved }) { return name(of: device) }
+        return microphones.isUnplugged(saved) ? "Unplugged" : "Saved microphone"
     }
 
     private func name(of device: AudioDeviceManager.Device) -> String {

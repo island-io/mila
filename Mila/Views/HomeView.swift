@@ -256,7 +256,7 @@ private struct RecordingSourceMenu: View {
     @Binding var appAudio: Bool
 
     @EnvironmentObject private var inputSettings: AudioInputSettings
-    @State private var devices: [AudioDeviceManager.Device] = []
+    @ObservedObject private var microphones = InputDeviceList.shared
 
     private enum Source: String, CaseIterable, Identifiable {
         case both = "Mic and app audio"
@@ -289,7 +289,7 @@ private struct RecordingSourceMenu: View {
             .labelsHidden()
             Divider()
             Menu("Microphone") {
-                InputDeviceMenuItems(devices: devices, refresh: refresh)
+                InputDeviceMenuItems()
             }
             .disabled(!microphone)
         } label: {
@@ -299,10 +299,8 @@ private struct RecordingSourceMenu: View {
         .fixedSize()
         .help("App audio is everything playing on this Mac, such as the other people in a meeting.")
         .accessibilityIdentifier("home.record.source.menu")
-        .onAppear(perform: refresh)
+        .onAppear { microphones.refresh() }
     }
-
-    private func refresh() { devices = AudioDeviceManager.inputDevices() }
 }
 
 /// The latest recordings, grouped by day. Its own view so the recording and

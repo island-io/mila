@@ -87,6 +87,7 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 
 ### Menus
 
+- A view gets the microphones from `InputDeviceList.shared`, never from `AudioDeviceManager.inputDevices()`: Core Audio can take 30 seconds a question, and on the main thread that freezes the whole app.
 - A menu with Mila's own look uses `.milaMenu(style)`, never `.menuStyle(.button)` directly: before macOS 27 VoiceOver's press doesn't open such a menu. `MeetingPromptLanguageMenuTests` opens one that way on CI.
 - Every recording row in a list is a `RecordingRow`: ⋯ and then delete under the pointer, and the same as VoiceOver actions. The ⋯ opens `RecordingMenu`, a `PopoverMenu` drawn by Mila. Rows have no right-click menu, and with several rows checked only the bar below the list acts.
 - `MilaAppDelegate.applyChrome` runs on every window of the app, and the menu bar item is one of them. Whatever it sets must skip windows without a title bar (`isChromeExempt`).

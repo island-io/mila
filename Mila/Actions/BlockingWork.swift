@@ -82,6 +82,7 @@ import Foundation
 /// concurrency, it moves where the concurrency lands.
 ///
 /// The other kind of caller blocks on an audio DEVICE rather than a child:
+/// `InputDeviceList` asks for the devices here, one reading at a time, and
 /// `MicrophoneRecorder` and `InputLevelMonitor` run their `AVAudioEngine`
 /// bring-up and teardown here (#436). Each one is started by a user action —
 /// a Record click, a dictation press, a restart of the Settings → Recording level

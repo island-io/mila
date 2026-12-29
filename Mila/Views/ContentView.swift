@@ -779,18 +779,18 @@ private struct SidebarToggleItem: ToolbarContent {
 /// Swaps the microphone during a recording, without opening Settings.
 private struct InputDevicePickerToolbarItem: View {
     @EnvironmentObject private var settings: AudioInputSettings
-    @State private var devices: [AudioDeviceManager.Device] = []
+    @ObservedObject private var microphones = InputDeviceList.shared
 
     var body: some View {
         Menu {
-            InputDeviceMenuItems(devices: devices, refresh: refresh)
+            InputDeviceMenuItems()
         } label: {
             MenuLabel(icon: .mic, text: displayName)
         }
         .milaMenu(.milaPlain)
         .fixedSize()
         .help("Microphone used for new recordings and dictation")
-        .onAppear(perform: refresh)
+        .onAppear { microphones.refresh() }
     }
 
     /// Short label shown in the closed menu. Picks the pinned device's
@@ -798,24 +798,18 @@ private struct InputDevicePickerToolbarItem: View {
     /// (an empty-looking toolbar item is easy to miss).
     private var displayName: String {
         guard let uid = settings.preferredUID,
-              let device = devices.first(where: { $0.uid == uid }) else {
+              let device = microphones.devices?.first(where: { $0.uid == uid }) else {
             return "Auto"
         }
         return device.name
     }
-
-    private func refresh() {
-        devices = AudioDeviceManager.inputDevices()
-    }
 }
 
 /// The microphone choices, shared by the toolbar item and Home's source menu.
-/// The owner keeps the device list: state inside a menu's content doesn't
-/// reliably outlive the menu.
+/// The owner asks for the devices when it comes up.
 struct InputDeviceMenuItems: View {
     @EnvironmentObject private var settings: AudioInputSettings
-    let devices: [AudioDeviceManager.Device]
-    let refresh: () -> Void
+    @ObservedObject private var microphones = InputDeviceList.shared
 
     /// Sentinel UID for "follow the system default".
     private static let autoTag = "__auto__"
@@ -823,18 +817,17 @@ struct InputDeviceMenuItems: View {
     var body: some View {
         Picker("Input", selection: binding) {
             Text("Automatic (system default)").tag(Self.autoTag)
-            ForEach(devices, id: \.uid) { device in
+            ForEach(microphones.devices ?? [], id: \.uid) { device in
                 Text(label(for: device)).tag(device.uid)
             }
-            if let pinned = settings.preferredUID,
-               devices.first(where: { $0.uid == pinned }) == nil {
+            if let pinned = settings.preferredUID, microphones.isUnplugged(pinned) {
                 Text("Saved device (unplugged)").tag(pinned)
             }
         }
         .pickerStyle(.inline)
         .labelsHidden()
         Divider()
-        Button("Refresh device list", action: refresh)
+        Button("Refresh device list") { microphones.refresh() }
     }
 
     private var binding: Binding<String> {

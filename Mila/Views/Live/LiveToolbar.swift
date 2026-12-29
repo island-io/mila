@@ -152,13 +152,13 @@ private struct LiveMoreMenu: View {
     @EnvironmentObject private var actions: QuickActionsController
     @EnvironmentObject private var liveAISettings: LiveAISettings
     @EnvironmentObject private var llmSettings: LLMSettings
-    @State private var devices: [AudioDeviceManager.Device] = []
+    @ObservedObject private var microphones = InputDeviceList.shared
     @State private var isEditingNotes = false
 
     var body: some View {
         Menu {
             Menu("Microphone") {
-                InputDeviceMenuItems(devices: devices) { devices = AudioDeviceManager.inputDevices() }
+                InputDeviceMenuItems()
             }
             Picker("Folder", selection: $actions.nextRecordingFolder) {
                 Text("No folder").tag(String?.none)
@@ -180,7 +180,7 @@ private struct LiveMoreMenu: View {
         .help("More")
         .accessibilityLabel("More")
         .accessibilityIdentifier("liveAI.more")
-        .onAppear { devices = AudioDeviceManager.inputDevices() }
+        .onAppear { microphones.refresh() }
         .popover(isPresented: $isEditingNotes, arrowEdge: .bottom) {
             LiveNotesEditor(notes: $liveAISettings.meetingContext)
         }
