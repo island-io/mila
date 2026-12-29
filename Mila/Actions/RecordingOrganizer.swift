@@ -352,9 +352,8 @@ final class RecordingOrganizer: ObservableObject {
         guard llm.isConfigured, !asked.contains(id),
               let recording = live(id), let pending = recording.pendingOrganizing else { return false }
         if let answer = answers[id], !pending.wantsName || !answer.name.isEmpty { return false }
-        // Recordings older than `automaticSince` get no summary by themselves.
-        return !llm.runsByItself
-            || awaitingSummary.contains(id) && recording.createdAt >= llm.automaticSince ?? .distantPast
+        // Recordings from before the AI get no summary by themselves.
+        return !llm.runsByItself || awaitingSummary.contains(id) && !llm.isFromBefore(recording)
     }
 
     private func work(on id: UUID) async {
