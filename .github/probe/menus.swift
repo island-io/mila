@@ -2,6 +2,28 @@ import SwiftUI
 import AppKit
 struct Style: ButtonStyle { func makeBody(configuration: Configuration) -> some View { configuration.label.padding(8).background(Color.gray, in: Capsule()) } }
 struct Items: View { var body: some View { Button("one"){}; Button("two"){} } }
+final class Anchor: NSView {
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  var center: NSPoint { convert(NSPoint(x: bounds.midX, y: bounds.midY), to: nil) }
+  func showMenu() {
+    guard let window else { return print("no window") }
+    let hit = window.contentView?.accessibilityHitTest(window.convertPoint(toScreen: center))
+    let ok = (hit as AnyObject).accessibilityPerformShowMenu?()
+    print("  hit", type(of: hit as Any), ok as Any)
+  }
+  func click() {
+    guard let window else { return }
+    for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+      if let e = NSEvent.mouseEvent(with: t, location: center, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) { window.sendEvent(e) }
+    }
+  }
+}
+final class Box { weak var view: Anchor? }
+struct AnchorView: NSViewRepresentable { let box: Box
+  func makeNSView(context: Context) -> Anchor { let v = Anchor(); box.view = v; return v }
+  func updateNSView(_ v: Anchor, context: Context) { box.view = v } }
+struct Press: ViewModifier { let clicks: Bool; @State var box = Box()
+  func body(content: Content) -> some View { content.background(AnchorView(box: box).accessibilityHidden(true)).accessibilityAction { clicks ? box.view?.click() : box.view?.showMenu() } } }
 struct L: View { var body: some View { HStack { Text("val"); Image(systemName:"chevron.down").accessibilityHidden(true) } } }
 struct V: View {
   @State var sel = 1
@@ -28,6 +50,12 @@ struct V: View {
         .accessibilityRepresentation { Menu("Name") { Items() }.accessibilityIdentifier("J-representation-menu") }
       Menu { Items() } label: { L() }.menuStyle(.button).buttonStyle(Style()).menuIndicator(.hidden).fixedSize()
         .accessibilityElement(children: .combine).accessibilityLabel(Text("Name")).accessibilityIdentifier("K-combine")
+      Menu { Items() } label: { L() }.menuStyle(.button).buttonStyle(Style()).menuIndicator(.hidden).fixedSize()
+        .modifier(Press(clicks: false)).accessibilityLabel(Text("Name")).accessibilityIdentifier("M-press-shows")
+      Menu { Items() } label: { L() }.menuStyle(.button).buttonStyle(Style()).menuIndicator(.hidden).fixedSize()
+        .modifier(Press(clicks: true)).accessibilityLabel(Text("Name")).accessibilityIdentifier("N-press-clicks")
+      Menu { Items() } label: { L() }.menuStyle(.button).buttonStyle(Style()).menuIndicator(.hidden).fixedSize()
+        .modifier(Press(clicks: false)).accessibilityLabel(Text("Name")).accessibilityIdentifier("O-disabled").disabled(true)
       ZStack {
         Menu { Items() } label: { L() }.menuStyle(.button).buttonStyle(Style()).menuIndicator(.hidden).fixedSize().accessibilityHidden(true)
         Menu("Name") { Items() }.fixedSize().opacity(0.02).allowsHitTesting(false).accessibilityIdentifier("L-hidden-default")
@@ -45,7 +73,7 @@ MainActor.assumeIsolated {
   NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { n in opened += 1; let m = n.object as! NSMenu
     RunLoop.main.perform(inModes: [.common, .eventTracking]) { m.cancelTracking() } }
   for panel in [true, false] {
-    let r = NSRect(x: 100, y: 200, width: 300, height: 460)
+    let r = NSRect(x: 100, y: 200, width: 300, height: 600)
     let p: NSWindow = panel ? NSPanel(contentRect: r, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
       : NSWindow(contentRect: r, styleMask: [.titled], backing: .buffered, defer: false)
     p.isReleasedWhenClosed = false
