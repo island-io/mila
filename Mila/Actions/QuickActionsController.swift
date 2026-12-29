@@ -536,12 +536,7 @@ final class QuickActionsController: ObservableObject {
             quickActionsLog.log("toggleRecord ignored — stop in progress")
             return
         }
-        if case .recording = activeJob {
-            await stopRecording()
-        } else if case .recordingMic = activeJob {
-            // Legacy state — shouldn't happen now that Home only routes
-            // through this method, but covers a stale ActiveJob from an
-            // in-flight session that started under an older code path.
+        if isRecording {
             await stopRecording()
         } else if case .starting = activeJob {
             // The previous click is still bringing capture up. Neither a
@@ -1046,6 +1041,19 @@ final class QuickActionsController: ObservableObject {
     // exists for the menu command + UI tests.
     func toggleVoiceMemo() async {
         await toggleRecord(withSystemAudio: false)
+    }
+
+    /// What ⌘N does now, for the File menu.
+    var voiceMemoMenuTitle: String {
+        if isStartingRecording { return "Starting Recording…" }
+        return isRecording ? "Stop Recording" : "New Voice Memo"
+    }
+
+    /// `stops` is what the menu item said when it was pressed. A recording
+    /// that ended or began meanwhile must not turn it into the opposite.
+    func voiceMemoMenuPressed(stops: Bool) async {
+        guard isRecording == stops else { return }
+        await toggleVoiceMemo()
     }
 
     /// Returns true iff microphone access is granted (or was just granted

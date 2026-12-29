@@ -56,6 +56,28 @@ final class QuickActionsControllerTests: XCTestCase {
         try await super.tearDown()
     }
 
+    // MARK: - ⌘N
+
+    func test_the_menu_item_says_what_it_does_and_does_only_that() async throws {
+        // Never the real microphone, also when this fails.
+        controller.microphonePermissionOverride = { XCTFail("starts a recording"); return false }
+        XCTAssertEqual(controller.voiceMemoMenuTitle, "New Voice Memo")
+        let url = store.freshAudioURL()
+        try TestSupport.writeStereo48kSineWav(at: url, durationSeconds: 0.6)
+        await controller.startFakeRecordingForTesting(outputURL: url)
+        XCTAssertEqual(controller.voiceMemoMenuTitle, "Stop Recording")
+
+        // Pressed while it still said "New Voice Memo".
+        await controller.voiceMemoMenuPressed(stops: false)
+        XCTAssertTrue(controller.isRecording)
+        await controller.voiceMemoMenuPressed(stops: true)
+        XCTAssertFalse(controller.isRecording)
+        XCTAssertEqual(controller.voiceMemoMenuTitle, "New Voice Memo")
+        await controller.voiceMemoMenuPressed(stops: true)
+        await controller.awaitFinalizeTails()
+        await service.waitForIdle()
+    }
+
     // MARK: - Join and transcribe
 
     func test_a_meeting_opens_only_when_the_recording_can_start() async {

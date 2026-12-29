@@ -1285,11 +1285,12 @@ struct MilaApp: App {
                 // press registered (#293). `actions` is a `@StateObject` on
                 // this App, so its one-shot `.starting` publish re-evaluates
                 // this menu like any other job transition already does.
-                Button(actions.isStartingRecording ? "Starting Recording…" : "New Voice Memo") {
-                    Task { await actions.toggleVoiceMemo() }
+                let stops = actions.isRecording
+                Button(actions.voiceMemoMenuTitle) {
+                    Task { await actions.voiceMemoMenuPressed(stops: stops) }
                 }
                 .keyboardShortcut("n", modifiers: .command)
-                .disabled(actions.isStartingRecording)
+                .disabled(actions.isStartingRecording || actions.isStoppingRecording)
                 Button("Open Audio File…") {
                     Task { await actions.openFiles() }
                 }
