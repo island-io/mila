@@ -480,6 +480,17 @@ final class TranscriptionDeferralTests: XCTestCase {
         XCTAssertEqual(restored.fullText, "an earlier, complete transcript")
     }
 
+    /// It said "The operation couldn't be completed" and not which recording.
+    func test_a_missing_audio_file_is_told_in_plain_words() async throws {
+        let id = try makeFinished("Weekly")
+        try FileManager.default.removeItem(at: store.audioURL(for: row(id)))
+        service.reprocess(id, withAI: false)
+        await service.waitForIdle()
+        XCTAssertEqual(service.lastErrorTitle, "Couldn't transcribe “Weekly”")
+        XCTAssertEqual(service.lastError, Recording.missingAudioFailureReason)
+        XCTAssertEqual(try row(id).status, .completed, "it still has its transcript")
+    }
+
     /// The same stop, after a relaunch (island-io/mila#320). The re-run was
     /// set up, the app quit before it finished, and the launch sweep handed
     /// the `.pending` row straight back to a fresh worker — nothing in the new

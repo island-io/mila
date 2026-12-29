@@ -2469,9 +2469,11 @@ final class TranscriptionService: ObservableObject {
             // `.failed` also keeps the reason on it (#376): `lastError` is
             // one alert, and a background pass (a Voice Memo import, the
             // launch recovery) usually raises it with nobody looking.
-            let reason = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            let reason = store.hasAudioFile(working)
+                ? (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                : Recording.missingAudioFailureReason
             settleFailedPass(id: recording.id, reason: reason)
-            lastError = "Transcription failed: \(reason)"
+            report(reason, title: "Couldn't transcribe \u{201C}\(working.title)\u{201D}")
         }
     }
 

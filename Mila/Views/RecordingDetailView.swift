@@ -286,7 +286,8 @@ struct RecordingDetailView: View {
     }
 
     private var moreMenu: some View {
-        Menu {
+        let hasAudio = store.hasAudioFile(recording)
+        return Menu {
             if hasNotes || llmSettings.isConfigured {
                 Button("Copy summary and action items") { copyOverview() }
                     .disabled(!hasOverviewToCopy)
@@ -297,14 +298,16 @@ struct RecordingDetailView: View {
                 Divider()
             }
             Button("Share with another Mila user\u{2026}") { shareForMila() }
-                .disabled(!RecordingShareExporter.canExport(recording))
+                .disabled(!RecordingShareExporter.canExport(recording) || !hasAudio)
             ShareLink(item: store.audioURL(for: recording)) { Text("Share audio\u{2026}") }
+                .disabled(!hasAudio)
             Button("Save subtitles\u{2026}") { exportSRT() }
                 .disabled(recording.segments.isEmpty || transcription.hasUnfinishedTranscript(recording))
             Divider()
             Button("Re-process") { reprocess() }
-                .disabled(isTranscriptionBusy)
+                .disabled(isTranscriptionBusy || !hasAudio)
             reprocessInMenu
+            if !hasAudio { Text("The audio file is missing.") }
         } label: {
             MilaIcon.more.menuLabel(size: 18)
         }
@@ -324,7 +327,7 @@ struct RecordingDetailView: View {
             Divider()
             MoreLanguagesButton()
         }
-        .disabled(isTranscriptionBusy)
+        .disabled(isTranscriptionBusy || !store.hasAudioFile(recording))
     }
 
     private func reprocess(in language: RecordingLanguage? = nil) {

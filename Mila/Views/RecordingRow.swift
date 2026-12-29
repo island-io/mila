@@ -166,14 +166,20 @@ struct RecordingMenu: View {
 
     var body: some View {
         switch page {
-        case .main: PopoverMenu(items: items, close: close)
+        case .main: PopoverMenu(items: items, note: note, close: close)
         case .folders: PopoverMenu(items: folderItems, close: close)
         case .languages: PopoverMenu(items: languageItems, close: close)
         }
     }
 
+    /// Why some items are off.
+    var note: String? {
+        store.hasAudioFile(recording) ? nil : "The audio file is missing."
+    }
+
     var items: [PopoverMenu.Item] {
-        let isBusy = transcription.isBusy(recording.id)
+        let hasAudio = store.hasAudioFile(recording)
+        let canReprocess = hasAudio && !transcription.isBusy(recording.id)
         var items: [PopoverMenu.Item] = [
             .init("Move to folder", icon: .folder, detail: .opensMore, staysOpen: true) { page = .folders },
         ]
@@ -183,18 +189,18 @@ struct RecordingMenu: View {
             })
         }
         items += [
-            .init("Re-process", icon: .again, isEnabled: !isBusy, startsGroup: items.count == 1,
+            .init("Re-process", icon: .again, isEnabled: canReprocess, startsGroup: items.count == 1,
                   help: llm.isConfigured ? "Makes the transcript, summary and name again"
                                          : "Makes the transcript again") {
                 transcription.reprocess(recording.id, withAI: llm.isConfigured)
             },
-            reprocessInAnotherLanguage(isEnabled: !isBusy),
+            reprocessInAnotherLanguage(isEnabled: canReprocess),
             .init("Share with another Mila user…", icon: .importFile,
-                  isEnabled: RecordingShareExporter.canExport(recording), startsGroup: true, action: share),
+                  isEnabled: hasAudio && RecordingShareExporter.canExport(recording), startsGroup: true, action: share),
             .init("Save subtitles…", icon: .list,
                   isEnabled: !recording.segments.isEmpty && !transcription.hasUnfinishedTranscript(recording),
                   action: saveSubtitles),
-            .init("Show in Finder", icon: .out) {
+            .init("Show in Finder", icon: .out, isEnabled: hasAudio) {
                 NSWorkspace.shared.activateFileViewerSelecting([store.audioURL(for: recording)])
             },
         ]
@@ -291,6 +297,8 @@ struct PopoverMenu: View {
     }
 
     let items: [Item]
+    /// A line below the items.
+    var note: String?
     let close: () -> Void
 
     @State private var highlighted: Int?
@@ -305,6 +313,14 @@ struct PopoverMenu: View {
                             Theme.line.frame(height: 1).padding(.vertical, 5).padding(.horizontal, 8)
                         }
                         row(item, index).id(index)
+                    }
+                    if let note {
+                        Text(note)
+                            .font(Theme.small)
+                            .foregroundStyle(Theme.muted)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 7)
                     }
                 }
                 .padding(7)

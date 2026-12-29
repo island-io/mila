@@ -360,6 +360,11 @@ final class RecordingStore: ObservableObject {
         recordingsDirectory.appendingPathComponent(recording.audioFileName)
     }
 
+    /// False when the file was deleted, or its drive isn't connected.
+    func hasAudioFile(_ recording: Recording) -> Bool {
+        fileManager.fileExists(atPath: audioURL(for: recording).path)
+    }
+
     /// Total bytes used by recording audio files on disk — drives the
     /// storage cap (`RecordingStorageSettings.limitBytes`). Sums the audio
     /// files of all known recordings (trashed included; they occupy disk

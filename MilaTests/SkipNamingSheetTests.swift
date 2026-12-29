@@ -252,6 +252,8 @@ final class SkipNamingSheetTests: XCTestCase {
         setScreenReader(true)
         defer { setScreenReader(false) }
         let recording = liveRecording("hello", status: .running)
+        let audio = store.audioURL(for: recording)
+        try Data([0]).write(to: audio)
         func enabledItems() throws -> [String] {
             let menu = RecordingMenu(recording: recording, close: {}, newFolder: {}, shareWithVoices: { _ in })
             let main = MainWindow(controller: controller, store: store, content: withPageObjects(menu))
@@ -263,11 +265,14 @@ final class SkipNamingSheetTests: XCTestCase {
                 element.accessibilityChildren?()?.forEach { visit($0 as AnyObject) }
             }
             visit(try XCTUnwrap(main.window.contentView))
-            return found.filter { !["Move to folder", "Show in Finder", "Stop transcribing"].contains($0) }
+            return found.filter { !["Move to folder", "Stop transcribing"].contains($0) }
         }
-        XCTAssertEqual(try enabledItems(), ["Re-process", "Re-process in English", "Save subtitles…"])
+        XCTAssertEqual(try enabledItems(), ["Re-process", "Re-process in English", "Save subtitles…", "Show in Finder"])
+        try FileManager.default.removeItem(at: audio)
+        XCTAssertEqual(try enabledItems(), ["Save subtitles…"], "the rest needs the audio file")
+        try Data([0]).write(to: audio)
         service.beginPreparingTranscript(recording.id)
-        XCTAssertEqual(try enabledItems(), [])
+        XCTAssertEqual(try enabledItems(), ["Show in Finder"])
     }
 
     func test_the_arrow_keys_skip_what_cannot_be_picked() {
