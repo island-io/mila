@@ -194,6 +194,57 @@ final class DiagnosticReporterTests: XCTestCase {
         XCTAssertFalse(json.contains("oat-secret"))
     }
 
+    /// People type personal things into settings, so a text is in the report
+    /// only when `plainTextSettings` says so. That includes ones nobody has
+    /// thought of yet.
+    func test_scopedSettings_reports_text_as_a_length_unless_it_is_known_to_be_safe() throws {
+        let personal = "Dana Example, dana@example.com"
+        let keys = ["llm.about", "llm.drawing.style", "llm.extraArgs", "speakers.myName", "sharing.exporterName",
+                    "afterMeeting.custom.text", "afterMeeting.gmail.myAddress", "obsidian.subfolder",
+                    "obsidian.git.branch", "llm.aSettingAddedTomorrow"]
+        var defaults: [String: Any] = Dictionary(uniqueKeysWithValues: keys.map { ($0, personal) })
+        defaults["afterMeeting.custom.tools"] = [personal, "mcp__x__y"]
+        defaults["meetingDetection.appModes"] = [personal: personal]
+        defaults["assistant.connection.slack"] = Data(personal.utf8)
+        defaults["afterMeeting.gmail.everyone"] = true
+        defaults["setup.finished"] = true
+        defaults["folders.sort.offerEnded"] = true
+        let scoped = DiagnosticReporter.scopedSettings(from: defaults)
+
+        for key in keys { XCTAssertEqual(scoped[key] as? String, "<30 chars>", key) }
+        XCTAssertEqual(scoped["afterMeeting.custom.tools"] as? String, "<2 entries>")
+        XCTAssertEqual(scoped["meetingDetection.appModes"] as? String, "<1 entries>")
+        XCTAssertEqual(scoped["assistant.connection.slack"] as? String, "<30 bytes>")
+        for key in ["afterMeeting.gmail.everyone", "setup.finished", "folders.sort.offerEnded"] {
+            XCTAssertEqual(scoped[key] as? Bool, true, key)
+        }
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: scoped), as: UTF8.self)
+        XCTAssertFalse(json.contains("Dana") || json.contains("dana"), json)
+    }
+
+    func test_scopedSettings_leaves_the_home_folder_and_an_addresss_token_out() {
+        let scoped = DiagnosticReporter.scopedSettings(from: [
+            "llm.executablePath": NSHomeDirectory() + "/bin/claude",
+            "llm.openai.baseURL": "https://dana:pw@models.example.com/v1?key=not-real",
+        ])
+        XCTAssertEqual(scoped["llm.executablePath"] as? String, "~/bin/claude")
+        XCTAssertEqual(scoped["llm.openai.baseURL"] as? String, "https://models.example.com/v1")
+    }
+
+    func test_buildReport_has_no_folder_names() async throws {
+        let folder = try XCTUnwrap(store.createFolder("Acme layoffs"))
+        store.add(Recording(title: "Demo", duration: 1, source: .microphone, audioFileName: "demo.wav", folder: folder))
+        let zip = try await DiagnosticReporter.buildReport(store: store, diarization: nil)
+        defer { try? FileManager.default.removeItem(at: zip.deletingLastPathComponent()) }
+        let unzipped = try unzip(zip)
+        defer { try? FileManager.default.removeItem(at: unzipped) }
+        for (name, expected) in [("folders.json", #""name_length" : 12"#), ("recordings.json", #""folder" : 0"#)] {
+            let body = try String(contentsOf: locate(named: name, under: unzipped), encoding: .utf8)
+            XCTAssertFalse(body.contains("Acme"), name)
+            XCTAssertTrue(body.contains(expected), body)
+        }
+    }
+
     // MARK: - Test helpers
 
     /// Extract `zip` into a fresh temp directory and return its URL.

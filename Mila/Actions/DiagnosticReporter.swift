@@ -18,10 +18,11 @@ import OSLog
 ///   - `logs/process.log`        — recent OSLog entries from this process
 ///   - `recordings.json`         — metadata (titles, durations, statuses)
 ///                                  but NOT transcript text or audio
-///   - `folders.json`            — folder list (already metadata-only)
+///   - `folders.json`            — the length of each folder's name
 ///   - `settings.json`           — every Mila-namespaced UserDefaults key
 ///                                 (`exportedSettingsPrefixes`); credentials
-///                                 redacted, prompt text as lengths only
+///                                 redacted, text as lengths only unless
+///                                 it is in `plainTextSettings`
 ///   - `diarization-health.txt`  — the last health-check result
 ///   - `crash-reports/`          — the 5 most recent .ips files matching
 ///                                 Mila / IslandWhisper / IvritWhisper
@@ -30,8 +31,8 @@ import OSLog
 /// Things deliberately **NOT** included:
 ///   - Audio files (too big + sensitive)
 ///   - Transcript sidecar `.txt` files (sensitive)
-///   - The text of the user's AI prompts (only their length — people paste
-///     meeting agendas into them)
+///   - Anything the user typed: AI prompts, their name and address, folder
+///     names (only the length — people paste meeting agendas into prompts)
 ///   - LLM CLI executables, model weights, etc.
 @MainActor
 enum DiagnosticReporter {
@@ -101,8 +102,8 @@ enum DiagnosticReporter {
           system-info.txt        macOS + hardware + app version
           logs/process.log       Recent OSLog entries from this run
           recordings.json        Recording metadata (no audio, no transcripts)
-          folders.json           User-created folder list
-          settings.json          App preferences (no auth tokens; prompt text as lengths)
+          folders.json           How long each folder's name is (not the names)
+          settings.json          App preferences (no auth tokens; what you typed as lengths)
           diarization-health.txt Speaker-detection pipeline status
           crash-reports/         Up to 5 most recent .ips files
 
@@ -111,7 +112,8 @@ enum DiagnosticReporter {
           - Transcript text (.txt sidecars)
           - LLM CLI executables or output
           - HuggingFace / cloud auth tokens, API keys
-          - The text of your AI prompts (only their length)
+          - What you typed: AI prompts, about you, your name and address,
+            folder names (only how long they are)
 
         Send this zip to whoever is helping you diagnose the issue.
         """
@@ -144,7 +146,7 @@ enum DiagnosticReporter {
     private static func writeRecordingsMetadata(at dir: URL, store: RecordingStore) throws {
         // Strip transcript text + segment text — we want counts + sizes, not
         // anything the user might consider private.
-        let scrubbed: [[String: Any]] = store.recordings.map(scrubbedDict(for:))
+        let scrubbed: [[String: Any]] = store.recordings.map { scrubbedDict(for: $0, folders: store.folders) }
         let summary: [String: Any] = [
             "total_recordings": store.recordings.count,
             "non_trashed": store.recordings.filter { !$0.isTrashed }.count,
@@ -166,7 +168,7 @@ enum DiagnosticReporter {
     /// `writeRecordingsMetadata` so the compiler can type-check it on its
     /// own (a single dict literal of this size triggered "unable to
     /// type-check in reasonable time").
-    private static func scrubbedDict(for rec: Recording) -> [String: Any] {
+    private static func scrubbedDict(for rec: Recording, folders: [String]) -> [String: Any] {
         var dict: [String: Any] = [:]
         dict["id"] = rec.id.uuidString
         dict["title_length"] = rec.title.count
@@ -179,14 +181,15 @@ enum DiagnosticReporter {
         dict["model_name"] = rec.modelName ?? NSNull()
         dict["status"] = rec.status.rawValue
         dict["is_trashed"] = rec.isTrashed
-        dict["folder"] = rec.folder ?? NSNull()
+        // Its place in folders.json: a folder is often named after a client.
+        dict["folder"] = rec.folder.map { folders.firstIndex(of: $0) ?? -1 } ?? NSNull()
         dict["segment_count"] = rec.segments.count
         dict["full_text_length"] = rec.fullText.count
         return dict
     }
 
     private static func writeFolders(at dir: URL, store: RecordingStore) throws {
-        let data = try JSONSerialization.data(withJSONObject: store.folders,
+        let data = try JSONSerialization.data(withJSONObject: store.folders.map { ["name_length": $0.count] },
                                               options: [.prettyPrinted])
         try data.write(to: dir.appendingPathComponent("folders.json"))
     }
@@ -210,16 +213,30 @@ enum DiagnosticReporter {
     /// zip, not against Mila's own settings; what is sensitive in Mila's
     /// settings is handled per value in `scopedSettings`.
     ///
-    /// `speakers.` matches only `speakers.voiceRecognition.enabled` —
-    /// `speakers.known.*` are accessibility identifiers, not defaults keys.
     /// `coreml.` is `coreml.compiled.<model>`, written by the whisper engine.
     static let exportedSettingsPrefixes: [String] = [
-        "audio.", "audioInput.", "bundle.", "claudeSetup.", "coreml.",
-        "detail.", "diarization.", "downloads.", "home.", "hotkeys.", "liveAI.", "llm.",
-        "mcp.", "meetingDetection.", "model.", "obsidian.", "recording.",
-        "recordings.", "remote.", "rename.", "speakers.", "storage.",
+        "afterMeeting.", "assistant.", "audio.", "audioInput.", "bundle.", "claudeSetup.", "coreml.",
+        "detail.", "diarization.", "downloads.", "folders.", "home.", "hotkey.", "liveAI.", "llm.",
+        "mcp.", "meetingDetection.", "menuBar.", "model.", "obsidian.", "organizer.", "recording.",
+        "recordings.", "remote.", "rename.", "setup.", "sharing.", "sidebar.", "speakers.", "storage.",
         "transcription.", "updates.", "voiceMemos.", "whatsNew.",
         "selectedModelName"
+    ]
+
+    /// The settings whose text is in the report as it is: names of models,
+    /// languages, programs and servers. Every other text is reported as its
+    /// length, so a new setting that holds something the user typed is
+    /// private without anyone having to think of this file.
+    static let plainTextSettings: Set<String> = [
+        "claudeSetup.installedVersion", "claudeSetup.verifiedBinaryPath", "claudeSetup.verifiedVersion",
+        "diarization.pythonPath", "diarization.verifiedPythonPath",
+        "liveAI.model", "liveAI.outputLanguage",
+        "llm.executablePath", "llm.model", "llm.openai.baseURL", "llm.openai.modelName",
+        "llm.openai.provider", "llm.tool",
+        "meetingDetection.autoStartBundleIDs", "meetingDetection.disabledBundleIDs",
+        "model.declinedNames", "recording.language", "recording.languages",
+        "remote.endpoint", "remote.model", "remote.model.en",
+        "selectedModelName", "transcription.backend", "whatsNew.lastSeenVersion"
     ]
 
     /// The `settings.json` payload for a defaults dictionary. Pure, so the
@@ -231,17 +248,16 @@ enum DiagnosticReporter {
     ///     `apikey`, `password`) is `<redacted>` — the remote bearer token and
     ///     the OpenAI key live in the Keychain anyway, but a future key that
     ///     did not would still be covered;
-    ///   - any `…prompt…` key is reported as `<N chars>`: prompts are
-    ///     user-authored text, and people paste meeting agendas into them
-    ///     (that is how "the summary mentions last week's call" reports
-    ///     usually resolve). The length still shows whether one is set and
-    ///     whether it is the default's size;
     ///   - `llm.summary.contextFile` is a path the user chose, and a path
     ///     names folders and projects: reported as set / not set;
-    ///   - `obsidian.writtenIndex` maps recording ids to vault paths derived
-    ///     from recording titles — reported as an entry count;
-    ///   - everything else goes through `sanitizedValue` (Data, i.e.
-    ///     security-scoped bookmarks, becomes a byte count).
+    ///   - what is in `plainTextSettings` is there as it is, except that
+    ///     the user's home folder and what an address can carry besides the
+    ///     server (a password, a token) are left out;
+    ///   - any other text is `<N chars>` and any other list `<N entries>`.
+    ///     The length still shows whether a prompt is set and whether it is
+    ///     the default's size;
+    ///   - numbers and switches are there as they are, and Data
+    ///     (security-scoped bookmarks) is a byte count.
     static func scopedSettings(from defaults: [String: Any]) -> [String: Any] {
         var scoped: [String: Any] = [:]
         for (key, value) in defaults {
@@ -250,33 +266,33 @@ enum DiagnosticReporter {
             if lower.contains("token") || lower.contains("secret")
                 || lower.contains("apikey") || lower.contains("password") {
                 scoped[key] = "<redacted>"
-            } else if lower.contains("prompt"), let text = value as? String {
-                scoped[key] = "<\(text.count) chars>"
             } else if key == "llm.summary.contextFile", let path = value as? String {
                 scoped[key] = path.isEmpty ? "<not set>" : "<set>"
-            } else if key == "obsidian.writtenIndex" {
-                let count = (value as? [String: Any])?.count ?? (value as? [Any])?.count ?? 0
-                scoped[key] = "<\(count) entries>"
             } else {
-                scoped[key] = sanitizedValue(value)
+                scoped[key] = reported(value, asText: plainTextSettings.contains(key))
             }
         }
         return scoped
     }
 
-    /// JSON only encodes specific types — translate the catch-alls we get
-    /// from `UserDefaults` into something `JSONSerialization` accepts.
-    private static func sanitizedValue(_ value: Any) -> Any {
+    /// Also makes it something `JSONSerialization` accepts.
+    private static func reported(_ value: Any, asText: Bool) -> Any {
         switch value {
-        case let v as String: return v
+        case let v as String: return asText ? withoutPersonalParts(v) : "<\(v.count) chars>"
         case let v as NSNumber: return v
-        case let v as Bool: return v
         case let v as Date: return ISO8601DateFormatter().string(from: v)
         case let v as Data: return "<\(v.count) bytes>"
-        case let v as [Any]: return v.map(sanitizedValue)
-        case let v as [String: Any]: return v.mapValues(sanitizedValue)
-        default: return String(describing: value)
+        case let v as [Any]: return asText ? v.map { reported($0, asText: true) } : "<\(v.count) entries>"
+        case let v as [String: Any]: return "<\(v.count) entries>"
+        default: return "<\(type(of: value))>"
         }
+    }
+
+    private static func withoutPersonalParts(_ text: String) -> String {
+        guard text.contains("://") else { return (text as NSString).abbreviatingWithTildeInPath }
+        guard var address = URLComponents(string: text) else { return "<\(text.count) chars>" }
+        (address.user, address.password, address.query, address.fragment) = (nil, nil, nil, nil)
+        return address.string ?? "<\(text.count) chars>"
     }
 
     private static func writeLogs(at dir: URL) async throws {
