@@ -77,8 +77,12 @@ final class FolderSorter: ObservableObject {
         var unsure: [UUID]?
         /// The second look still has to pick its folders.
         var needsMoreFolders: Bool?
-        /// How many fit in no folder in the end. Nil when it was stopped.
+        /// All that fit in no folder so far, and how many that were in the
+        /// end. The number is nil when the sort was stopped.
+        var misfits: Set<UUID>?
         var fitNone: Int?
+        /// The folders there were at the start.
+        var original: [String]?
     }
 
     static let batch = 20
@@ -87,6 +91,8 @@ final class FolderSorter: ObservableObject {
     private static let minSecondLook = 5
     /// Names in the call that picks the folders.
     private static let maxNames = 600
+    /// Characters in that call for what the recordings are about.
+    private static let maxAbout = 24_000
     private static let maxFailures = 3
     var retryDelay = Duration.seconds(5)
 
@@ -182,7 +188,7 @@ final class FolderSorter: ObservableObject {
         switch state {
         case .running(0, let total): return "Looking at \(total) recording\(total == 1 ? "" : "s")"
         case .running(let done, let total) where job?.needsMoreFolders == true:
-            return "\(done) of \(total) done. Looking for folders for the rest."
+            return "\(done) of \(total) done. Looking for folders for the rest"
         case .running(let done, let total): return "\(done) of \(total) done"
         case .waiting(let why), .failed(let why): return why + done
         case .idle: return nil
@@ -208,6 +214,8 @@ final class FolderSorter: ObservableObject {
                   before: Dictionary(before, uniquingKeysWith: { $1 }),
                   lessons: history.corrections(in: store.recordings))
         job?.unsure = []
+        job?.misfits = []
+        job?.original = store.folders
         guard save() else {
             // The last sort can still be undone.
             job = previous
@@ -333,7 +341,7 @@ final class FolderSorter: ObservableObject {
         while isCurrent(id), let job, !job.isOver, reasonToWait == nil {
             do {
                 if job.folders == nil || job.needsMoreFolders == true {
-                    try await pickFolders(job)
+                    try await pickFolders(job, short: failures > 0)
                 } else {
                     try await sortNext(job, Self.batch(after: failures))
                     skipped = 0
@@ -359,7 +367,7 @@ final class FolderSorter: ObservableObject {
                 }
                 guard failures < Self.maxFailures else {
                     // Everything else is sorted. More folders were an extra.
-                    if error is Unreadable, job.needsMoreFolders == true {
+                    if job.needsMoreFolders == true {
                         do { return try finish() } catch { return show(.failed(NotSaved.message)) }
                     }
                     return show(.failed(error is Unreadable ? "The AI sent answers Mila couldn't read."
@@ -385,16 +393,18 @@ final class FolderSorter: ObservableObject {
 
     /// Picks the folders from all the names at once. Filing one batch after
     /// another without this makes a folder for nearly every meeting.
-    private func pickFolders(_ job: Job) async throws {
+    private func pickFolders(_ job: Job, short: Bool) async throws {
         let recordings = remaining(job)
         guard !recordings.isEmpty else { return try finish() }
         let isSecondLook = job.needsMoreFolders == true
         let known = isSecondLook ? available(job) : store.folders
         let step = max(1, (recordings.count + Self.maxNames - 1) / Self.maxNames)
+        // A small model can only read so much.
+        let room = short ? 0 : min(150, Self.maxAbout * step / recordings.count)
         let names = stride(from: 0, to: recordings.count, by: step).map { index in
             let recording = recordings[index]
             return "- \(SummaryPromptContext.oneLine(recording.title, limit: 80))" + (recording.folder.map { " (now in \($0))" } ?? "")
-                + (isSecondLook || Self.saysNothing(recording.title) ? ": \(Self.about(recording, limit: 150))" : "")
+                + (room > 0 && (isSecondLook || Self.saysNothing(recording.title)) ? ": \(Self.about(recording, limit: room))" : "")
         }.joined(separator: "\n")
 
         var picked: [String] = []
@@ -422,7 +432,10 @@ final class FolderSorter: ObservableObject {
         }
         guard isSecondLook || job.scope == .unfiled || !picked.isEmpty else { throw Unreadable() }
         if isSecondLook {
-            picked.removeAll { known.contains($0) }
+            // Also not one the user removed since the sort began.
+            let before = (job.original ?? []) + job.new
+            picked.removeAll { known.contains($0)
+                || !store.folders.contains($0) && RecordingOrganizer.match($0, in: before) != nil }
             guard !picked.isEmpty else { return try finish() }
         }
         picked = Array(picked.prefix(Self.maxFolders))
@@ -474,7 +487,9 @@ final class FolderSorter: ObservableObject {
         }
         let asked = Set(recordings.map(\.id))
         now.left = now.left.filter { untouched.contains($0) && !asked.contains($0) }
-        now.unsure?.append(contentsOf: recordings.map(\.id).filter { untouched.contains($0) && chosen[$0] == nil })
+        let misfits = recordings.map(\.id).filter { untouched.contains($0) && chosen[$0] == nil }
+        now.unsure?.append(contentsOf: misfits)
+        now.misfits = now.misfits?.union(misfits).subtracting(chosen.keys)
         now.filed.merge(chosen) { $1 }
         now.made.formUnion(Set(chosen.values).subtracting(store.folders))
         now.history.merge(history.folders(of: chosen.keys)) { old, _ in old }
@@ -515,7 +530,9 @@ final class FolderSorter: ObservableObject {
         job.unsure = nil
         job.needsMoreFolders = nil
         job.isOver = true
-        job.fitNone = isStopped ? nil : store.recordings.filter { $0.folder == nil && canSort($0) }.count
+        job.fitNone = isStopped ? nil : job.misfits.map { misfits in
+            store.recordings.filter { misfits.contains($0.id) && $0.folder == nil && canSort($0) }.count
+        }
         let outcome = outcome(of: job)
         sorterLog.log("done: \(outcome.sorted, privacy: .public) of \(outcome.total, privacy: .public)")
         guard outcome.sorted > 0 else {
@@ -666,7 +683,10 @@ final class FolderSorter: ObservableObject {
 
     private static func about(_ recording: Recording, limit: Int) -> String {
         let summary = recording.summary ?? ""
-        let text = summary.isEmpty ? RecordingSummarizer.promptTranscript(for: recording) : summary
+        // Only the start: putting a whole transcript together takes a while.
+        var start = recording
+        start.segments = Array(recording.segments.prefix(30))
+        let text = summary.isEmpty ? RecordingSummarizer.promptTranscript(for: start) : summary
         return SummaryPromptContext.oneLine(String(text.prefix(limit * 2)), limit: limit)
     }
 

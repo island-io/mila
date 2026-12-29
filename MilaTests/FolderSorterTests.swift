@@ -215,7 +215,7 @@ final class FolderSorterTests: XCTestCase {
         add("Broken", text: "", status: .failed)
         before = { [unowned self] call in
             guard isAboutFolders(call), calls.filter(isAboutFolders).count == 2 else { return nil }
-            XCTAssertEqual(sorter.status, "1 of 7 done. Looking for folders for the rest.")
+            XCTAssertEqual(sorter.status, "1 of 7 done. Looking for folders for the rest")
             XCTAssertTrue(call.transcript.contains("The tomatoes need water"))
             XCTAssertFalse(call.transcript.contains("Design talk"))
             return json(["folders": ["Garden", "Design"]])
@@ -235,9 +235,11 @@ final class FolderSorterTests: XCTestCase {
     func test_a_second_look_that_finds_nothing_or_fails_ends_the_sort() async {
         let design = add("Design talk")
         for number in 1...5 { add("Garden \(number)") }
-        for answer in [#"{"folders": []}"#, "Sorry, I can't."] {
+        for answer in [#"{"folders": []}"#, "Sorry, I can't.", nil] {
             before = { [unowned self] call in
-                isAboutFolders(call) && call.prompt.contains("fit in none") ? answer : nil
+                guard isAboutFolders(call), call.prompt.contains("fit in none") else { return nil }
+                guard let answer else { throw Offline() }
+                return answer
             }
             await sort(.unfiled)
             XCTAssertEqual(sorter.state, .idle)
@@ -247,7 +249,46 @@ final class FolderSorterTests: XCTestCase {
         }
     }
 
+    func test_a_second_look_does_not_bring_back_a_folder_the_user_deleted() async {
+        store.createFolder("Garden")
+        add("Design talk")
+        for number in 1...5 { add("Garden \(number)") }
+        before = { [unowned self] call in
+            if isAboutFolders(call), call.prompt.contains("fit in none") { return json(["folders": ["Gardens"]]) }
+            if !isAboutFolders(call) { store.deleteFolder("Garden") }
+            return nil
+        }
+        await sort(.unfiled)
+        XCTAssertEqual(store.folders, ["Design"])
+        XCTAssertEqual(sorter.outcome?.rest, "5 didn't fit a folder.")
+    }
+
+    /// A recording made during the sort was never part of it.
+    func test_only_the_ones_that_were_looked_at_are_counted() async {
+        add("Design talk")
+        add("Dentist")
+        before = { [unowned self] call in
+            if !isAboutFolders(call) { add("Later") }
+            return nil
+        }
+        await sort(.unfiled)
+        XCTAssertEqual(sorter.outcome?.rest, "1 didn't fit a folder.")
+    }
+
     // MARK: - What the AI is told
+
+    /// A small model may not be able to read all of it.
+    func test_the_first_call_has_an_end_and_is_shorter_the_second_time() async {
+        for number in 0..<300 { add("Recording at 10:\(10 + number % 50)", summary: String(repeating: "word ", count: 60)) }
+        before = { [unowned self] call in
+            if calls.count == 1 { throw Offline() }
+            return isAboutFolders(call) ? json(["folders": []]) : nil
+        }
+        await sort(.unfiled)
+        XCTAssertTrue(calls[0].transcript.contains("word"))
+        XCTAssertLessThan(calls[0].transcript.count, 40_000)
+        XCTAssertFalse(calls[1].transcript.contains("word"))
+    }
 
     /// "Recording · 8 Nov 2026 at 13:29" doesn't say which folder it needs.
     func test_a_name_that_is_only_a_time_comes_with_what_it_is_about() async {
