@@ -13,6 +13,10 @@ struct PendingOrganizing: Codable, Hashable {
     var wantsFolder: Bool
     /// Failed attempts. After `maxAttempts` only the user starts another.
     var attempts = 0
+    /// The user asked for the recording to be processed again: the current
+    /// name, whoever gave it but the user, is replaced, and the summary is
+    /// written even where Mila would not do it by itself.
+    var isRedo: Bool?
 
     static let maxAttempts = 3
 
@@ -23,6 +27,6 @@ extension Recording {
     /// The title is a placeholder the AI is about to replace.
     var isNameTemporary: Bool {
         guard let pending = pendingOrganizing else { return false }
-        return pending.wantsName && pending.attempts == 0 && title == pending.defaultTitle
+        return pending.isRedo != true && pending.wantsName && pending.attempts == 0 && title == pending.defaultTitle
     }
 }

@@ -833,6 +833,31 @@ final class TranscriptionService: ObservableObject {
             """)
     }
 
+    /// Queued for or inside a transcription pass, or about to be, so the
+    /// recording can't be processed again now.
+    func isBusy(_ id: UUID) -> Bool {
+        activeRecordingID == id || pendingIDs.contains(id) || preparingTranscriptIDs.contains(id)
+            // An "End Conversation Here" audio cut is still running: a run
+            // now would read the full audio and write the removed lines back
+            // (#357). The store refuses it as well.
+            || store.audioTrimPendingIDs.contains(id)
+    }
+
+    /// Makes the transcript, the summary and the name again, in `language` or
+    /// the recording's own.
+    ///
+    /// Asks `isBusy` before the store changes: `enqueue` ignores a recording
+    /// that is already in line, but its status and language would be
+    /// overwritten. And it goes through the store, which hands back the live
+    /// recording: the audio may have been compressed under a new name since
+    /// the view that asks was drawn.
+    func reprocess(_ id: UUID, in language: RecordingLanguage? = nil, withAI: Bool) {
+        guard !isBusy(id),
+              let prepared = store.prepareForReprocessing(id: id, language: language?.rawValue, withAI: withAI)
+        else { return }
+        enqueue(prepared, isRetranscription: true)
+    }
+
     /// Wait until the worker has fully drained the queue and gone idle.
     /// Used by tests to assert post-conditions deterministically.
     ///
@@ -1916,7 +1941,7 @@ final class TranscriptionService: ObservableObject {
         do {
             // Resolve the audio URL from the freshly re-fetched `working`
             // record, NOT the stale `recording` snapshot captured at enqueue
-            // time. A re-transcribe (right-click "Re-transcribe in …") enqueues
+            // time. A re-run ("Re-process in …") enqueues
             // a snapshot still pointing at the original `.wav`, but the previous
             // pass's background compression may have since renamed that file to
             // `.m4a` and deleted the `.wav`. Reading the stale `.wav` path would

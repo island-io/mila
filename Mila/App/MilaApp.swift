@@ -753,11 +753,14 @@ struct MilaApp: App {
             // Mark this fresh completion pending so the hook knows to write it
             // (backfilled recordings are never marked, hence never re-filed).
             let obsidianOn = (obsidianSettings?.enabled == true) && (obsidianSettings?.vaultURL != nil)
-            if wasRetranscription {
+            // "Re-process": the user asked, so this doesn't depend on what
+            // Mila may do by itself.
+            let isRedo = rec.pendingOrganizing?.isRedo == true && llm?.isConfigured == true
+            if wasRetranscription || isRedo {
                 // `regenerate` bypasses the "already has a summary" gate by
                 // design (it's also the manual on-demand path), so whether the
                 // AI may run by itself is checked here.
-                guard llm?.runsByItself ?? false else {
+                guard isRedo || llm?.runsByItself ?? false else {
                     // No summary will be regenerated, so no hook will fire:
                     // go on to what follows it now.
                     if obsidianOn { obsidian?.markPending(rec.id) }
@@ -3075,8 +3078,12 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// `nonisolated` because it is pure — it touches no delegate state and
     /// needs no main-actor context, which is also what lets the unit tests
     /// call it synchronously.
-    nonisolated static func isChromeExempt(identifier: String?, isPanel: Bool) -> Bool {
-        if isPanel { return true }
+    ///
+    /// - **Windows without a title bar** have no chrome to adjust. The menu
+    ///   bar item is one: painting the page color on it showed as a dark box
+    ///   in the menu bar.
+    nonisolated static func isChromeExempt(identifier: String?, isPanel: Bool, isTitled: Bool = true) -> Bool {
+        if isPanel || !isTitled { return true }
         guard let identifier else { return false }
         return identifier.lowercased().contains("settings") || identifier == PresentWindow.windowID
     }
@@ -3093,7 +3100,8 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// line. Setting both is harmless and covers everything.
     private func applyChrome(to window: NSWindow) {
         if Self.isChromeExempt(identifier: window.identifier?.rawValue,
-                               isPanel: window is NSPanel) {
+                               isPanel: window is NSPanel,
+                               isTitled: window.styleMask.contains(.titled)) {
             return
         }
         // Belt and suspenders: queue the property change behind any

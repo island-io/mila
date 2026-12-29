@@ -807,14 +807,35 @@ final class RecordingStore: ObservableObject {
         return recordings[idx]
     }
 
+    /// "Re-process": the transcript, the summary and the name are all made
+    /// again. A name the user typed stays. `withAI` is whether one is
+    /// connected; without it only the transcript is made again.
+    func prepareForReprocessing(id: UUID, language: String? = nil, withAI: Bool) -> Recording? {
+        guard let prepared = prepareForRetranscription(id: id, language: language) else { return nil }
+        // Without an earlier transcript this is the first run, and what that
+        // still owes the recording was noted when it was saved.
+        guard withAI, prepared.hasTranscript else { return prepared }
+        setPendingOrganizing(for: id) { pending in
+            if let waiting = pending, !waiting.isGivenUp, waiting.isRedo != true {
+                pending?.attempts = 0
+            } else {
+                pending = PendingOrganizing(defaultTitle: prepared.title, wantsName: !prepared.isNamedByUser,
+                                            wantsFolder: pending?.wantsFolder ?? false, isRedo: true)
+            }
+        }
+        return recordings.first { $0.id == id }
+    }
+
     /// Rename a recording's user-facing title. No-op if the trimmed title is
     /// empty (we never want a blank entry in the sidebar) or unchanged.
-    func rename(_ recording: Recording, to newTitle: String) {
+    /// `byUser`: they typed it, so it is never replaced by another name.
+    func rename(_ recording: Recording, to newTitle: String, byUser: Bool = true) {
         let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard let idx = recordings.firstIndex(where: { $0.id == recording.id }) else { return }
-        guard recordings[idx].title != trimmed else { return }
+        guard recordings[idx].title != trimmed || recordings[idx].isNamedByUser != byUser else { return }
         recordings[idx].title = trimmed
+        recordings[idx].isNamedByUser = byUser
         persist()
     }
 

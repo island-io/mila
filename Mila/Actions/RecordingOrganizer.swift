@@ -93,6 +93,7 @@ final class RecordingOrganizer: ObservableObject {
     /// The summary for this recording is written, failed, or not coming.
     func summaryFinished(_ recording: Recording) {
         summarized.insert(recording.id)
+        if live(recording.id)?.pendingOrganizing?.isRedo == true { asked.insert(recording.id) }
         if llm.isConfigured, !llm.runsByItself, recording.summary?.isEmpty != false, !recording.fullText.isEmpty {
             awaitingSummary.insert(recording.id)
         } else {
@@ -108,7 +109,13 @@ final class RecordingOrganizer: ObservableObject {
     /// summary come in through `summaryFinished` when theirs is made.
     func resume() {
         for recording in store.recordings where !recording.isTrashed && isUnfinished(recording) {
-            summaryFinished(recording)
+            // Processed again, but Mila quit before the new summary.
+            if let pending = recording.pendingOrganizing, pending.isRedo == true, pending.attempts == 0,
+               let writeSummary {
+                writeSummary(recording)
+            } else {
+                summaryFinished(recording)
+            }
         }
     }
 
@@ -231,7 +238,7 @@ final class RecordingOrganizer: ObservableObject {
         guard !Task.isCancelled, let current = live(id) else { return true }
         if needsName, current.title == pending.defaultTitle,
            let title = event.map(Self.title(from:)), !title.isEmpty {
-            store.rename(current, to: title)
+            rename(current, to: title)
             store.setPendingOrganizing(for: id) { $0?.wantsName = false }
             needsName = false
         }
@@ -242,7 +249,8 @@ final class RecordingOrganizer: ObservableObject {
             return true
         }
 
-        let summary = recording.summary ?? ""
+        // Before the new summary there is only the one of the old transcript.
+        let summary = !filing && pending.isRedo == true ? "" : recording.summary ?? ""
         let call = Call(
             tool: llm.tool,
             prompt: SummaryPromptContext.prompt(
@@ -265,7 +273,7 @@ final class RecordingOrganizer: ObservableObject {
             // Read again: the user can have named or filed it meanwhile.
             guard let current = live(id) else { return true }
             if needsName, current.title == pending.defaultTitle, !answer.name.isEmpty {
-                store.rename(current, to: answer.name)
+                rename(current, to: answer.name)
             }
             if filing {
                 if needsFolder, current.folder == nil { file(id, answer) }
@@ -286,6 +294,19 @@ final class RecordingOrganizer: ObservableObject {
             store.setPendingOrganizing(for: id) { $0?.attempts += 1 }
         }
         return true
+    }
+
+    private func rename(_ recording: Recording, to title: String) {
+        let (id, old) = (recording.id, recording.title)
+        store.rename(recording, to: title, byUser: false)
+        // The first name needs no message. One that replaces another does:
+        // the user may have liked the old one.
+        guard recording.pendingOrganizing?.isRedo == true, title != old else { return }
+        toasts.show("Renamed to \u{201C}\(title)\u{201D}", icon: .pen) { [weak store] in
+            guard let store, let current = store.recordings.first(where: { $0.id == id }),
+                  current.title == title else { return }
+            store.rename(current, to: old)
+        }
     }
 
     private func file(_ id: UUID, _ answer: Answer) {

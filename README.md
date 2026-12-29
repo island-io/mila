@@ -63,7 +63,7 @@ running through `whisper.cpp` (GPU via Metal).
   put a whole company on one transcription server. Managed settings win over a
   `.milaconfig`, which wins over the user's own choice. See
   [`docs/mdm.md`](docs/mdm.md).
-- **Share a recording with a colleague** — right-click → **Share Recording…**
+- **Share a recording with a colleague** — ⋯ on its row → **Share with another Mila user…**
   produces a single `.milashare` file (audio + transcript + speaker names +
   summary + action items, optionally the speakers' voice profiles). They
   double-click it and it arrives in their library tagged "Shared by …";

@@ -7,9 +7,16 @@ struct MenuBarStatusLabel: View {
     @ObservedObject var controller: MenuBarController
 
     var body: some View {
-        Image(systemName: controller.status.symbolName)
+        image
             .accessibilityLabel(controller.status.accessibilityLabel)
             .help(controller.status.accessibilityLabel)
+    }
+
+    private var image: Image {
+        switch controller.status.icon {
+        case .mila: Image("MenuBarMark")
+        case .symbol(let name): Image(systemName: name)
+        }
     }
 }
 

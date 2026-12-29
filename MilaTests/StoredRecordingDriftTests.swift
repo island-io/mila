@@ -84,7 +84,8 @@ final class StoredRecordingDriftTests: XCTestCase {
                                                  wantsName: true, wantsFolder: true),
             visuals: VisualBoard(versions: [.init(slides: [Slide(id: "s1", kind: .text, title: "T", text: "t")], note: "n")]),
             afterMeeting: [AfterMeetingItem(kind: .slack, state: .sent, detail: "Sent to you on Slack",
-                                            date: created, attempt: UUID())]
+                                            date: created, attempt: UUID())],
+            isNamedByUser: true
         )
     }
 
@@ -123,6 +124,9 @@ final class StoredRecordingDriftTests: XCTestCase {
         // What Mila sent by itself after the meeting: the app's own record,
         // kept so nothing goes out twice. Not something the meeting said.
         "afterMeeting",
+        // Whether the user typed the name: only decides if processing the
+        // recording again may replace it.
+        "isNamedByUser",
         // What the app still has to do by itself for a new recording (name
         // it, file it). Gone once done; the result is `title` and `folder`,
         // which are mirrored.

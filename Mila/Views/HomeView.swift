@@ -360,19 +360,16 @@ private struct RecentRecordings: View {
 private struct RecentRow: View {
     let recording: Recording
     @Binding var selection: SidebarSelection?
-    @State private var hovering = false
 
     var body: some View {
-        RecordingRowLabel(recording: recording)
-        .background(hovering ? Theme.hover : .clear)
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
+        RecordingRow(recording: recording, selection: $selection) { showsButtons in
+            RecordingRowLabel(recording: recording, showsFolder: !showsButtons)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { selection = .recording(recording.id) }
+                .accessibilityIdentifier("home.recent.\(recording.title)")
+        }
         .onTapGesture { selection = .recording(recording.id) }
         .draggable(RecordingDragPayload(id: recording.id))
-        .recordingContextMenu(recording: recording, selection: $selection)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction { selection = .recording(recording.id) }
-        .accessibilityIdentifier("home.recent.\(recording.title)")
     }
 }

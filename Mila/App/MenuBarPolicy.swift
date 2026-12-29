@@ -39,19 +39,25 @@ enum MenuBarStatus: String, CaseIterable, Equatable {
         }
     }
 
-    /// One distinct SF Symbol per state. Shape, not colour, carries the
+    enum Icon: Hashable {
+        /// The microphone of the app icon, drawn for the menu bar's size.
+        case mila
+        case symbol(String)
+    }
+
+    /// One distinct shape per state. Shape, not colour, carries the
     /// state so the icon is still readable without colour perception.
-    var symbolName: String {
+    var icon: Icon {
         switch self {
-        case .stopping: return "stop.circle"
-        case .starting: return "mic"
-        case .paused: return "pause.circle"
-        case .recording: return "record.circle"
-        case .preparing: return "hourglass"
-        case .processing: return "gearshape"
-        case .importing: return "arrow.down.doc"
-        case .chooseSource: return "mic.slash"
-        case .ready: return "waveform"
+        case .stopping: return .symbol("stop.circle")
+        case .starting: return .symbol("mic")
+        case .paused: return .symbol("pause.circle")
+        case .recording: return .symbol("record.circle")
+        case .preparing: return .symbol("hourglass")
+        case .processing: return .symbol("gearshape")
+        case .importing: return .symbol("arrow.down.doc")
+        case .chooseSource: return .symbol("mic.slash")
+        case .ready: return .mila
         }
     }
 

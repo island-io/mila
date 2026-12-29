@@ -82,12 +82,9 @@ final class OrganizationUITests: XCTestCase {
                       "Renamed recording did not appear in the list")
     }
 
-    /// Regression test for issue #62: right-clicking a transcript sub-row in
-    /// the expanded "All recordings" sidebar section must surface the same
-    /// per-recording context menu as the All recordings list. The bug was
-    /// that `RecordingSubRow` had no `.contextMenu` attached at all, so
-    /// right-click did nothing. Both lists now share `.recordingContextMenu`.
-    func test_sidebar_transcript_subrow_shows_context_menu() {
+    /// A recording under the sidebar's "All recordings" has the same menu as
+    /// in the lists (#62). Its button shows while the pointer is on the row.
+    func test_sidebar_recording_has_a_menu() {
         let app = launchApp()
 
         // `--ui-test-seed-recording` pins the "All recordings" section
@@ -100,14 +97,12 @@ final class OrganizationUITests: XCTestCase {
         XCTAssertTrue(subRow.waitForExistence(timeout: 10),
                       "Seeded recording sub-row not visible in the sidebar")
 
-        // Right-click must open the per-recording context menu. Before the
-        // fix, `RecordingSubRow` had no `.contextMenu`, so nothing appeared.
-        // "Move to Folder" is unique to this menu, so its presence proves the
-        // menu opened rather than a stray match from elsewhere.
-        subRow.rightClick()
-        let menuItem = app.menuItems["Move to Folder"].firstMatch
-        XCTAssertTrue(menuItem.waitForExistence(timeout: 5),
-                      "Context menu did not appear on sidebar transcript sub-row (issue #62)")
+        subRow.hover()
+        let more = app.descendants(matching: .any).matching(identifier: "row.more").firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 5), "No ⋯ on the row under the pointer")
+        more.click()
+        let item = app.descendants(matching: .any).matching(identifier: "menu.Move to folder").firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 5), "The ⋯ didn't open the recording's menu")
     }
 
     func test_create_folder_from_sidebar_and_navigate_to_empty_folder() {

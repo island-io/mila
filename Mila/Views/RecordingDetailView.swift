@@ -297,9 +297,9 @@ struct RecordingDetailView: View {
             Button("Save subtitles\u{2026}") { exportSRT() }
                 .disabled(recording.segments.isEmpty || transcription.hasUnfinishedTranscript(recording))
             Divider()
-            Button("Transcribe again in \(language.displayName)") { transcribeAgain() }
+            Button("Re-process") { reprocess() }
                 .disabled(isTranscriptionBusy)
-            Button("Transcribe again in \(language.other.displayName)") { retranscribe(in: language.other) }
+            Button("Re-process in \(language.other.displayName)") { reprocess(in: language.other) }
                 .disabled(isTranscriptionBusy)
         } label: {
             MilaIcon.more.menuLabel(size: 18)
@@ -312,11 +312,8 @@ struct RecordingDetailView: View {
         .accessibilityIdentifier("detail.more.menu")
     }
 
-    /// Goes through the store, which hands back the live recording: the audio
-    /// file may have been compressed under a new name since.
-    private func transcribeAgain() {
-        guard let prepared = store.prepareForRetranscription(id: recording.id) else { return }
-        transcription.enqueue(prepared, isRetranscription: true)
+    private func reprocess(in language: RecordingLanguage? = nil) {
+        transcription.reprocess(recording.id, in: language, withAI: llmSettings.isConfigured)
     }
 
     // MARK: - Notes
@@ -475,18 +472,6 @@ struct RecordingDetailView: View {
         }
     }
 
-    /// Re-run the transcription pipeline with a different language model.
-    /// Updates the persisted `Recording.language` so the downstream
-    /// `TranscriptionService` picks the right model on its own.
-    private func retranscribe(in language: RecordingLanguage) {
-        // Mutate only language+status on the LIVE record so we don't clobber a
-        // since-compressed `.m4a` audioFileName back to a deleted `.wav`.
-        guard let prepared = store.prepareForRetranscription(id: recording.id,
-                                                             language: language.rawValue)
-        else { return }
-        transcription.enqueue(prepared, isRetranscription: true)
-    }
-
     /// Whether the user can ask for a fresh summary right now. Gates the
     /// "Regenerate summary" entries so
     /// it never shows up for recordings without an LLM CLI configured
@@ -510,13 +495,7 @@ struct RecordingDetailView: View {
     /// regenerate / summary-language entries, so the two cannot disagree
     /// about whether the transcript is about to change under a summary call.
     private var isTranscriptionBusy: Bool {
-        isPreparingTranscript
-            || transcription.activeRecordingID == recording.id
-            || transcription.pendingIDs.contains(recording.id)
-            // An "End Conversation Here" audio cut is still running: a
-            // re-transcription now would read the full audio and write the
-            // removed lines back (#357). The store refuses it as well.
-            || store.audioTrimPendingIDs.contains(recording.id)
+        transcription.isBusy(recording.id)
     }
 
     /// Human-readable name of the whisper model that will run for the
@@ -630,7 +609,7 @@ struct RecordingDetailView: View {
     }
 
     private var transcribeButton: some View {
-        Button("Transcribe") { transcribeAgain() }
+        Button("Transcribe") { reprocess() }
             .buttonStyle(.milaNormal)
             .disabled(isTranscriptionBusy)
             .accessibilityIdentifier("recording.transcribe")
@@ -1061,9 +1040,7 @@ struct RecordingDetailView: View {
     @ViewBuilder
     private var transcriptMenuItems: some View {
         let other = RecordingLanguage.fromCode(recording.language).other
-        Button("Transcribe again in \(other.displayName)") {
-            retranscribe(in: other)
-        }
+        Button("Re-process in \(other.displayName)") { reprocess(in: other) }
         .disabled(isTranscriptionBusy)
         Button("Copy transcript") { copyTranscript() }
             .disabled(recording.fullText.isEmpty)

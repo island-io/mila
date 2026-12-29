@@ -281,6 +281,11 @@ struct Recording: Identifiable, Codable, Hashable {
     /// note, so it is neither mirrored in MilaKit nor shared.
     var pendingOrganizing: PendingOrganizing?
 
+    /// The user typed this name, so processing the recording again keeps it.
+    /// Left out of recordings.json when false, which is also what a row from
+    /// before this existed says.
+    var isNamedByUser = false
+
     /// `transcriptionFailureReason` when it describes the row as it is now:
     /// a failed, not stopped, transcription with a non-blank reason.
     var visibleTranscriptionFailureReason: String? {
@@ -372,6 +377,8 @@ struct Recording: Identifiable, Codable, Hashable {
         language = before.language
         modelName = before.modelName
         transcriptionDeferredAt = before.transcriptionDeferredAt
+        // The new name was to come from the transcript that isn't coming.
+        if pendingOrganizing?.isRedo == true { pendingOrganizing = nil }
         return true
     }
 
@@ -449,7 +456,8 @@ struct Recording: Identifiable, Codable, Hashable {
          transcriptionFailureReason: String? = nil,
          pendingOrganizing: PendingOrganizing? = nil,
          visuals: VisualBoard? = nil,
-         afterMeeting: [AfterMeetingItem] = []) {
+         afterMeeting: [AfterMeetingItem] = [],
+         isNamedByUser: Bool = false) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
@@ -481,6 +489,7 @@ struct Recording: Identifiable, Codable, Hashable {
         self.pendingOrganizing = pendingOrganizing
         self.visuals = visuals
         self.afterMeeting = afterMeeting
+        self.isNamedByUser = isNamedByUser
     }
 
     var isTrashed: Bool { deletedAt != nil }
@@ -525,7 +534,8 @@ struct Recording: Identifiable, Codable, Hashable {
              summary, actionItems, voiceMemoUniqueID, voiceMemoFolderUUID,
              speakerNames, summaryLanguage, sharedBy, sharedAt, transcriptionDeferredAt,
              retranscriptionPriorState, speakerNameSuggestions,
-             untranscribedSpans, transcriptionFailureReason, pendingOrganizing, visuals, afterMeeting
+             untranscribedSpans, transcriptionFailureReason, pendingOrganizing, visuals, afterMeeting,
+             isNamedByUser
         // `fullText` deliberately excluded — lives in a sidecar .txt file.
         // Legacy records that had it inline are decoded via the custom init.
         case fullText
@@ -582,6 +592,7 @@ struct Recording: Identifiable, Codable, Hashable {
         // `try?` for the same all-or-nothing reason. Losing it can't cause a
         // second send: a recording without a list is never sent.
         self.afterMeeting = (try? c.decodeIfPresent([AfterMeetingItem].self, forKey: .afterMeeting)) ?? []
+        self.isNamedByUser = (try? c.decodeIfPresent(Bool.self, forKey: .isNamedByUser)) ?? false
         // Legacy records still have fullText inline; new records leave it
         // empty here and RecordingStore loads it from the sidecar .txt.
         self.fullText = try c.decodeIfPresent(String.self, forKey: .fullText) ?? ""
@@ -636,6 +647,7 @@ struct Recording: Identifiable, Codable, Hashable {
         if !afterMeeting.isEmpty {
             try c.encode(afterMeeting, forKey: .afterMeeting)
         }
+        if isNamedByUser { try c.encode(true, forKey: .isNamedByUser) }
         // fullText intentionally omitted — sidecar .txt is the source of truth.
     }
 

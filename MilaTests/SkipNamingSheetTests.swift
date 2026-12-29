@@ -247,30 +247,36 @@ final class SkipNamingSheetTests: XCTestCase {
         XCTAssertTrue(contains("detail.more.menu", main.window.contentView!))
     }
 
-    /// Builds the right-click menu of a recording in a list, without showing it.
-    func test_the_right_click_menu_offers_nothing_that_needs_the_finished_transcript() throws {
+    /// What the ⋯ on a recording's row offers, read as VoiceOver reads it.
+    func test_a_recordings_menu_offers_nothing_that_needs_the_finished_transcript() throws {
+        setScreenReader(true)
+        defer { setScreenReader(false) }
         let recording = liveRecording("hello", status: .running)
         func enabledItems() throws -> [String] {
-            let row = Text("row").frame(width: 200, height: 200)
-                .recordingContextMenu(recording: recording, selection: .constant(.home))
-            let main = MainWindow(controller: controller, store: store, content: withPageObjects(row))
-            let view = try XCTUnwrap(main.window.contentView)
-            let click = try XCTUnwrap(NSEvent.mouseEvent(
-                with: .rightMouseDown, location: NSPoint(x: 100, y: 100), modifierFlags: [], timestamp: 0,
-                windowNumber: main.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
-            let menu = try XCTUnwrap(view.hitTest(NSPoint(x: 100, y: 100))?.menu(for: click))
-            menu.update()
-            return ["Re-transcribe (", "Re-transcribe in", "Summary language", "Export Subtitles"].filter { title in
-                guard let item = menu.items.first(where: { $0.title.hasPrefix(title) }) else { return false }
-                // A submenu can always be opened. What counts is what's in it.
-                guard let submenu = item.submenu else { return item.isEnabled }
-                submenu.update()
-                return submenu.items.contains { !$0.isSeparatorItem && $0.isEnabled }
+            let menu = RecordingMenu(recording: recording, close: {}, newFolder: {}, shareWithVoices: { _ in })
+            let main = MainWindow(controller: controller, store: store, content: withPageObjects(menu))
+            main.window.contentView?.layoutSubtreeIfNeeded()
+            var found: [String] = []
+            func visit(_ element: AnyObject) {
+                if let id = element.accessibilityIdentifier?(), id.hasPrefix("menu."),
+                   element.isAccessibilityEnabled?() == true { found.append(String(id.dropFirst(5))) }
+                element.accessibilityChildren?()?.forEach { visit($0 as AnyObject) }
             }
+            visit(try XCTUnwrap(main.window.contentView))
+            return found.filter { !["Move to folder", "Show in Finder", "Stop transcribing"].contains($0) }
         }
-        XCTAssertEqual(try enabledItems(), ["Re-transcribe (", "Re-transcribe in", "Summary language", "Export Subtitles"])
+        XCTAssertEqual(try enabledItems(), ["Re-process", "Re-process in English", "Save subtitles…"])
         service.beginPreparingTranscript(recording.id)
         XCTAssertEqual(try enabledItems(), [])
+    }
+
+    func test_the_arrow_keys_skip_what_cannot_be_picked() {
+        let items: [PopoverMenu.Item] = [.init("a", isEnabled: false) {}, .init("b") {}, .init("c", isEnabled: false) {}, .init("d") {}]
+        func next(_ current: Int?, down: Bool) -> Int? { PopoverMenu.next(from: current, in: items, down: down) }
+        XCTAssertEqual([next(nil, down: true), next(1, down: true), next(3, down: true)], [1, 3, 1])
+        XCTAssertEqual([next(nil, down: false), next(3, down: false), next(1, down: false)], [3, 1, 3])
+        XCTAssertNil(PopoverMenu.next(from: nil, in: [items[0]], down: true))
+        XCTAssertNil(PopoverMenu.next(from: nil, in: [], down: true))
     }
 
     private func liveRecording(_ text: String, status: TranscriptionStatus) -> Recording {
@@ -731,7 +737,8 @@ final class SkipNamingSheetTests: XCTestCase {
             .environmentObject(SpeakerProfileStore(directory: tempRoot, settings: voice))
             .environmentObject(voice)
             .environmentObject(SpeakerDirectory(directory: tempRoot))
-            .environmentObject(RecordingMultiSelection()))
+            .environmentObject(RecordingMultiSelection())
+            .environmentObject(ToastCenter()))
     }
 
     // MARK: - Playing it right after Stop

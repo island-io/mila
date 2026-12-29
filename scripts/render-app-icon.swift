@@ -3,6 +3,7 @@
 // design/AppIcon.png. Usage, from the repo root: swift scripts/render-app-icon.swift
 import AppKit
 import CoreGraphics
+import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -44,15 +45,37 @@ func save(_ image: CGImage, _ path: String) {
 let master = load("design/AppIcon.png")
 guard master.width == 1024, master.height == 1024 else { fail("the master must be 1024x1024") }
 
+let ciContext = CIContext(options: [.workingColorSpace: displayP3, .useSoftwareRenderer: true])
+
+/// The artwork at `side` pixels. Core Graphics' own scaling is visibly soft
+/// below half size, so this uses Lanczos, plus a touch of sharpening where a
+/// line is only a few pixels wide.
+func artwork(_ side: Int) -> CGImage {
+    var image = CIImage(cgImage: master).clampedToExtent()
+        .applyingFilter("CILanczosScaleTransform", parameters: [
+            kCIInputScaleKey: Double(side) / 1024, kCIInputAspectRatioKey: 1])
+    if side <= 128 {
+        image = image.applyingFilter("CISharpenLuminance", parameters: [
+            kCIInputSharpnessKey: 0.3, kCIInputRadiusKey: 0.8])
+    }
+    let bounds = CGRect(x: 0, y: 0, width: side, height: side)
+    guard let result = ciContext.createCGImage(image, from: bounds, format: .RGBA8, colorSpace: displayP3)
+    else { fail("can't scale the artwork to \(side)px") }
+    return result
+}
+
 /// The Mac app icon: an 824pt tile centred in a 1024pt canvas, with the drop
 /// shadow from Apple's macOS icon template (12 down, 28 blur, half black).
 func macIcon(_ side: Int) -> CGImage {
     canvas(side) { context in
         let unit = CGFloat(side) / 1024
+        // Whole pixels, so nothing is scaled a second time.
+        let margin = Int((100 * unit).rounded())
+        let tile = side - 2 * margin
         context.setShadow(
             offset: CGSize(width: 0, height: -12 * unit), blur: 28 * unit,
             color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.5))
-        context.draw(master, in: CGRect(x: 100 * unit, y: 100 * unit, width: 824 * unit, height: 824 * unit))
+        context.draw(artwork(tile), in: CGRect(x: margin, y: margin, width: tile, height: tile))
     }
 }
 
@@ -64,7 +87,7 @@ for points in [16, 32, 128, 256, 512] {
 
 // The website shows the tile edge to edge: it sits among text, not in a Dock.
 for (name, side) in [("favicon-64", 64), ("icon-256", 256)] {
-    save(canvas(side) { $0.draw(master, in: CGRect(x: 0, y: 0, width: side, height: side)) }, "site/\(name).png")
+    save(canvas(side) { $0.draw(artwork(side), in: CGRect(x: 0, y: 0, width: side, height: side)) }, "site/\(name).png")
 }
 // iOS cuts the corners itself and paints transparent pixels black, so this one
 // gets a solid background in the tile's own colours.
@@ -74,5 +97,5 @@ save(canvas(180) { context in
         colors: [CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), CGColor(srgbRed: 0.92, green: 0.92, blue: 0.92, alpha: 1)] as CFArray,
         locations: [0, 1])!
     context.drawLinearGradient(gradient, start: CGPoint(x: 0, y: 180), end: .zero, options: [])
-    context.draw(master, in: CGRect(x: 0, y: 0, width: 180, height: 180))
+    context.draw(artwork(180), in: CGRect(x: 0, y: 0, width: 180, height: 180))
 }, "site/apple-touch-icon.png")

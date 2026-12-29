@@ -67,7 +67,7 @@ final class PostRecordingCoordinator: ObservableObject {
                   store.recordings.first(where: { $0.id == recording.id })?.title == typedName {
             // The name typed while recording was cleared again, so this is a
             // recording without a name after all.
-            store.rename(recording, to: defaultTitle)
+            store.rename(recording, to: defaultTitle, byUser: false)
             store.setPendingOrganizing(for: recording.id) { $0?.wantsName = true }
         }
         pending = nil

@@ -400,10 +400,7 @@ private struct AllRecordingsRow: View {
 /// straight to the transcript page, and `.draggable` so it can still be
 /// filed into a folder by dragging — same payload the history rows use.
 ///
-/// Carries the same per-recording `.recordingContextMenu` as the
-/// recordings lists so right-click works here too (issue #62): the menu
-/// needs the shared `selection` binding to navigate away if the currently
-/// open recording is deleted from the row.
+/// A `RecordingRow` like the lists' own, so its buttons are here too (#62).
 private struct RecordingSubRow: View {
     let recording: Recording
     @Binding var selection: SidebarSelection?
@@ -411,26 +408,29 @@ private struct RecordingSubRow: View {
     private var isSelected: Bool { selection == .recording(recording.id) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(recording.title)
-                .font(Theme.small)
-                .foregroundStyle(isSelected ? Color.white : recording.isNameTemporary ? Theme.muted : Theme.ink)
-                .lineLimit(1)
-            Text(recording.createdAt,
-                 format: .dateTime.month().day().hour().minute())
-                .font(.caption)
-                .foregroundStyle(isSelected ? Color.white.opacity(0.8) : Theme.muted)
+        RecordingRow(recording: recording, selection: $selection,
+                     isSelected: isSelected, isCompact: true) { _ in
+            VStack(alignment: .leading, spacing: 1) {
+                Text(recording.title)
+                    .font(Theme.small)
+                    .foregroundStyle(isSelected ? Color.white : recording.isNameTemporary ? Theme.muted : Theme.ink)
+                    .lineLimit(1)
+                Text(recording.createdAt,
+                     format: .dateTime.month().day().hour().minute())
+                    .font(.caption)
+                    .foregroundStyle(isSelected ? Color.white.opacity(0.8) : Theme.muted)
+            }
+            // Indent so the sub-rows read as children of the section header
+            // rather than peers of the folder rows.
+            .padding(.leading, 26)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("sidebar.recording.\(recording.title)")
         }
-        // Indent so the sub-rows read as children of the section header
-        // rather than peers of the folder rows.
-        .padding(.leading, 26)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
         .tag(SidebarSelection.recording(recording.id))
         .sidebarRow(selected: isSelected)
         .draggable(RecordingDragPayload(id: recording.id))
-        .recordingContextMenu(recording: recording, selection: $selection)
-        .accessibilityIdentifier("sidebar.recording.\(recording.title)")
     }
 }
 

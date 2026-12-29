@@ -199,7 +199,7 @@ final class MenuBarPolicyTests: XCTestCase {
 
     func test_every_state_has_a_unique_shape_and_named_accessibility_text() {
         XCTAssertEqual(MenuBarStatus.allCases.count, 9)
-        XCTAssertEqual(Set(MenuBarStatus.allCases.map(\.symbolName)).count,
+        XCTAssertEqual(Set(MenuBarStatus.allCases.map(\.icon)).count,
                        MenuBarStatus.allCases.count,
                        "Each state needs its own shape, not a colour distinction")
         for state in MenuBarStatus.allCases {

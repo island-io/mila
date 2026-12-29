@@ -129,6 +129,104 @@ final class RecordingOrganizerTests: XCTestCase {
         XCTAssertFalse(calls[0].prompt.contains("name: 2 to 6 words"), "not even asked for")
     }
 
+    // MARK: - Re-process
+
+    /// A finished recording the AI named earlier, processed again.
+    private func reprocessed(_ title: String = "Launch plan", namedByUser: Bool = false,
+                             text: String = "hello there") -> UUID {
+        let recording = Recording(title: title, source: .meeting, audioFileName: "\(UUID()).wav",
+                                  status: .completed, fullText: text, summary: "Old summary.",
+                                  isNamedByUser: namedByUser)
+        store.add(recording)
+        let prepared = store.prepareForReprocessing(id: recording.id, language: "he", withAI: true)
+        XCTAssertEqual(prepared?.status, .pending)
+        XCTAssertEqual(prepared?.language, "he")
+        return recording.id
+    }
+
+    private func finish(_ id: UUID) {
+        var done = row(id)
+        (done.status, done.retranscriptionPriorState) = (.completed, nil)
+        store.update(done)
+    }
+
+    func test_reprocessing_replaces_the_name_and_can_be_undone() async throws {
+        answer(name: "Budget review")
+        let id = reprocessed()
+        XCTAssertFalse(row(id).isNameTemporary, "it has a real name until there is a new one")
+        finish(id)
+        await organize(id)
+        XCTAssertEqual(row(id).title, "Budget review")
+        XCTAssertNil(row(id).pendingOrganizing)
+        XCTAssertNil(row(id).folder, "asked for a name only")
+
+        let toast = try XCTUnwrap(toasts.toasts.last)
+        XCTAssertEqual(toast.text, "Renamed to \u{201C}Budget review\u{201D}")
+        toasts.undo(toast)
+        XCTAssertEqual(row(id).title, "Launch plan")
+        // Now it is the user's choice.
+        XCTAssertTrue(row(id).isNamedByUser)
+    }
+
+    func test_reprocessing_keeps_a_name_the_user_typed() async {
+        let typed = reprocessed("Dana's birthday", namedByUser: true)
+        finish(typed)
+        await organize(typed)
+        // Typed on the page while it was being processed again.
+        let meanwhile = reprocessed()
+        store.rename(row(meanwhile), to: "Hiring")
+        finish(meanwhile)
+        await organize(meanwhile)
+        XCTAssertEqual([typed, meanwhile].map { row($0).title }, ["Dana's birthday", "Hiring"])
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertNil(row(typed).pendingOrganizing)
+    }
+
+    /// The user asked, so it isn't held back like work Mila does by itself.
+    func test_reprocessing_names_even_while_nothing_runs_by_itself() async {
+        answer(name: "Budget review")
+        let id = reprocessed()
+        finish(id)
+        llm.noteFailure(limitReached)
+        XCTAssertFalse(llm.runsByItself)
+        await organize(id)
+        XCTAssertEqual(row(id).title, "Budget review")
+    }
+
+    func test_a_stopped_or_failed_reprocess_leaves_the_name_alone() async {
+        let stopped = reprocessed()
+        store.markTranscriptionDeferred(stopped)
+        let failed = reprocessed()
+        var settled = row(failed)
+        settled.settleFailedPass(reason: "no")
+        store.update(settled)
+        for id in [stopped, failed] {
+            XCTAssertEqual(row(id).status, .completed)
+            XCTAssertNil(row(id).pendingOrganizing)
+        }
+    }
+
+    func test_reprocessing_without_an_ai_only_transcribes() {
+        let recording = Recording(title: "Plan", source: .meeting, audioFileName: "a.wav", status: .completed, fullText: "hi")
+        store.add(recording)
+        XCTAssertEqual(store.prepareForReprocessing(id: recording.id, withAI: false)?.status, .pending)
+        XCTAssertNil(row(recording.id).pendingOrganizing)
+    }
+
+    /// Mila quit after the new transcript and before the new summary.
+    func test_a_reprocess_goes_on_after_a_relaunch() async {
+        let id = reprocessed()
+        finish(id)
+        store.waitForPendingWrites()
+        let reopened = RecordingStore(rootDirectory: root)
+        let relaunched = makeOrganizer(store: reopened)
+        var summaries: [UUID] = []
+        relaunched.writeSummary = { summaries.append($0.id) }
+        relaunched.resume()
+        await relaunched.finish()
+        XCTAssertEqual(summaries, [id])
+    }
+
     func test_a_calendar_event_gives_the_name() async {
         organizer.eventTitle = { _ in "Weekly sync" }
         answer(name: "Something else")

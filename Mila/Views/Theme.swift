@@ -95,6 +95,7 @@ enum MilaIcon: String {
     case importFile = "up"
     case chevronDown = "down"
     case sidebar = "side"
+    case again, undo, out
 
     func view(size: CGFloat = 17) -> some View {
         Image("Icons/\(rawValue)")

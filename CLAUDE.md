@@ -85,6 +85,13 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 ### Menus
 
 - A menu with Mila's own look uses `.milaMenu(style)`, never `.menuStyle(.button)` directly: before macOS 27 VoiceOver's press doesn't open such a menu. `MeetingPromptLanguageMenuTests` opens one that way on CI.
+- Every recording row in a list is a `RecordingRow`: delete and ⋯ under the pointer, and the same as VoiceOver actions. The ⋯ opens `RecordingMenu`, a `PopoverMenu` drawn by Mila. Rows have no right-click menu, and with several rows checked only the bar below the list acts.
+- `MilaAppDelegate.applyChrome` runs on every window of the app, and the menu bar item is one of them. Whatever it sets must skip windows without a title bar (`isChromeExempt`).
+
+### Re-process
+
+- `TranscriptionService.reprocess` is the one way to run a recording again from the UI: transcript, then summary, then name. The wish is kept as `PendingOrganizing.isRedo`, so it survives a relaunch and also runs while the AI doesn't work by itself; a run that is stopped or fails drops it (`restoreRetranscriptionPriorState`).
+- It never replaces a name the user typed: `Recording.isNamedByUser`, set by `RecordingStore.rename`. A name Mila gives must pass `byUser: false`. Replacing any other name shows a message with Undo, because rows from before the flag can't say who named them.
 
 ### Speaker name suggestions (#348)
 

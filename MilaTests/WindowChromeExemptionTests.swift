@@ -62,6 +62,24 @@ final class WindowChromeExemptionTests: XCTestCase {
         XCTAssertTrue(MilaAppDelegate.isChromeExempt(identifier: PresentWindow.windowID, isPanel: false))
     }
 
+    /// The menu bar item lives in a window of the app's own. Painted like the
+    /// main window, it was a dark box in a light menu bar.
+    @MainActor
+    func test_the_menu_bar_item_is_never_painted() throws {
+        let item = NSStatusBar.system.statusItem(withLength: 20)
+        defer { NSStatusBar.system.removeStatusItem(item) }
+        let window = try XCTUnwrap(item.button?.window)
+        let before = window.backgroundColor
+
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+        XCTAssertEqual(window.backgroundColor, before)
+        XCTAssertTrue(MilaAppDelegate.isChromeExempt(identifier: window.identifier?.rawValue,
+                                                     isPanel: window is NSPanel,
+                                                     isTitled: window.styleMask.contains(.titled)))
+    }
+
     // MARK: - Panels (the old "alert" arm)
 
     /// An `NSAlert`'s window is an `_NSAlertPanel` carrying an opaque AppKit

@@ -8,15 +8,10 @@ import SwiftUI
 /// routes to `RecordingSummarizer.setSummaryLanguage(_:for:)`, which owns
 /// both rules.
 ///
-/// One view for every place the choice is offered — the recording's
-/// right-click menu (sidebar sub-rows + the All Transcripts list, via
-/// `RecordingContextMenu`) and the summary block's own context menu
-/// (`AIOverviewSection`, on the recording's page) — so the
-/// entries, labels and ✓ convention cannot drift between them. Same reason
-/// the shared recording context menu exists (issue #62).
+/// Offered on the summary itself, on the recording's page
+/// (`AIOverviewSection`).
 ///
-/// The ✓-prefixed `Button` convention mirrors the "Move to Folder" submenu in
-/// `RecordingContextMenu` rather than a `Picker`: the selection is OPTIONAL
+/// ✓-prefixed `Button`s rather than a `Picker`: the selection is OPTIONAL
 /// (nil = Default), which a `Picker` over a non-optional enum doesn't model.
 struct SummaryLanguageMenu: View {
     /// The recording's current override; nil = following the global setting.

@@ -250,7 +250,8 @@ final class ShareManifestTests: XCTestCase {
                                                  wantsName: true, wantsFolder: true),
             visuals: VisualBoard(versions: [.init(slides: [Slide(id: "s1", kind: .text, title: "T", text: "t")], note: "n")]),
             // What the sender's Mila sent; set so the key-set test sees the key.
-            afterMeeting: [AfterMeetingItem(kind: .slack, state: .sent, date: created)])
+            afterMeeting: [AfterMeetingItem(kind: .slack, state: .sent, date: created)],
+            isNamedByUser: true)
     }
 
     func test_payload_strips_machine_specific_fields_and_keeps_content() throws {
@@ -371,6 +372,9 @@ final class ShareManifestTests: XCTestCase {
             // Where the SENDER's Mila sent the summary. The receiver sent
             // nothing, and a shared recording never sends by itself.
             "afterMeeting",
+            // Whether the user typed the name: only decides if processing the
+            // recording again may replace it.
+            "isNamedByUser",
             // The SENDER's app still wants to name or file this recording.
             // The receiver gets it under the name it has, and files it.
             "pendingOrganizing",

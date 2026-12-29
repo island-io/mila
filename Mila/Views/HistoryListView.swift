@@ -155,6 +155,8 @@ struct RecordingRowLabel: View {
     var isChecked = false
     /// 0...1 while this recording is being transcribed.
     var progress: Double?
+    /// Off while the row's buttons are in its place.
+    var showsFolder = true
 
     var body: some View {
         HStack(spacing: 12) {
@@ -189,7 +191,7 @@ struct RecordingRowLabel: View {
                 .foregroundStyle(Theme.muted)
             }
             Spacer(minLength: 12)
-            if let folder = recording.folder {
+            if showsFolder, let folder = recording.folder {
                 FolderChip(name: folder)
             }
         }
@@ -342,8 +344,6 @@ private struct HistoryRow: View {
     @EnvironmentObject private var transcription: TranscriptionService
     @EnvironmentObject private var multi: RecordingMultiSelection
 
-    @State private var hovering = false
-
     var body: some View {
         let isChecked = multi.contains(recording.id)
         let isSelected: Bool = {
@@ -355,16 +355,15 @@ private struct HistoryRow: View {
         let isTranscribing = transcription.activeRecordingID == recording.id
             && transcription.stoppingRecordingID != recording.id
 
-        RecordingRowLabel(recording: recording,
-                          isChecked: isChecked,
-                          progress: isTranscribing ? transcription.progress : nil)
-        .background(
-            isSelected
-                ? Theme.softFill
-                : (hovering ? Theme.hover : Color.clear)
-        )
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
+        RecordingRow(recording: recording, selection: $selection, isSelected: isSelected) { showsButtons in
+            RecordingRowLabel(recording: recording,
+                              isChecked: isChecked,
+                              progress: isTranscribing ? transcription.progress : nil,
+                              showsFolder: !showsButtons)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(isChecked ? .isSelected : [])
+                .accessibilityIdentifier("history.row.\(recording.title)")
+        }
         .onTapGesture { tapped() }
         // Trashed rows can't be dragged into a folder — they're already in
         // the bin, restoring them via drag would be a UX surprise. Other
@@ -374,10 +373,6 @@ private struct HistoryRow: View {
         .draggable(recording.isTrashed
                    ? RecordingDragPayload(id: UUID())   // unused — won't be matched
                    : RecordingDragPayload(id: recording.id, ids: multi.dragIDs(for: recording.id)))
-        .recordingContextMenu(recording: recording, selection: $selection)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(isChecked ? .isSelected : [])
-        .accessibilityIdentifier("history.row.\(recording.title)")
     }
 
     /// Plain click opens the recording. ⌘-click toggles the row into the
@@ -432,51 +427,6 @@ struct EmptyTrashButton: View {
         } message: {
             Text("The audio files and any transcripts will be permanently deleted. This can't be undone.")
         }
-    }
-}
-
-struct RenameSheet: View {
-    let initialTitle: String
-    let onConfirm: (String) -> Void
-    let onCancel: () -> Void
-
-    @State private var draft: String
-
-    init(initialTitle: String,
-         onConfirm: @escaping (String) -> Void,
-         onCancel: @escaping () -> Void) {
-        self.initialTitle = initialTitle
-        self.onConfirm = onConfirm
-        self.onCancel = onCancel
-        _draft = State(initialValue: initialTitle)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Rename Recording").font(.title3.weight(.semibold))
-            TextField("Title", text: $draft)
-                .textFieldStyle(.roundedBorder)
-                // Return must behave like the Save button below — without
-                // the guard it committed a blank title the disabled button
-                // was there to prevent.
-                .onSubmit {
-                    guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                    onConfirm(draft)
-                }
-                .accessibilityIdentifier("rename.title.field")
-            HStack {
-                Spacer()
-                Button("Cancel", action: onCancel)
-                    .keyboardShortcut(.cancelAction)
-                Button("Save") { onConfirm(draft) }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent).tint(Theme.fill)
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityIdentifier("rename.title.save")
-            }
-        }
-        .padding(20)
-        .frame(width: 400)
     }
 }
 

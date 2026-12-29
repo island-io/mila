@@ -1453,7 +1453,8 @@ final class QuickActionsController: ObservableObject {
             appBundleID: appBundleID,
             pendingOrganizing: pendingOrganizing(defaultTitle: title, nameIsTheUsers: titleWasUserProvided,
                                                  folder: chosenFolder),
-            visuals: drawing
+            visuals: drawing,
+            isNamedByUser: titleWasUserProvided
         )
         summarizer?.setMeetingNotes(meetingNotes, for: recording.id)
         // From here, not from the end of the drain: the user can delete the
