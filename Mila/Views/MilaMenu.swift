@@ -42,9 +42,15 @@ private struct OpensOnPress: ViewModifier {
 
         func showMenu() {
             guard let window else { return }
-            let center = convert(NSPoint(x: bounds.midX, y: bounds.midY), to: nil)
-            let menu = window.contentView?.accessibilityHitTest(window.convertPoint(toScreen: center))
-            _ = (menu as AnyObject).accessibilityPerformShowMenu?()
+            let center = window.convertPoint(toScreen: convert(NSPoint(x: bounds.midX, y: bounds.midY), to: nil))
+            // Up from here, not down from the window's content: a menu in the
+            // toolbar isn't in that.
+            var view: NSView? = self
+            while let around = view {
+                let menu = around.accessibilityHitTest(center) as AnyObject
+                if menu.accessibilityPerformShowMenu?() == true { return }
+                view = around.superview
+            }
         }
     }
 }
