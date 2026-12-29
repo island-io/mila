@@ -79,9 +79,10 @@ final class RecordingSummarizer: ObservableObject {
     /// user on their page. Not saved: the next launch tries again.
     @Published private(set) var failures: [UUID: String] = [:]
 
-    /// What the user typed in "Notes for the AI" during a recording. Only in
-    /// memory, and only ever used for that recording, so one meeting's agenda
-    /// can't end up in the next one's summary.
+    /// What the user typed in "Notes for the summary" during a recording. Only
+    /// in memory (and in its `RecordingNote` until it is saved), and only ever
+    /// used for that recording, so one meeting's agenda can't end up in the
+    /// next one's summary.
     private var meetingNotes: [UUID: String] = [:]
 
     func setMeetingNotes(_ notes: String, for recordingID: UUID) {
@@ -328,6 +329,7 @@ final class RecordingSummarizer: ObservableObject {
         self.myName = myName
         self.runLLM = runLLM
         self.couldRun = llmSettings.runsByItself
+        for (id, notes) in store.consumeRecoveredSummaryNotes() { setMeetingNotes(notes, for: id) }
 
         // Catch up as soon as the AI can run: just connected, turned on, or
         // back from a usage limit. The settings say they are about to change

@@ -5,7 +5,8 @@ import XCTest
 ///
 /// They came from a real mix-up: a user pasted an agenda into the permanent
 /// prompt, and every later recording's summary had the first meeting in it.
-/// So the notes are used for one recording's summary and are never saved.
+/// So the notes are used for one recording's summary and are never saved in the
+/// settings. For a quit during the recording see `RecordingNoteTests`.
 @MainActor
 final class MeetingNotesTests: XCTestCase {
 

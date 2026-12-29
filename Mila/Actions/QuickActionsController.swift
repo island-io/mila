@@ -661,6 +661,7 @@ final class QuickActionsController: ObservableObject {
                        $nextRecordingFolder.map { _ in () }.eraseToAnyPublisher(),
                        languageSettings.objectWillChange.eraseToAnyPublisher()]
         if let calendar { changes.append(calendar.objectWillChange.eraseToAnyPublisher()) }
+        if let liveAISettings { changes.append(liveAISettings.$meetingContext.map { _ in () }.eraseToAnyPublisher()) }
         // Not for every letter of a name.
         openNote?.changes = Publishers.MergeMany(changes)
             .debounce(for: .milliseconds(500), scheduler: DispatchQueue.main)
@@ -676,6 +677,7 @@ final class QuickActionsController: ObservableObject {
         note.name = nextRecordingTitle
         note.folder = nextRecordingFolder
         note.invite = calendar?.cachedInvite(start: note.startedAt)
+        note.summaryNotes = liveAISettings.flatMap { $0.meetingContext.isEmpty ? nil : $0.meetingContext }
         note.isForAI = open.isForAI && pendingOrganizing(defaultTitle: "", nameIsTheUsers: false, folder: nil) != nil
         guard note != open.note else { return }
         do {

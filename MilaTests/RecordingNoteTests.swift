@@ -154,6 +154,56 @@ final class RecordingNoteTests: XCTestCase {
         XCTAssertNil(row.pendingOrganizing)
     }
 
+    /// As after Stop: only this recording's summary gets them.
+    func test_the_notes_for_the_summary_reach_the_summary_after_a_quit() async throws {
+        let llm = connectAI()
+        let liveAI = LiveAISettings(defaults: defaults)
+        controller.liveAISettings = liveAI
+        let url = try await start()
+        XCTAssertNil(note(for: url)?.summaryNotes)
+        liveAI.meetingContext = "FF = feature flag"
+        await wait("written soon after typing") { note(for: url)?.summaryNotes == "FF = feature flag" }
+
+        let next = relaunch()
+        XCTAssertFalse(hasNote(url))
+        var prompts: [String: String] = [:]
+        let nextLiveAI = LiveAISettings(defaults: defaults)
+        let summarizer = RecordingSummarizer(
+            store: next, llmSettings: llm, liveAISettings: nextLiveAI,
+            runLLM: { _, prompt, transcript, _, _, _, _, _, _, _, _ in
+                prompts[transcript] = prompt
+                return "A summary."
+            })
+        XCTAssertEqual(nextLiveAI.meetingContext, "", "not for the next recording")
+        var recovered = try XCTUnwrap(next.recordings.first)
+        (recovered.status, recovered.fullText) = (.completed, "recovered call")
+        next.update(recovered)
+        let other = Recording(title: "Other", source: .microphone, audioFileName: "other.wav", status: .completed,
+                              fullText: "other call")
+        next.add(other)
+        for recording in [recovered, other] {
+            summarizer.summarizeIfNeeded(recording)
+            await summarizer.awaitInFlight(recording.id)
+        }
+        XCTAssertEqual(prompts["recovered call"]?.contains("FF = feature flag"), true)
+        XCTAssertEqual(prompts["other call"]?.contains("FF = feature flag"), false)
+    }
+
+    func test_huge_notes_do_not_cost_the_name() throws {
+        let url = try audio()
+        try RecordingNote(startedAt: Date(), source: .microphone, language: "en", name: "Call",
+                          summaryNotes: String(repeating: "agenda ", count: 40_000)).save(for: url)
+        XCTAssertEqual(note(for: url)?.name, "Call")
+        XCTAssertNil(note(for: url)?.summaryNotes)
+    }
+
+    func test_a_note_from_before_the_notes_were_in_it_still_loads() throws {
+        let url = try audio()
+        let old = #"{"startedAt": \#(Date().timeIntervalSinceReferenceDate), "source": "microphone", "language": "en", "name": "Call", "isForAI": false}"#
+        try Data(old.utf8).write(to: RecordingNote.url(for: url))
+        XCTAssertEqual(note(for: url)?.name, "Call")
+    }
+
     // MARK: Notes that are no use
 
     func test_a_recording_without_a_usable_note_is_a_recovered_recording() throws {

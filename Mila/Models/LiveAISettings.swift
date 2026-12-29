@@ -146,7 +146,9 @@ final class LiveAISettings: ObservableObject {
     /// action items lifted straight from the stale agenda (stamped
     /// `timestamp_seconds: 0`, since they were never said out loud).
     /// In-memory + cleared-at-stop means a meeting's context can never
-    /// outlive the meeting, even across an app relaunch.
+    /// reach another meeting, even across an app relaunch: after a quit
+    /// during a recording, `RecordingNote` gives it to that recording's
+    /// summary and never back to this field.
     @Published var meetingContext: String = ""
 
     /// Output language for the LLM's summary and action items.

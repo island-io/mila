@@ -116,7 +116,7 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 
 ### Quitting while recording
 
-- Quit doesn't save a running recording as Stop does: it closes the audio, and the next start recovers it. What only the running app knows (name, folder, language, source, app, meeting, whether the AI may have it) is in `RecordingNote`, a small file beside the audio, written at the start and when one of these changes. A new thing the user can set for a running recording goes in there too, or a quit loses it.
+- Quit doesn't save a running recording as Stop does: it closes the audio, and the next start recovers it. What only the running app knows (name, folder, language, source, app, meeting, notes for the summary, whether the AI may have it) is in `RecordingNote`, a small file beside the audio, written at the start and when one of these changes. A new thing the user can set for a running recording goes in there too, or a quit loses it.
 - The note is removed only once the row is in `recordings.json`. Recovery reads it as untrusted: a bad one gives a plain "Recovered recording".
 
 ### Folders and the calendar event

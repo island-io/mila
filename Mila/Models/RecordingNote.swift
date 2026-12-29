@@ -15,13 +15,16 @@ struct RecordingNote: Codable, Equatable {
     var appName: String?
     var appBundleID: String?
     var invite: MeetingInvite?
+    /// "Notes for the summary". Only for this recording's.
+    var summaryNotes: String?
     /// The AI was connected and allowed to work by itself, so the recording
     /// gets its name and folder like any other. Decided while it ran: an AI
     /// connected later is not for it.
     var isForAI = false
 
     static let fileExtension = "unsaved-recording"
-    /// Mila writes about a kilobyte. Anything big is not one of these.
+    /// Mila writes about a kilobyte, and the notes. Anything bigger is not one
+    /// of these.
     private static let maxBytes = 200_000
 
     static func url(for audio: URL) -> URL {
@@ -29,7 +32,14 @@ struct RecordingNote: Codable, Equatable {
     }
 
     func save(for audio: URL) throws {
-        try JSONEncoder().encode(self).write(to: Self.url(for: audio), options: .atomic)
+        var data = try JSONEncoder().encode(self)
+        // Something huge was pasted: the name and the rest matter more.
+        if data.count > Self.maxBytes {
+            var short = self
+            short.summaryNotes = nil
+            data = try JSONEncoder().encode(short)
+        }
+        try data.write(to: Self.url(for: audio), options: .atomic)
     }
 
     /// Nil when there is none, it can't be read, or it is about another file.

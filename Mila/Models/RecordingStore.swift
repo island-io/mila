@@ -2543,6 +2543,16 @@ final class RecordingStore: ObservableObject {
         return ids
     }
 
+    /// What the user typed in "Notes for the summary" for them. Not in the
+    /// row: after Stop only `RecordingSummarizer` has it too, and it takes it
+    /// from here.
+    private var recoveredSummaryNotes: [UUID: String] = [:]
+
+    func consumeRecoveredSummaryNotes() -> [UUID: String] {
+        defer { recoveredSummaryNotes = [:] }
+        return recoveredSummaryNotes
+    }
+
     /// Size of a WAV that captured nothing. `AVAudioFile` reserves a 4 KB
     /// header block on open, so a recording that never received a frame is
     /// exactly this big — not the 44 bytes a raw WAV header would suggest.
@@ -2654,6 +2664,7 @@ final class RecordingStore: ObservableObject {
                 status: .pending
             )
             note?.apply(to: &recovered)
+            recoveredSummaryNotes[recovered.id] = note?.summaryNotes
             recovered.voiceMemoUniqueID = salvage?.voiceMemoUniqueID
             recovered.voiceMemoFolderUUID = salvage?.voiceMemoFolderUUID
             if let text = try? String(contentsOf: transcriptURL(for: recovered), encoding: .utf8),
