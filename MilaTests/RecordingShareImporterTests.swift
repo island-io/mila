@@ -180,6 +180,32 @@ final class RecordingShareImporterTests: XCTestCase {
 
     // MARK: - Fresh add
 
+    /// macOS answers 0 to "space for important use" for any disk but the one
+    /// it starts from, and every import there was refused as "not enough free
+    /// disk space".
+    func test_a_recordings_folder_on_another_disk_takes_an_import() async throws {
+        let image = scratch.appendingPathComponent("disk.dmg"), disk = scratch.appendingPathComponent("disk")
+        func hdiutil(_ arguments: String...) async throws -> Int32 {
+            try await SubprocessRunner.run(executable: URL(fileURLWithPath: "/usr/bin/hdiutil"),
+                                           arguments: arguments, timeout: 60).exitCode
+        }
+        let created = try await hdiutil("create", "-quiet", "-size", "40m", "-fs", "HFS+", image.path)
+        try XCTSkipUnless(created == 0, "no disk image")
+        let attached = try await hdiutil("attach", "-quiet", "-nobrowse", "-mountpoint", disk.path, image.path)
+        try XCTSkipUnless(attached == 0, "the disk image didn't open")
+        addTeardownBlock { _ = try await hdiutil("detach", "-quiet", "-force", disk.path) }
+
+        storeB = RecordingStore(rootDirectory: disk.appendingPathComponent("Mila"))
+        let original = try makeCompletedRecording(in: storeA)
+        let bundle = try await export(original, from: storeA)
+        let importer = makeImporter()
+        await stage(bundle, with: importer)
+        XCTAssertNil(importer.errorMessage)
+        await importer.confirm()
+        XCTAssertEqual(importer.lastImport?.recordingID, original.id)
+        storeB.waitForPendingWrites()
+    }
+
     func test_fresh_import_adds_the_recording_with_attribution_audio_and_sidecars() async throws {
         let original = try makeCompletedRecording(in: storeA)
         let bundle = try await export(original, from: storeA)

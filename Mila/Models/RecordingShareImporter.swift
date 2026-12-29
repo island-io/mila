@@ -280,10 +280,7 @@ final class RecordingShareImporter: ObservableObject {
             // volume; ask each for a whole copy's headroom.
             let needed = max(bundleBytes, declared.totalUncompressedBytes) * 2
             for volume in [store.recordingsDirectory, fileManager.temporaryDirectory] {
-                if let free = try? volume
-                    .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-                    .volumeAvailableCapacityForImportantUsage,
-                   free < needed {
+                if let free = DiskSpace.availableBytes(at: volume), free < needed {
                     throw ShareManifest.LoadError.unreadable("There isn't enough free disk space to import it.")
                 }
             }
