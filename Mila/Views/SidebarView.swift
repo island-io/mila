@@ -331,6 +331,8 @@ private struct FolderRow: View {
     var body: some View {
         SidebarLabel(icon: icon, title: label, count: count, isSelected: isSelected)
         .contentShape(Rectangle())
+        // A long name is cut off.
+        .help(label)
         .dropDestination(for: RecordingDragPayload.self) { items, _ in
             guard let first = items.first else { return false }
             onDrop(first)

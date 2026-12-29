@@ -167,6 +167,7 @@ final class FolderSorterTests: XCTestCase {
         await sort(.unfiled)
         XCTAssertEqual(card.title, "Sort these again?")
         XCTAssertTrue(card.detail.hasPrefix("No folder clearly fits"), card.detail)
+        XCTAssertFalse(card.detail.contains("didn't fit"), "said once: \(card.detail)")
 
         add("Design review")
         XCTAssertEqual(card.title, "Sort these into folders?")

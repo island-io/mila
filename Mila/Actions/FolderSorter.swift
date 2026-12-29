@@ -592,7 +592,8 @@ final class FolderSorter: ObservableObject {
         let silent = store.recordings.filter {
             !$0.isTrashed && $0.folder == nil && !$0.hasTranscript && $0.summary?.isEmpty != false
         }.count
-        let parts = [fitNone == 0 ? nil : "\(fitNone) didn't fit a folder",
+        // When nothing was moved, `Outcome.text` said that already.
+        let parts = [fitNone == 0 || job.filed.isEmpty ? nil : "\(fitNone) didn't fit a folder",
                      silent == 0 ? nil : "\(silent) \(silent == 1 ? "has" : "have") no transcript to sort by"].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: ", and ") + "."
     }

@@ -78,7 +78,7 @@ struct RecordingFolderMenu: View {
 
     var body: some View {
         Menu {
-            Button(currentFolder == nil ? "✓ None" : "None") {
+            Button(currentFolder == nil ? "✓ No folder" : "No folder") {
                 assign(nil)
             }
             if !store.folders.isEmpty {

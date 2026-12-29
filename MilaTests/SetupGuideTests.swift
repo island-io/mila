@@ -453,6 +453,14 @@ final class SetupGuideTests: XCTestCase {
             (LLMTestResult(succeeded: true, exitCode: 0), .other("")),
         ]
         for (result, problem) in cases { XCTAssertEqual(AIConnector.problem(in: result), problem) }
+        // A server's own error is JSON.
+        for (said, shown) in [
+            (#"API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal \"server\" error"}}"#, #"Internal "server" error"#),
+            (#"API Error: 500 {"type":"error","error":{"type":"api_er"#, "API Error: 500"),
+            ("Something broke", "Something broke")
+        ] {
+            XCTAssertEqual(AIConnector.problem(in: LLMTestResult(exitCode: 1, stdout: said)), .other(shown))
+        }
     }
 
     func test_errors_from_a_real_call_get_the_same_names() {

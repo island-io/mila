@@ -243,12 +243,13 @@ struct RecordingRowLabel: View {
         }
     }
 
-    private var details: String {
+    private var details: String { Self.details(of: recording, isNaming: organizer.isNaming(recording)) }
+
+    static func details(of recording: Recording, isNaming: Bool) -> String {
         var parts = [
             recording.createdAt.formatted(.dateTime.hour().minute()),
             LengthText.length(recording.duration),
-            recording.detectedMeetingApp?.info.displayName
-                ?? (recording.source == .meeting ? "Meeting" : recording.source.displayName),
+            recording.sourceName,
         ]
         if let sharedBy = recording.sharedBy { parts.append("Shared by \(sharedBy)") }
         if recording.isTranscriptionDeferred {
@@ -258,9 +259,11 @@ struct RecordingRowLabel: View {
         } else if recording.status == .failed, recording.segments.isEmpty {
             // From before a reason was kept, or cut off by a quit.
             parts.append("Not transcribed")
-        } else if recording.status == .running || recording.status == .pending {
+        } else if recording.status == .running {
             parts.append("Transcribing…")
-        } else if organizer.isNaming(recording) {
+        } else if recording.status == .pending {
+            parts.append("Waiting")
+        } else if isNaming {
             parts.append("Naming…")
         }
         return parts.joined(separator: " · ")

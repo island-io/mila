@@ -291,71 +291,83 @@ struct RecordingBulkActionBar: View {
     }
 
     private var bar: some View {
-        VStack(spacing: 0) {
-            Divider()
-            HStack(spacing: 10) {
-                Text("\(multi.count) selected")
-                    .font(.callout.weight(.semibold))
-                    .monospacedDigit()
-                    .accessibilityIdentifier("bulk.count")
-                Button("Select All") { multi.selectAllVisible() }
-                    .buttonStyle(.link)
-                    .disabled(multi.allVisibleSelected)
-                    .help("Select every recording in this list (⌘A)")
-                    .accessibilityIdentifier("bulk.selectAll")
-                Spacer()
-                if inTrash {
-                    Button {
-                        store.restore(ids: multi.ids)
-                        multi.clear()
-                    } label: {
-                        Label("Restore", systemImage: "arrow.uturn.backward")
-                    }
-                    .accessibilityIdentifier("bulk.restore")
-                    Button(role: .destructive) {
-                        multi.requestPermanentDelete(multi.ids)
-                    } label: {
-                        Label("Delete Permanently…", systemImage: "trash.slash")
-                    }
-                    .accessibilityIdentifier("bulk.deletePermanently")
-                } else {
-                    Menu {
-                        BulkFolderMenuItems(ids: multi.ids) {
-                            newFolderDraft = ""
-                            promptForNewFolder = true
-                        }
-                    } label: {
-                        Label("Move to Folder", systemImage: "folder")
-                    }
-                    .fixedSize()
-                    .accessibilityIdentifier("bulk.moveToFolder")
-                    Button(role: .destructive) {
-                        store.softDelete(ids: multi.ids)
-                        multi.clear()
-                    } label: {
-                        Label("Move to Trash", systemImage: "trash")
-                    }
-                    .help("Move the selected recordings to the trash (⌫)")
-                    .accessibilityIdentifier("bulk.trash")
-                }
+        HStack(spacing: 8) {
+            Text("\(multi.count) selected")
+                .font(Theme.text.weight(.medium))
+                .foregroundStyle(Theme.ink)
+                .monospacedDigit()
+                .fixedSize()
+                .accessibilityIdentifier("bulk.count")
+            Button("Select all") { multi.selectAllVisible() }
+                .buttonStyle(.milaPlain)
+                .disabled(multi.allVisibleSelected)
+                .help("Select every recording in this list (⌘A)")
+                .accessibilityIdentifier("bulk.selectAll")
+            Spacer(minLength: 0)
+            if inTrash {
                 Button {
+                    store.restore(ids: multi.ids)
                     multi.clear()
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
+                    label("Restore", .undo)
                 }
-                .buttonStyle(.plain)
-                .help("Clear the selection (Esc)")
-                .accessibilityIdentifier("bulk.clear")
+                .buttonStyle(.milaNormal)
+                .accessibilityIdentifier("bulk.restore")
+                Button(role: .destructive) {
+                    multi.requestPermanentDelete(multi.ids)
+                } label: {
+                    label("Delete permanently…", .trash)
+                }
+                .buttonStyle(MilaButtonStyle(kind: .normal, isDestructive: true))
+                .accessibilityIdentifier("bulk.deletePermanently")
+            } else {
+                Menu {
+                    BulkFolderMenuItems(ids: multi.ids) {
+                        newFolderDraft = ""
+                        promptForNewFolder = true
+                    }
+                } label: {
+                    MenuLabel(icon: .folder, text: "Move to folder")
+                }
+                .milaMenu(.milaNormal)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityIdentifier("bulk.moveToFolder")
+                Button(role: .destructive) {
+                    toasts.moveToTrash(multi.ids, in: store)
+                    multi.clear()
+                } label: {
+                    label("Move to Trash", .trash)
+                }
+                .buttonStyle(.milaNormal)
+                .help("Move the selected recordings to the trash (⌫)")
+                .accessibilityIdentifier("bulk.trash")
             }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 10)
+            Button {
+                multi.clear()
+            } label: {
+                MilaIcon.close.view(size: 16)
+            }
+            .buttonStyle(.milaIcon)
+            .help("Clear the selection (Esc)")
+            .accessibilityLabel("Clear the selection")
+            .accessibilityIdentifier("bulk.clear")
         }
-        .background(.bar)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 10)
+        .background(Theme.background)
+        .overlay(alignment: .top) { Theme.line.frame(height: 1) }
+    }
+
+    private func label(_ text: String, _ icon: MilaIcon) -> some View {
+        HStack(spacing: 7) {
+            icon.view(size: 16)
+            Text(text)
+        }
     }
 }
 
-/// "None", every folder, then "New Folder…", applied to a set of recordings.
+/// "No folder", every folder, then "New Folder…", applied to a set of recordings.
 /// Shared by the bulk bar's menu and the multi-row context menu.
 struct BulkFolderMenuItems: View {
     let ids: Set<UUID>
@@ -365,7 +377,7 @@ struct BulkFolderMenuItems: View {
     @EnvironmentObject private var store: RecordingStore
 
     var body: some View {
-        Button("None") {
+        Button("No folder") {
             store.assign(ids: ids, toFolder: nil)
             multi.clear()
         }

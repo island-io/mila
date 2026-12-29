@@ -703,6 +703,24 @@ struct Recording: Identifiable, Codable, Hashable {
         guard Recording.meetingAppSources.contains(source) else { return nil }
         return MeetingApp.matching(text: title)
     }
+
+    /// Where it came from, as the lists say it.
+    var sourceName: String {
+        if let app = detectedMeetingApp { return app.info.displayName }
+        if source == .meeting { return "Meeting" }
+        return isImportedFile ? "Imported file" : source.displayName
+    }
+
+    /// Imported files are saved as system audio. What tells them apart is the
+    /// name of the audio file: one Mila recorded is named after the app, or
+    /// "System Audio" for all apps. Parts of a split are named later than the
+    /// recording's date, so they can't tell.
+    private var isImportedFile: Bool {
+        guard source == .systemAudio, appName == nil, appBundleID == nil, sharedBy == nil,
+              !audioFileName.hasPrefix("System Audio "),
+              let named = RecordingStore.mintedDate(ofAudioFileName: audioFileName) else { return false }
+        return named <= createdAt
+    }
 }
 
 /// Categories used by the sidebar.

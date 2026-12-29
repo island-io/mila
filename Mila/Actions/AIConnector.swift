@@ -158,7 +158,17 @@ final class AIConnector: ObservableObject {
         let firstLine = said.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .first { !$0.isEmpty } ?? ""
-        return .other(String(firstLine.prefix(200)))
+        return .other(String(plainWords(of: firstLine, in: said).prefix(200)))
+    }
+
+    /// A server's error often comes as JSON. Only its message is for people.
+    private nonisolated static func plainWords(of line: String, in said: String) -> String {
+        guard let brace = line.firstIndex(of: "{") else { return line }
+        if let match = said.firstMatch(of: /"message"\s*:\s*("(?:\\.|[^"\\])+")/),
+           let message = try? JSONDecoder().decode(String.self, from: Data(match.1.utf8)) {
+            return message
+        }
+        return line[..<brace].trimmingCharacters(in: .whitespaces.union(.punctuationCharacters))
     }
 }
 
