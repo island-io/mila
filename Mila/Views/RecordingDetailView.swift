@@ -287,9 +287,18 @@ struct RecordingDetailView: View {
         .accessibilityIdentifier("detail.copyTranscript")
     }
 
+    /// Why some entries of a menu are gray.
+    @ViewBuilder
+    private var whyMenuWaits: some View {
+        if isTranscriptionBusy {
+            Text("Some of this waits for the transcript")
+        }
+    }
+
     private var moreMenu: some View {
         let hasAudio = store.hasAudioFile(recording)
         return Menu {
+            whyMenuWaits
             if hasNotes || llmSettings.isConfigured {
                 Button("Copy summary and action items") { copyOverview() }
                     .disabled(!hasOverviewToCopy)
@@ -354,9 +363,38 @@ struct RecordingDetailView: View {
         return nil
     }
 
+    /// The notes are of the earlier transcript while a new one is made, so
+    /// the page says what is going on and has the button to stop it.
+    @ViewBuilder
+    private var runningNote: some View {
+        let queued = transcription.pendingIDs.contains(recording.id)
+        if queued {
+            waitingNote
+        } else if transcription.stoppingRecordingID == recording.id {
+            NoteCard(text: "Stopping\u{2026}") { ProgressView().controlSize(.small) }
+        } else if transcription.activeRecordingID == recording.id {
+            NoteCard(text: "Writing the transcript") {
+                Text("\(Int(transcription.progress * 100))%")
+                    .font(Theme.text.monospacedDigit())
+                    .foregroundStyle(Theme.muted)
+                stopTranscribingButton
+            }
+            .accessibilityIdentifier("detail.notes.transcribing")
+        } else if isPreparingTranscript {
+            NoteCard(text: "Getting the transcript ready") { ProgressView().controlSize(.small) }
+        }
+    }
+
+    private var waitingNote: some View {
+        NoteCard(text: recording.hasTranscript ? "Waiting to be transcribed again." : "Waiting to be transcribed.") {
+            stopTranscribingButton
+        }
+    }
+
     private var notes: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                runningNote
                 if let aiProblem {
                     NoteCard(text: aiProblem.text) {
                         Button("Try again", action: aiProblem.retry)
@@ -661,7 +699,7 @@ struct RecordingDetailView: View {
     @ViewBuilder
     private var transcriptNote: some View {
         if transcription.pendingIDs.contains(recording.id) {
-            NoteCard(text: "Waiting to be transcribed again.") { stopTranscribingButton }
+            waitingNote
         } else if recording.isTranscriptionDeferred {
             NoteCard(text: "You stopped the transcription. This is what was written during the recording.") {
                 transcribeButton
@@ -1072,6 +1110,7 @@ struct RecordingDetailView: View {
     /// pointer). Transcribing again waits for a pass that is queued or running.
     @ViewBuilder
     private var transcriptMenuItems: some View {
+        whyMenuWaits
         reprocessInMenu
         Button("Copy transcript") { copyTranscript() }
             .disabled(recording.fullText.isEmpty)

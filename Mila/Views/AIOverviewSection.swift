@@ -101,6 +101,9 @@ struct AIOverviewSection: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .selectableTextContextMenu {
             Button("Copy summary") { Self.copyToPasteboard(text) }
+            if isTranscribing, onRegenerateSummary != nil || onSetSummaryLanguage != nil {
+                Text("The rest waits for the transcript")
+            }
             if let onRegenerateSummary {
                 Divider()
                 Button(isSummarizing ? "Writing the summary\u{2026}" : "Regenerate summary") { onRegenerateSummary() }
