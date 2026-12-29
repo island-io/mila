@@ -103,6 +103,10 @@ final class RecordingOrganizer: ObservableObject {
     /// How often "Re-process" was asked for. An answer from before the last
     /// time is about an old transcript.
     private var reprocessed: [UUID: Int] = [:]
+    /// For recordings that are processed again: the summary from before the
+    /// new transcript, empty if there was none. While the recording still has
+    /// this one, or it isn't known, the summary says nothing about it.
+    private var oldSummary: [UUID: String] = [:]
     private var queue: [UUID] = []
     private var running: (id: UUID, task: Task<Void, Never>)?
     private var cancellables: Set<AnyCancellable> = []
@@ -144,6 +148,7 @@ final class RecordingOrganizer: ObservableObject {
         // A summary of the old transcript. The one that counts comes later.
         if isRedo, current?.isRetranscriptionInFlight == true {
             interrupted.insert(recording.id)
+            oldSummary[recording.id] = current?.summary ?? ""
             return
         }
         interrupted.remove(recording.id)
@@ -163,6 +168,9 @@ final class RecordingOrganizer: ObservableObject {
     /// Picks up what an earlier launch didn't finish. Recordings without a
     /// summary come in through `summaryFinished` when theirs is made.
     func resume() {
+        for recording in store.recordings where recording.pendingOrganizing?.isRedo == true {
+            oldSummary[recording.id] = recording.summary ?? ""
+        }
         for recording in store.recordings where !recording.isTrashed && isUnfinished(recording) {
             resume(recording)
         }
@@ -182,6 +190,7 @@ final class RecordingOrganizer: ObservableObject {
         let hadATurn = queue.contains(id) || running?.id == id
         cancel(id)
         reprocessed[id, default: 0] += 1
+        oldSummary[id] = live(id)?.summary ?? ""
         if hadATurn { interrupted.insert(id) }
     }
 
@@ -193,7 +202,7 @@ final class RecordingOrganizer: ObservableObject {
 
     private func isUnfinished(_ recording: Recording) -> Bool {
         guard recording.status == .completed, let pending = recording.pendingOrganizing else { return false }
-        return !pending.isGivenUp && recording.summary?.isEmpty == false
+        return !pending.isGivenUp && (pending.isRedo == true || recording.summary?.isEmpty == false)
     }
 
     /// The user undid a delete. One whose summary is still being written comes
@@ -202,7 +211,8 @@ final class RecordingOrganizer: ObservableObject {
         let wasSkipped = skipped.remove(id) != nil
         guard let recording = live(id), wasSkipped || isUnfinished(recording),
               !queue.contains(id), running?.id != id else { return }
-        summaryFinished(recording)
+        // Also joins the summary that is being written.
+        if wasSkipped { summaryFinished(recording) } else { resume(recording) }
     }
 
     /// Writes the summary again, which leads back here when it's done.
@@ -237,6 +247,7 @@ final class RecordingOrganizer: ObservableObject {
         asked.remove(id)
         skipped.remove(id)
         interrupted.remove(id)
+        oldSummary[id] = nil
         failures[id] = nil
         if running?.id == id { running?.task.cancel() }
     }
@@ -314,9 +325,7 @@ final class RecordingOrganizer: ObservableObject {
         var invite = recording.meetingInvite
         if invite == nil, needsName || needsFolder { invite = await findInvite(recording) }
         guard !isOver(), let current = live(id) else { return true }
-        // Not for a Re-process of an old recording: an imported file is dated
-        // by its import, so this may be another meeting.
-        if let invite, current.meetingInvite == nil, pending.isRedo != true {
+        if let invite, current.meetingInvite == nil {
             store.setMeetingInvite(invite, recordingID: id)
         }
         if needsName, current.title == pending.defaultTitle,
@@ -332,8 +341,10 @@ final class RecordingOrganizer: ObservableObject {
             return true
         }
 
-        // Before the new summary there is only the one of the old transcript.
-        let summary = !filing && pending.isRedo == true ? "" : recording.summary ?? ""
+        var summary = recording.summary ?? ""
+        // The new summary failed or isn't there yet: this one is about the
+        // transcript from before.
+        if pending.isRedo == true, !filing || summary == oldSummary[id, default: summary] { summary = "" }
         let call = Call(
             prompt: prompt(for: live(id) ?? recording, invite: invite, name: needsName, folder: needsFolder),
             summary: summary,

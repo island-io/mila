@@ -155,6 +155,12 @@ final class RecordingOrganizerTests: XCTestCase {
         store.update(done)
     }
 
+    private func setSummary(_ summary: String?, _ id: UUID) {
+        var changed = row(id)
+        changed.summary = summary
+        store.update(changed)
+    }
+
     func test_reprocessing_replaces_the_name_and_can_be_undone() async throws {
         answer(name: "Budget review")
         let id = reprocessed()
@@ -333,6 +339,79 @@ final class RecordingOrganizerTests: XCTestCase {
         XCTAssertEqual(summaries, [id])
     }
 
+    /// The new summary failed, so the one on the recording is about the
+    /// transcript that is gone.
+    func test_a_reprocess_never_names_from_the_old_summary() async {
+        answer(name: "Budget review")
+        let failed = reprocessed(text: "new words")
+        finish(failed)
+        await organize(failed)
+        XCTAssertEqual(calls.last?.summary, "")
+        XCTAssertEqual(calls.last?.transcript, "new words")
+
+        let written = reprocessed()
+        finish(written)
+        setSummary("New summary.", written)
+        await organize(written)
+        XCTAssertEqual(calls.last?.summary, "New summary.")
+
+        // The old transcript's summary, written while the new transcript was made.
+        let late = reprocessed(text: "new words")
+        setSummary("Late summary.", late)
+        organizer.summaryFinished(row(late))
+        finish(late)
+        await organize(late)
+        XCTAssertEqual(calls.last?.summary, "")
+    }
+
+    /// The same when Mila quit in between: only a summary that came after the
+    /// launch is known to be new.
+    func test_a_reprocess_after_a_relaunch_never_names_from_the_old_summary() async {
+        for new in [nil, "New summary."] {
+            let id = reprocessed(text: "new words")
+            finish(id)
+            store.waitForPendingWrites()
+            let relaunched = makeOrganizer()
+            relaunched.writeSummary = { [unowned self] in
+                if let new { setSummary(new, $0.id) }
+                relaunched.summaryFinished(row($0.id))
+            }
+            relaunched.resume()
+            await relaunched.finish()
+            XCTAssertEqual(calls.last?.summary, new ?? "")
+            XCTAssertEqual(calls.last?.transcript, new == nil ? "new words" : "")
+        }
+    }
+
+    func test_a_reprocess_without_an_earlier_summary_goes_on_after_a_relaunch() async {
+        let id = reprocessed()
+        finish(id)
+        setSummary(nil, id)
+        let relaunched = makeOrganizer()
+        var summaries: [UUID] = []
+        relaunched.writeSummary = { summaries.append($0.id) }
+        relaunched.resume()
+        XCTAssertEqual(summaries, [id])
+        store.setPendingOrganizing(for: id) { $0?.attempts = PendingOrganizing.maxAttempts }
+        relaunched.resume()
+        await relaunched.finish()
+        XCTAssertEqual(summaries, [id], "given up")
+    }
+
+    /// Its summary is still being written, or never was.
+    func test_an_undeleted_reprocess_gets_its_summary_first() async {
+        let id = reprocessed()
+        finish(id)
+        setSummary(nil, id)
+        var summaries: [UUID] = []
+        organizer.writeSummary = { summaries.append($0.id) }
+        store.delete(row(id))
+        store.restore(row(id))
+        await organizer.finish()
+        XCTAssertEqual(summaries, [id])
+        XCTAssertTrue(calls.isEmpty)
+    }
+
     func test_a_calendar_event_gives_the_name() async {
         organizer.findInvite = { [unowned self] _ in invite("Weekly sync") }
         answer(name: "Something else")
@@ -359,14 +438,15 @@ final class RecordingOrganizerTests: XCTestCase {
         XCTAssertEqual(looks, 1, "it is known already")
     }
 
-    /// An imported file has the date of its import, so a look weeks later may
-    /// find another meeting.
-    func test_a_reprocess_does_not_note_an_event_it_looked_up() async {
+    /// Kept, so the next summary has it. `CalendarEvents` answers only for
+    /// recordings Mila made.
+    func test_a_reprocess_keeps_the_event_it_looked_up() async {
         organizer.findInvite = { [unowned self] _ in invite("Weekly sync") }
         let id = reprocessed()
         finish(id)
         await organize(id)
-        XCTAssertNil(row(id).meetingInvite)
+        XCTAssertEqual(row(id).title, "Weekly sync")
+        XCTAssertEqual(row(id).meetingInvite?.title, "Weekly sync")
     }
 
     func test_a_name_can_be_in_hebrew() async {
