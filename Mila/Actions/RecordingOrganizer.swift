@@ -708,27 +708,41 @@ extension RecordingOrganizer.Answer {
             answer = read(String(text[marker.upperBound..<block])) ?? answer
             text.removeSubrange(marker.lowerBound..<block)
         }
-        // What comes after the action items is never shown.
-        let end = text.range(of: RecordingSummarizer.actionItemsSentinel)?.lowerBound ?? text.endIndex
-        var shown = String(text[..<end])
-        let hidden = String(text[end...])
-        while let object = object(in: shown) {
-            answer = answer ?? read(String(shown[object]))
-            shown.removeSubrange(withWrapper(object, in: shown))
-        }
-        while let lines = lines(in: shown, isAlone: answer == nil) {
-            answer = answer ?? read(String(shown[lines]))
-            shown.removeSubrange(withWrapper(lines, in: shown))
-        }
-        if shown.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") || shown.contains("\"summary\"") {
-            answer = answer ?? readEnvelope(shown)
-        }
+        let items = text.range(of: RecordingSummarizer.actionItemsSentinel)
+        var shown = String(text[..<(items?.lowerBound ?? text.endIndex)])
+        var hidden = String(text[(items?.lowerBound ?? text.endIndex)...])
+        cut(from: &shown, answer: &answer)
+        // What comes after the action items is the summary when there is none
+        // ahead of them.
+        let array = AIAnswer.findFirstJSONArray(in: hidden)?.upperBound ?? hidden.startIndex
+        var last = String(hidden[array...])
+        hidden = String(hidden[..<array])
+        cut(from: &last, answer: &answer)
         if answer == nil, let object = object(in: hidden) { answer = read(String(hidden[object])) }
-        if shown.count + hidden.count < raw.count {
+        if shown.count + hidden.count + last.count < raw.count {
             shown = shown.replacingOccurrences(of: #"(?:\s*```\w*\s*```|\s*\n-{3,}|\s*\n\[\s*\])+\s*$"#, with: "\n",
                                                options: .regularExpression)
         }
-        return (shown + hidden, answer)
+        return (shown + hidden + last, answer)
+    }
+
+    /// Reads it from this part of the answer if nothing was found before, and
+    /// takes it out either way.
+    private static func cut(from text: inout String, answer: inout Self?) {
+        while let object = object(in: text) {
+            answer = answer ?? read(String(text[object]))
+            text.removeSubrange(withWrapper(object, in: text))
+        }
+        let envelope = RecordingSummarizer.envelopeBody(in: text.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard envelope?.range(of: #""summary"\s*:"#, options: .regularExpression) == nil else {
+            return cutFields(from: &text, answer: &answer)
+        }
+        while let lines = lines(in: text, isAlone: answer == nil) {
+            answer = answer ?? read(String(text[lines]))
+            text.removeSubrange(withWrapper(lines, in: text))
+        }
+        // Not closed. Never shown as a summary (`parseSummaryAndItems`).
+        if answer == nil, envelope?.hasPrefix("{") == true { answer = read(text) }
     }
 
     private static let keys = "(?:name|folder|new[_ ]folder)"
@@ -768,23 +782,29 @@ extension RecordingOrganizer.Answer {
     private static func object(in text: String) -> Range<String.Index>? {
         var from = text.startIndex
         while let open = text[from...].firstIndex(of: "{") {
-            guard let end = closingBrace(in: text, from: open, limit: text.endIndex) else {
-                from = text.index(after: open)
-                continue
-            }
-            if isOurs(String(text[open..<end])) { return open..<end }
-            from = end
+            let end = closingBrace(in: text, from: open, limit: text.endIndex)
+            if let end, isOurs(String(text[open..<end])) { return open..<end }
+            // Broken JSON with the summary in it: from here on there is no
+            // telling what is part of the summary.
+            if end.map({ decoded(text[open..<$0]) == nil }) ?? true,
+               text.range(of: #"^\{\s*"[^"\n]*"\s*:"#, options: .regularExpression, range: open..<text.endIndex) != nil,
+               text.range(of: #""summary"\s*:"#, options: .regularExpression, range: open..<text.endIndex) != nil { return nil }
+            from = end ?? text.index(after: open)
         }
         return nil
     }
 
     private static func isOurs(_ object: String) -> Bool {
-        if let decoded = try? JSONSerialization.jsonObject(with: Data(object.utf8)) as? [String: Any] {
+        if let decoded = decoded(object) {
             let fields = decoded.count == 1 ? decoded.values.first as? [String: Any] ?? decoded : decoded
             return !fields.isEmpty && Set(fields.keys).isSubset(of: ["name", "folder", "new_folder"])
         }
         return object.range(of: "(?i)^\\{\\s*\(quote)\(keys)\(quote)\\s*:", options: .regularExpression) != nil
             && !object.contains("\"summary\"")
+    }
+
+    private static func decoded(_ object: some StringProtocol) -> [String: Any]? {
+        try? JSONSerialization.jsonObject(with: Data(object.utf8)) as? [String: Any]
     }
 
     /// "Name: …" and "Folder: …" under each other. One alone can be part of
@@ -835,15 +855,28 @@ extension RecordingOrganizer.Answer {
         return Self(name: name ?? "", folder: folder ?? "", newFolder: newFolder ?? "")
     }
 
-    /// From one JSON object with everything in it, the summary too.
-    private static func readEnvelope(_ text: String) -> Self? {
-        if let range = AIAnswer.findFirstJSONStructure(in: text, opening: "{", closing: "}"),
-           let object = try? JSONSerialization.jsonObject(with: Data(text[range].utf8)) as? [String: Any] {
-            return Self(fields: object) ?? object.values.lazy.compactMap { ($0 as? [String: Any]).flatMap(Self.init(fields:)) }.first
+    /// `cut` for one JSON object with everything in it, the summary too. A
+    /// valid one stays as it is: only its summary and its items are used.
+    private static func cutFields(from text: inout String, answer: inout Self?) {
+        if let range = AIAnswer.findFirstJSONStructure(in: text, opening: "{", closing: "}"), let object = decoded(text[range]) {
+            answer = answer ?? Self(fields: object)
+                ?? object.values.lazy.compactMap { ($0 as? [String: Any]).flatMap(Self.init(fields:)) }.first
+            return
         }
-        // Quotes inside the summary are usually escaped, so this is a field.
-        guard let key = text.range(of: "\"(?:name|folder|new_folder)\"\\s*:", options: .regularExpression) else { return nil }
-        return read(String(text[key.lowerBound...]))
+        // Broken, mostly by quotes in the summary, which can be about names
+        // and folders itself. Ours are at the start, or reach from the end of
+        // a value to the action items or to the end of it all.
+        let value = #"(?:null|"(?:\\.|[^"\\\n]|"(?!\s*[",}\]:])){0,300}")"#
+        let fields = #"(?:"(?:name|folder|new_folder)"\s*:\s*\#(value)\s*,?\s*){1,3}"#
+        for pattern in [#"\A[^{"]*\{\s*\#(fields)(?="(?:summary|items)"\s*:)"#,
+                        #"["\]]\s*,?\s*\#(fields)(?="items"\s*:(?![\s\S]*"items"\s*:)|\}\s*(?:```\s*)?\z)"#] {
+            guard let match = text.range(of: pattern, options: .regularExpression),
+                  let start = text.range(of: #""(?:name|folder|new_folder)"\s*:"#, options: .regularExpression,
+                                         range: match)?.lowerBound else { continue }
+            let found = text[start..<match.upperBound].trimmingCharacters(in: CharacterSet(charactersIn: ", \t\r\n"))
+            answer = answer ?? read("{\(found)}")
+            text.removeSubrange(start..<match.upperBound)
+        }
     }
 
     private init?(fields: [String: Any]) {

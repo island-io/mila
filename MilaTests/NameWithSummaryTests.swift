@@ -314,6 +314,75 @@ final class NameWithSummaryTests: XCTestCase {
         }
     }
 
+    /// The marker for the action items came first, and no summary at all.
+    func test_the_name_alone_is_never_the_summary() async {
+        let json = #"{"name": "Launch plan", "folder": "Work", "new_folder": ""}"#
+        let item = #"{"id": "a", "text": "Book the room", "source": "inferred"}"#
+        let sentinel = RecordingSummarizer.actionItemsSentinel
+        let shapes = [
+            "no items": "\(sentinel)\n[]\n\(json)",
+            "items": "\(sentinel)\n[\(item)]\n\n\(json)",
+            "code blocks": "\(sentinel)\n```json\n[]\n```\n```json\n\(json)\n```",
+            "heading": "\(sentinel)\n[]\n\n### Name and folder\n\(json)",
+            "lines": "\(sentinel)\n[]\nname: Launch plan\nfolder: Work\nnew_folder:",
+            "in a list": "\(sentinel)\n[]\n[\(json)]",
+            "not closed": "\(sentinel)\n[]\n" + #"{"name": "Launch plan", "folder": "Work""#,
+            "in the items": "\(sentinel)\n[\(item), \(json)]",
+        ]
+        for (shape, raw) in shapes {
+            let (body, answer) = Answer.take(from: raw)
+            let parsed = RecordingSummarizer.parseSummaryAndItems(from: body)
+            XCTAssertEqual(parsed.summary, "", shape)
+            XCTAssertEqual(parsed.items.count, raw.contains("Book") ? 1 : 0, shape)
+            XCTAssertEqual(answer, Answer(name: "Launch plan", folder: "Work"), shape)
+        }
+        // The summary really is last, without the marker for the name.
+        let (body, answer) = Answer.take(from: "\(sentinel)\n[\(item)]\n\(json)\n\nWe planned the launch.")
+        XCTAssertEqual(RecordingSummarizer.parseSummaryAndItems(from: body).summary, "We planned the launch.")
+        XCTAssertEqual(answer?.name, "Launch plan")
+
+        writeSummary = { "\(sentinel)\n[]\n\(Self.both)" }
+        let recording = add()
+        await summarize(recording)
+        XCTAssertNil(row(recording).summary)
+        XCTAssertNotNil(summarizer.failures[recording.id])
+        XCTAssertEqual(row(recording).title, "Launch plan")
+        XCTAssertTrue(separate.isEmpty)
+    }
+
+    /// A meeting about an API, in JSON that is broken by the quotes in it.
+    func test_names_inside_a_broken_json_summary_stay_there() {
+        let texts = [#"The API returns "id": 4, "name": "Acme" for each row. Dana checks it."#,
+                     #"It sends {"type": "customer", "name": "Acme"} for each row. Dana checks it."#,
+                     #"It sends {"name": "Acme", "folder": "Sales"} for each row. Dana checks it."#,
+                     #"A 6" pipe, then {"name": "Acme"} for each row. Dana checks it."#,
+                     #"It ends with "x}" and then {"name": "Acme"} for each row."#,
+                     #"It sends "type": "customer", "name": "Acme""#,
+                     #"It sends {"type": "customer", "name": "Acme"}"#,
+                     "The \"config\" is:\n  \"name\": \"Acme\",\n  \"folder\": \"Sales\"\nand Dana checks it."]
+        let fields = #""name": "Launch plan", "folder": "Work", "new_folder": """#
+        for text in texts {
+            let shapes: [(String, named: Bool)] = [
+                (#"{"summary": "\#(text)", "items": []}"#, false),
+                (#"{"summary": "\#(text)"}"#, false),
+                (#"{"summary": "\#(text)", \#(fields), "items": []}"#, true),
+                (#"{"summary": "\#(text)", "items": [], \#(fields)}"#, true),
+                (#"{"summary": "\#(text)", \#(fields)}"#, true),
+                (#"{\#(fields), "summary": "\#(text)", "items": []}"#, true),
+                ("```json\n{\n  \"summary\": \"\(text)\",\n  \"name\": \"Launch plan\",\n  \"folder\": \"Work\",\n  \"items\": []\n}\n```", true),
+            ]
+            for (raw, named) in shapes {
+                let (body, answer) = Answer.take(from: raw)
+                XCTAssertEqual(RecordingSummarizer.parseSummaryAndItems(from: body).summary, text, raw)
+                XCTAssertEqual(answer, named ? Answer(name: "Launch plan", folder: "Work") : nil, raw)
+            }
+        }
+        // Not asked for, so it is all the summary's.
+        let raw = #"{"summary": "It has "type": "x", "name": "Acme", as "folder": "y" said.", "items": []}"#
+        XCTAssertEqual(RecordingSummarizer.parseSummaryAndItems(from: raw).summary,
+                       #"It has "type": "x", "name": "Acme", as "folder": "y" said."#)
+    }
+
     // MARK: Folders
 
     /// Neither summary could know about the folder the other one led to.

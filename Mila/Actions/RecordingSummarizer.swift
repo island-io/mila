@@ -1184,7 +1184,8 @@ final class RecordingSummarizer: ObservableObject {
             // The other way around: the summary comes last.
             if summary.isEmpty, let array = AIAnswer.findFirstJSONArray(in: after) {
                 let rest = after[array.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-                if rest.contains(where: \.isLetter) { summary = rest }
+                // Never as raw JSON, like any other answer.
+                if rest.contains(where: \.isLetter) { summary = parseSummaryAndItems(from: rest).summary }
             }
             return (summary, items, .sentinel)
         }
@@ -1262,7 +1263,7 @@ final class RecordingSummarizer: ObservableObject {
     /// ```` ``` ```` (a meeting that discussed code) was hijacked by the fence
     /// branch and aborted, though its leading `{` alone should have been
     /// enough to salvage it.
-    static func envelopeBody(in trimmed: String) -> String? {
+    nonisolated static func envelopeBody(in trimmed: String) -> String? {
         if let unwrapped = Self.unfencedBody(in: trimmed),
            let body = Self.objectPayload(in: unwrapped) {
             return body
@@ -1273,7 +1274,7 @@ final class RecordingSummarizer: ObservableObject {
     /// The contents of a ``` / ```json fenced block. Nil means only "no
     /// wrapper I can be confident about" — NOT "not an envelope"; the caller
     /// falls back to the unmodified text, never to a failed parse.
-    private static func unfencedBody(in trimmed: String) -> String? {
+    nonisolated private static func unfencedBody(in trimmed: String) -> String? {
         guard let opening = Self.lineLeadingFence(in: trimmed, from: trimmed.startIndex)
         else { return nil }
         // Only a short label may precede the fence. Without this, a long prose
@@ -1312,7 +1313,7 @@ final class RecordingSummarizer: ObservableObject {
     /// run masquerade as the closer, which truncated the candidate mid-value
     /// and produced a short, plausible-looking WRONG summary: worse than the
     /// blob, because nothing about it looks broken.
-    private static func lineLeadingFence(
+    nonisolated private static func lineLeadingFence(
         in text: String, from start: String.Index
     ) -> Range<String.Index>? {
         var searchStart = start
@@ -1335,7 +1336,7 @@ final class RecordingSummarizer: ObservableObject {
     /// Deliberately not "contains a `{`": a real summary can quote braces, and
     /// blanking a GOOD summary is a worse outcome than showing a blob. The
     /// object must be what the text IS, not something it mentions.
-    private static func objectPayload(in text: String) -> String? {
+    nonisolated private static func objectPayload(in text: String) -> String? {
         // A leading `{` is accepted without the balanced-block check, because
         // the malformed input this path exists for can defeat the depth
         // counter (an odd number of unescaped quotes leaves `inString`
@@ -1443,8 +1444,7 @@ final class RecordingSummarizer: ObservableObject {
         // produces) fell through to `lastIndex(of:)` and dragged the entire
         // items array into the summary, i.e. exactly the scaffolding leak
         // this function exists to prevent.
-        // Or the name and the folder, which can come before the items.
-        if let itemsKey = rest.range(of: #""items"|"(?:name|folder|new_folder)"\s*:"#, options: .regularExpression) {
+        if let itemsKey = rest.range(of: "\"items\"") {
             let head = rest[..<itemsKey.lowerBound]
             endIdx = head.lastIndex(of: "\"") ?? itemsKey.lowerBound
         } else if let lastQuote = rest.lastIndex(of: "\"") {
