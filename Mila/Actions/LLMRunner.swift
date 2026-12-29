@@ -42,6 +42,14 @@ enum LLMFeature: String {
     /// existing call site — a line tagged this way means a caller wasn't
     /// updated, which is itself worth seeing in the log.
     case unspecified
+
+    /// Claude thinks before it answers unless told not to. For a few words
+    /// that took Haiku 20 seconds, 19 of them thinking. Newer models can't
+    /// turn it off.
+    func environment(for tool: LLMTool) -> [String: String] {
+        guard tool == .claude, self == .name || self == .folders else { return [:] }
+        return ["MAX_THINKING_TOKENS": "0"]
+    }
 }
 
 /// Errors surfaced from the CLI invocation. The Settings UI / rename sheet
@@ -382,7 +390,8 @@ enum LLMRunner {
                                                              arguments: arguments,
                                                              timeout: timeout,
                                                              handle: handle,
-                                                             environment: launch.environment)
+                                                             environment: feature.environment(for: tool)
+                                                                 .merging(launch.environment) { $1 })
                             // Log the FULL outcome — exit code, stderr tail, byte
                             // counts — before the throw below collapses it into a
                             // single localized sentence. This is the "route real

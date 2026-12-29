@@ -207,6 +207,21 @@ final class LLMRunnerTests: XCTestCase {
                       "transcript missing from argv: \(result)")
     }
 
+    /// A name took 20 seconds, 19 of them thinking.
+    func test_claude_does_not_think_about_names_and_folders() async throws {
+        let script = makeScript("""
+            #!/bin/sh
+            printf 'thinking=%s' "$MAX_THINKING_TOKENS"
+            """)
+        defer { try? FileManager.default.removeItem(at: script) }
+        for (feature, tool, expected) in [(LLMFeature.name, LLMTool.claude, "thinking=0"), (.folders, .claude, "thinking=0"),
+                                          (.summary, .claude, "thinking="), (.name, .cursor, "thinking=")] {
+            let out = try await LLMRunner.run(tool: tool, prompt: "x", transcript: "y",
+                                              executablePathOverride: script.path, timeout: 30, feature: feature)
+            XCTAssertEqual(out, expected, "\(feature) \(tool)")
+        }
+    }
+
     private func makeScript(_ body: String) -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("island-mila-llm-test-\(UUID().uuidString).sh")
