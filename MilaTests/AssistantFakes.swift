@@ -27,6 +27,8 @@ final class FakeClaude: AssistantProgram {
     var signIn = "claude.ai"
     /// The user's own copy is too old.
     var isTooOld = false
+    /// It can't say what it has.
+    var listFails = false
     var updateWorks = true
     var onUpdating: ((Int?) -> Void)?
     private(set) var updates = 0
@@ -45,6 +47,7 @@ final class FakeClaude: AssistantProgram {
 
     func servers() async throws -> [ToolServer] {
         if isTooOld { throw AssistantError.needsUpdate }
+        if listFails { throw LLMRunnerError.timedOut(seconds: 60) }
         return known
     }
     var duringUpdate: (() async -> Void)?

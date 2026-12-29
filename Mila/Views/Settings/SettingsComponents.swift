@@ -133,7 +133,8 @@ struct SettingsWarning<Actions: View>: View {
                     .foregroundStyle(Theme.ink)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
-                HStack(spacing: 8) { actions }
+                // An empty row would still take the space above it.
+                if Actions.self != EmptyView.self { HStack(spacing: 8) { actions } }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }

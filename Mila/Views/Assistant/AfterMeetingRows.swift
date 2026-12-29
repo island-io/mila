@@ -98,6 +98,10 @@ private struct CustomToolPicker: View {
                     SettingsNote("What \(name) may use for this. It can't send messages here; that's what Slack and Gmail above are for.")
                     ForEach(servers) { group($0) }
                 }
+            } else if let problem = connections.otherServersProblem {
+                SettingsWarning(text: problem) {
+                    Button("Try again") { Task { await connections.loadOtherServers() } }.buttonStyle(.milaNormal)
+                }
             } else {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)

@@ -41,6 +41,8 @@ final class ToolConnections: ObservableObject {
     @Published private(set) var connections: [ToolService: Connection] = [:]
     /// The user's other servers, for "Something else". nil until asked for.
     @Published private(set) var otherServers: [ToolServer]?
+    /// Why they aren't known, when asking for them failed.
+    @Published private(set) var otherServersProblem: String?
 
     /// A service was connected or disconnected.
     var onChange: ((ToolService, Bool) -> Void)?
@@ -144,8 +146,24 @@ final class ToolConnections: ObservableObject {
 
     /// The servers "Something else" could use.
     func loadOtherServers() async {
-        guard let all = try? await program.servers() else { return }
-        otherServers = all.compactMap(CustomTools.allowed)
+        otherServersProblem = nil
+        do {
+            otherServers = try await program.servers().compactMap(CustomTools.allowed)
+        } catch {
+            // The page was closed.
+            guard !Task.isCancelled else { return }
+            otherServersProblem = otherServersProblem(error)
+        }
+    }
+
+    private func otherServersProblem(_ error: Error) -> String {
+        let ai = assistantName()
+        switch error as? AssistantError {
+        case .notInstalled: return "Mila can't find \(ai) on this Mac."
+        case .needsUpdate: return "The \(ai) on this Mac is too old for this. Update it, then try again."
+        case .updateFailed(let why): return "Mila couldn't update its copy of \(ai). \(why)"
+        default: return "\(ai) didn't say what it can use."
+        }
     }
 
     private func makeConnection(_ service: ToolService) async throws -> Connection {

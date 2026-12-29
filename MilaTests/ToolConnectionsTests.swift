@@ -253,4 +253,21 @@ final class ToolConnectionsTests: XCTestCase {
                        ["mcp__notion__API-post-page", "mcp__notion__API-delete-a-block", "mcp__notion__API-post-search"])
         XCTAssertEqual(ToolServer.notion.title(of: "mcp__notion__API-delete-a-block"), "Delete a block")
     }
+
+    /// "Looking at what Claude can use" went on forever.
+    func test_something_else_says_when_the_tools_cannot_be_listed() async {
+        let claude = FakeClaude()
+        claude.listFails = true
+        let connections = make(claude)
+        await connections.loadOtherServers()
+        XCTAssertNil(connections.otherServers)
+        XCTAssertEqual(connections.otherServersProblem, "Claude didn't say what it can use.")
+        claude.isTooOld = true
+        await connections.loadOtherServers()
+        XCTAssertEqual(connections.otherServersProblem, "The Claude on this Mac is too old for this. Update it, then try again.")
+        (claude.isTooOld, claude.listFails) = (false, false)
+        await connections.loadOtherServers()
+        XCTAssertNil(connections.otherServersProblem)
+        XCTAssertEqual(connections.otherServers?.map(\.name), ["notion"])
+    }
 }
