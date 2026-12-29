@@ -184,7 +184,7 @@ jobs:
           # own two earlier runs had passed. Each attempt starts a FRESH
           # cloudflared so a half-registered tunnel isn't reused.
           attempt_tunnel() {
-            rm -f tunnel.log tunnel.url
+            rm -f tunnel.log tunnel.url address.txt
             cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8000 \
               > tunnel.log 2>&1 &
             echo $! > tunnel.pid
@@ -208,18 +208,26 @@ jobs:
             # the runner's resolver remember "no such name" for a while.
             local host="${url#https://}" ns="" known="" why=""
             ns=$(dig +short NS trycloudflare.com | head -1 || true)
-            for i in $(seq 1 40); do
+            for i in $(seq 1 20); do
               known=$(dig +short +time=3 +tries=1 "@${ns:-1.1.1.1}" "$host" A 2>/dev/null | grep -E '^[0-9.]+$' | head -1 || true)
               if [ -n "$known" ]; then break; fi
               sleep 3
             done
+            : > address.txt
+            local direct=()
             if [ -z "$known" ]; then
-              echo "  Cloudflare's name server (${ns:-1.1.1.1}) never got the name $host"
-              return 1
+              # It can stay without the name for many minutes (2026-12-29) while
+              # the tunnel itself is up. Every quick tunnel is behind the same
+              # addresses, which pick the tunnel by its name, so go there
+              # directly and tell the client to do the same.
+              known=$(dig +short api.trycloudflare.com A | grep -E '^[0-9.]+$' | head -1 || true)
+              echo "  Cloudflare's name server (${ns:-1.1.1.1}) has no $host, trying it at ${known:-no address}"
+              if [ -z "$known" ]; then return 1; fi
+              direct=(--resolve "$host:443:$known")
+              printf '%s' "$known" > address.txt
             fi
-            echo "  $host is at $known"
             for i in $(seq 1 40); do
-              if why=$(curl -fsS --max-time 10 "$url/health" 2>&1 >/dev/null); then
+              if why=$(curl -fsS --max-time 10 "${direct[@]}" "$url/health" 2>&1 >/dev/null); then
                 echo "  tunnel reaches speaches /health"
                 printf '%s' "$url" > tunnel.url
                 return 0
@@ -227,7 +235,6 @@ jobs:
               sleep 3
             done
             echo "  $url never proxied to /health: $why"
-            echo "  through $known directly: $(curl -sS --max-time 10 --resolve "$host:443:$known" -o /dev/null -w '%{http_code}' "$url/health" 2>&1 || true)"
             return 1
           }
 
@@ -261,7 +268,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.TUNNEL_ARTIFACT }}
-          path: endpoint.txt
+          path: |
+            endpoint.txt
+            address.txt
           retention-days: 1
 
       # Keep the server alive while the macOS client runs. Poll the run's
@@ -385,6 +394,13 @@ jobs:
           unzip -o art.zip -d art >/dev/null
           ENDPOINT=$(cat art/endpoint.txt)
           echo "Endpoint: $ENDPOINT"
+          # The name isn't in DNS (see the server job): look it up here instead.
+          ADDRESS=$(cat art/address.txt)
+          if [[ "$ADDRESS" =~ ^[0-9.]+$ ]]; then
+            host="${ENDPOINT#https://}"; host="${host%/v1}"
+            echo "$ADDRESS $host" | sudo tee -a /etc/hosts
+            sudo dscacheutil -flushcache
+          fi
           # Health-gate the tunnel from the client side before testing. Fail
           # fast if it never answers — better a clear "tunnel dead" error here
           # than a misleading transcription failure in the test step.
