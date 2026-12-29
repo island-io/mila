@@ -195,9 +195,7 @@ struct RecordingMenu: View {
                                          : "Makes the transcript again") {
                 transcription.reprocess(recording.id, withAI: llm.isConfigured)
             },
-            .init("Re-process in", icon: .language, detail: .opensMore, isEnabled: !isBusy, staysOpen: true) {
-                page = .languages
-            },
+            reprocessInAnotherLanguage(isEnabled: !isBusy),
             .init("Share with another Mila user…", icon: .importFile,
                   isEnabled: RecordingShareExporter.canExport(recording), startsGroup: true, action: share),
             .init("Save subtitles…", icon: .list,
@@ -208,6 +206,19 @@ struct RecordingMenu: View {
             },
         ]
         return items
+    }
+
+    /// One click while there is only one other language.
+    private func reprocessInAnotherLanguage(isEnabled: Bool) -> PopoverMenu.Item {
+        let others = languageSettings.choices(otherThan: recording.language)
+        if others.count == 1 {
+            return .init("Re-process in \(others[0].displayName)", icon: .language, isEnabled: isEnabled) {
+                transcription.reprocess(recording.id, in: others[0], withAI: llm.isConfigured)
+            }
+        }
+        return .init("Re-process in", icon: .language, detail: .opensMore, isEnabled: isEnabled, staysOpen: true) {
+            page = .languages
+        }
     }
 
     var languageItems: [PopoverMenu.Item] {
