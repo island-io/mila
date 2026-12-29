@@ -4,6 +4,11 @@
 # / Screen Recording / Accessibility grants across rebuilds instead of
 # treating every fresh ad-hoc binary as a brand-new app.
 #
+# The certificate doesn't help with the keychain: without an Apple team ID
+# macOS ties a keychain item to one exact build. A build like this keeps its
+# keys through /usr/bin/security instead (Mila/Models/LocalBuildKeychain.swift).
+# It may ask for the keychain once more, for a key an older build saved.
+#
 # Usage:
 #   ./scripts/install-debug.sh
 #

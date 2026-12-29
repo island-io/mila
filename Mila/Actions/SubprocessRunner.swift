@@ -109,6 +109,33 @@ enum SubprocessRunner {
         }
     }
 
+    /// `run` for a caller that can't be async. Blocks the calling thread for
+    /// `timeout` at most: ending a child that is late goes on without it.
+    /// Returns nil when the child didn't start or didn't finish in time.
+    ///
+    /// - Parameter stdin: a few KB at most. It is put in the pipe before the
+    ///   child starts, so a child that exits early can't raise SIGPIPE here.
+    static func runBlocking(
+        executable: URL, arguments: [String], stdin: Data? = nil,
+        stdout: Stream = .capture, stderr: Stream = .capture, timeout: TimeInterval
+    ) -> Result? {
+        let job = Job(executable: executable, arguments: arguments, environment: nil, stdin: stdin,
+                      stdoutMode: stdout, stderrMode: stderr, timeout: nil, onLaunch: nil)
+        let result = OSAllocatedUnfairLock<Result?>(initialState: nil)
+        let done = DispatchSemaphore(value: 0)
+        BlockingWork.onDedicatedThread(named: "io.island.mila.subprocess.\(executable.lastPathComponent)",
+                                       qualityOfService: .userInitiated) {
+            let value = try? job.execute()
+            result.withLock { $0 = value }
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + timeout) == .success else {
+            job.cancel()
+            return nil
+        }
+        return result.withLock { $0 }
+    }
+
     // MARK: - Job
 
     /// The state shared between the coordinating thread and a cancel.
@@ -116,6 +143,7 @@ enum SubprocessRunner {
         let executable: URL
         let arguments: [String]
         let environment: [String: String]?
+        let stdin: Data?
         let stdoutMode: Stream
         let stderrMode: Stream
         let timeout: TimeInterval?
@@ -134,12 +162,13 @@ enum SubprocessRunner {
         /// wait on it is bounded and extra signals are harmless.
         private let exited = DispatchSemaphore(value: 0)
 
-        init(executable: URL, arguments: [String], environment: [String: String]?,
+        init(executable: URL, arguments: [String], environment: [String: String]?, stdin: Data? = nil,
              stdoutMode: Stream, stderrMode: Stream, timeout: TimeInterval?,
              onLaunch: (@Sendable (Process) -> Void)?) {
             self.executable = executable
             self.arguments = arguments
             self.environment = environment
+            self.stdin = stdin
             self.stdoutMode = stdoutMode
             self.stderrMode = stderrMode
             self.timeout = timeout
@@ -173,7 +202,14 @@ enum SubprocessRunner {
 
             let stdoutPipe: Pipe? = stdoutMode == .capture ? Pipe() : nil
             let stderrPipe: Pipe? = stderrMode == .capture ? Pipe() : nil
-            process.standardInput = FileHandle.nullDevice
+            if let stdin {
+                let pipe = Pipe()
+                try pipe.fileHandleForWriting.write(contentsOf: stdin)
+                try pipe.fileHandleForWriting.close()
+                process.standardInput = pipe
+            } else {
+                process.standardInput = FileHandle.nullDevice
+            }
             process.standardOutput = stdoutPipe ?? FileHandle.nullDevice
             process.standardError = stderrPipe ?? FileHandle.nullDevice
 

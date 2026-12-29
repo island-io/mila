@@ -69,6 +69,7 @@ import Foundation
 /// | `DiarizationBootstrap` pip installs + codesign via `SubprocessRunner` | one `inFlightBootstrap`, and its steps run sequentially | 1 |
 /// | `ModelManager` CoreML `unzip` via `SubprocessRunner` | one per finished encoder download, user-driven | 1 |
 /// | `DiagnosticReporter` `ditto` via `SubprocessRunner` | one "Send diagnostics" action, user-driven | 1 |
+/// | `LocalBuildKeychain` `security` via `SubprocessRunner` | a lock, one call at a time; local builds only | 1 |
 ///
 /// Even with every one of those in flight at once — a batch summary sweep
 /// during a live meeting while an Obsidian sync runs, plus a diarization pass
