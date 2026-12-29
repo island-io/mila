@@ -92,16 +92,15 @@ final class CalendarEvents: ObservableObject {
 
     /// The meeting a finished recording is of. May look at the calendar.
     func invite(for recording: Recording) async -> MeetingInvite? {
-        let start = recording.createdAt.addingTimeInterval(-recording.duration)
-        guard connections.isConnected(.calendar), Self.wasRecordedHere(recording),
-              case .one(let event)? = try? await match(start: start, end: recording.createdAt) else { return nil }
+        guard connections.isConnected(.calendar), let time = Self.timeRecorded(recording),
+              case .one(let event)? = try? await match(start: time.start, end: time.end) else { return nil }
         return MeetingInvite(event)
     }
 
     /// The same without waiting, from the last look at the calendar.
     func cachedInvite(for recording: Recording) -> MeetingInvite? {
-        guard Self.wasRecordedHere(recording) else { return nil }
-        return cachedInvite(start: recording.createdAt.addingTimeInterval(-recording.duration), end: recording.createdAt)
+        guard let time = Self.timeRecorded(recording) else { return nil }
+        return cachedInvite(start: time.start, end: time.end)
     }
 
     func cachedInvite(start: Date, end: Date) -> MeetingInvite? {
@@ -109,11 +108,26 @@ final class CalendarEvents: ObservableObject {
         return MeetingInvite(event)
     }
 
-    /// A Voice Memo is dated by its start, and a shared recording was
-    /// someone else's meeting.
-    private static func wasRecordedHere(_ recording: Recording) -> Bool {
-        recording.source != .voiceMemo && !recording.isShared
+    /// When Mila made this recording. Nil for one it didn't make: a shared one
+    /// was someone else's meeting, and an imported file is dated by its import.
+    ///
+    /// Nothing on the recording says that it was imported, but the name of its
+    /// audio holds the time Mila began to write it. While recording, that is
+    /// as long ago as the recording is long. Copying a file is much quicker.
+    private static func timeRecorded(_ recording: Recording) -> DateInterval? {
+        let name = (recording.audioFileName as NSString).deletingPathExtension
+        // "… 2026-12-29T10-05-00Z-0A1B2C", see `RecordingStore.freshAudioURL`.
+        guard recording.source != .voiceMemo, !recording.isShared,
+              RecordingStore.isMintedAudioFileName(recording.audioFileName),
+              let start = try? Date(String(name.suffix(27).prefix(20)), strategy: stamp),
+              recording.createdAt.timeIntervalSince(start) >= recording.duration / 2 else { return nil }
+        // Not up to `createdAt`: the end can have been cut off since.
+        return DateInterval(start: start, duration: max(0, recording.duration))
     }
+
+    private static let stamp = Date.VerbatimFormatStyle(
+        format: "\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits)T\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased))-\(minute: .twoDigits)-\(second: .twoDigits)Z",
+        locale: Locale(identifier: "en_US_POSIX"), timeZone: .gmt, calendar: Calendar(identifier: .gregorian)).parseStrategy
 
     /// The event for a recording. Looks again when today's list doesn't
     /// cover it, or when `fresh` (before emailing the guests).
