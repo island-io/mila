@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// One recording in a list, with its buttons: delete and ⋯, or restore and
+/// One recording in a list, with its buttons: ⋯ and delete, or restore and
 /// delete in the trash. They show while the pointer is on the row. VoiceOver
 /// has them as the row's actions, since it has no pointer.
 ///
@@ -30,6 +30,8 @@ struct RecordingRow<Label: View>: View {
     @State private var confirmsPermanentDelete = false
 
     private var side: CGFloat { isCompact ? 22 : 30 }
+    private var gap: CGFloat { isCompact ? 0 : 2 }
+    private var edge: CGFloat { isCompact ? 0 : 10 }
     private var isActive: Bool { isHovering || isMenuOpen }
 
     var body: some View {
@@ -47,8 +49,8 @@ struct RecordingRow<Label: View>: View {
                     }
                 }
             if showsButtons {
-                HStack(spacing: isCompact ? 0 : 2) { buttons }
-                    .padding(.trailing, isCompact ? 0 : 10)
+                HStack(spacing: gap) { buttons }
+                    .padding(.trailing, edge)
                     // Clicks between the buttons shouldn't open the recording.
                     .contentShape(Rectangle())
                     .onTapGesture {}
@@ -57,12 +59,12 @@ struct RecordingRow<Label: View>: View {
         .background(isCompact ? .clear : isSelected ? Theme.softFill : isActive ? Theme.hover : .clear)
         .contentShape(Rectangle())
         .onHover { isHovering = $0 }
-        // Where the ⋯ is. Not on the button itself, which is only there once
+        // Where the ⋯ is, before the trash. Not on the button itself, which is only there once
         // the menu is about to open.
         .background(alignment: .trailing) {
             Color.clear
                 .frame(width: side, height: side)
-                .padding(.trailing, isCompact ? 0 : 10)
+                .padding(.trailing, edge + side + gap)
                 .popover(isPresented: $isMenuOpen, arrowEdge: .bottom) {
                     RecordingMenu(recording: recording,
                                   close: { isMenuOpen = false },
@@ -99,8 +101,8 @@ struct RecordingRow<Label: View>: View {
             button(.undo, "Restore", id: "row.restore", action: restore)
             button(.trash, "Delete permanently", id: "row.deletePermanently") { confirmsPermanentDelete = true }
         } else {
-            button(.trash, "Move to Trash", id: "row.delete", action: moveToTrash)
             button(.more, "More", id: "row.more") { isMenuOpen.toggle() }
+            button(.trash, "Move to Trash", id: "row.delete", action: moveToTrash)
         }
     }
 
