@@ -316,6 +316,52 @@ final class RecordingOrganizerTests: XCTestCase {
         XCTAssertTrue(settled.isEmpty)
     }
 
+    func test_undoing_a_delete_names_it_after_all() async {
+        // The summary was ready while it was deleted.
+        let early = add()
+        store.softDelete(row(early))
+        await organize(early)
+        // Deleted while the AI was answering.
+        let late = add()
+        let answer = respond
+        respond = { [unowned self] in
+            respond = answer
+            store.softDelete(row(late))
+            return try await answer()
+        }
+        await organize(late)
+        XCTAssertEqual(settled, [])
+        XCTAssertEqual([early, late].map { row($0).title }, [temporary, temporary])
+
+        store.restore(row(early))
+        store.restore(ids: [late])
+        await settle()
+        XCTAssertEqual([early, late].map { row($0).title }, ["Launch plan", "Launch plan"])
+        XCTAssertEqual(Set(settled), [early, late])
+        XCTAssertEqual(settled.count, 2)
+    }
+
+    func test_undoing_a_delete_from_an_earlier_launch_names_it() async {
+        let id = add()
+        store.softDelete(row(id))
+        organizer = makeOrganizer()
+        organizer.resume()
+        store.restore(row(id))
+        await settle()
+        XCTAssertEqual(row(id).title, "Launch plan")
+        XCTAssertEqual(settled, [id])
+    }
+
+    func test_undoing_a_delete_still_waits_for_the_summary() async {
+        let id = add(summary: nil)
+        store.softDelete(row(id))
+        store.restore(row(id))
+        await settle()
+        XCTAssertTrue(calls.isEmpty)
+        await organize(id)
+        XCTAssertEqual(row(id).title, "Launch plan")
+    }
+
     func test_it_continues_after_a_relaunch() async throws {
         let id = add()
         let old = add("From before the AI")

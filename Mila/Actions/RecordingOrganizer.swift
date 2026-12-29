@@ -54,6 +54,8 @@ final class RecordingOrganizer: ObservableObject {
     private var awaitingSummary: Set<UUID> = []
     /// Recordings the user clicked "Try again" for: these don't wait.
     private var asked: Set<UUID> = []
+    /// Recordings whose turn came while they were in Recently Deleted.
+    private var skipped: Set<UUID> = []
     private var queue: [UUID] = []
     private var running: (id: UUID, task: Task<Void, Never>)?
     private var cancellables: Set<AnyCancellable> = []
@@ -75,6 +77,9 @@ final class RecordingOrganizer: ObservableObject {
         self.runLLM = runLLM
         store.permanentlyDeleted
             .sink { [weak self] ids in ids.forEach { self?.cancel($0) } }
+            .store(in: &cancellables)
+        store.restored
+            .sink { [weak self] ids in ids.forEach { self?.wasRestored($0) } }
             .store(in: &cancellables)
         // Held back by a usage limit or a notice: go on when that is over.
         llm.objectWillChange
@@ -102,11 +107,23 @@ final class RecordingOrganizer: ObservableObject {
     /// Picks up what an earlier launch didn't finish. Recordings without a
     /// summary come in through `summaryFinished` when theirs is made.
     func resume() {
-        for recording in store.recordings where !recording.isTrashed && recording.status == .completed {
-            guard let pending = recording.pendingOrganizing, !pending.isGivenUp,
-                  recording.summary?.isEmpty == false else { continue }
+        for recording in store.recordings where !recording.isTrashed && isUnfinished(recording) {
             summaryFinished(recording)
         }
+    }
+
+    private func isUnfinished(_ recording: Recording) -> Bool {
+        guard recording.status == .completed, let pending = recording.pendingOrganizing else { return false }
+        return !pending.isGivenUp && recording.summary?.isEmpty == false
+    }
+
+    /// The user undid a delete. One whose summary is still being written comes
+    /// in through `summaryFinished`.
+    private func wasRestored(_ id: UUID) {
+        let wasSkipped = skipped.remove(id) != nil
+        guard let recording = live(id), wasSkipped || isUnfinished(recording),
+              !queue.contains(id), running?.id != id else { return }
+        summaryFinished(recording)
     }
 
     /// Writes the summary again, which leads back here when it's done.
@@ -138,6 +155,7 @@ final class RecordingOrganizer: ObservableObject {
         summarized.remove(id)
         awaitingSummary.remove(id)
         asked.remove(id)
+        skipped.remove(id)
         failures[id] = nil
         if running?.id == id { running?.task.cancel() }
     }
@@ -189,7 +207,11 @@ final class RecordingOrganizer: ObservableObject {
                 }
             }
         }
-        guard !Task.isCancelled, let recording = live(id) else { return }
+        guard !Task.isCancelled else { return }
+        guard let recording = live(id) else {
+            if store.recordings.contains(where: { $0.id == id }) { skipped.insert(id) }
+            return
+        }
         onSettled?(recording)
     }
 

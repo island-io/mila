@@ -53,6 +53,7 @@ final class AfterMeetingRunner: ObservableObject {
 
     private func restored(_ ids: [UUID]) async {
         for id in ids {
+            // One without its final name comes in through `onSettled`.
             guard let recording = recording(id), isSettled(recording) else { continue }
             await run(id)
         }
@@ -222,7 +223,10 @@ final class AfterMeetingRunner: ObservableObject {
     }
 
     /// Messages of recordings that were deleted while Mila was sending them.
+    /// With a library that couldn't be read, or isn't there because its disk
+    /// isn't, nobody knows which those are.
     private func removeLeftovers() {
+        guard store.libraryLoadIssue == nil, !store.recordings.isEmpty else { return }
         let known = Set(store.recordings.flatMap(\.afterMeeting).compactMap(\.attempt).map(\.uuidString))
         for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
         where UUID(uuidString: name) != nil && !known.contains(name) {

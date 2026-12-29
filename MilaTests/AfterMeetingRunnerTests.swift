@@ -405,6 +405,27 @@ final class AfterMeetingRunnerTests: XCTestCase {
         XCTAssertNotNil(store.recordings.first { $0.id == kept })
     }
 
+    func test_a_library_that_could_not_be_read_keeps_what_was_sent() async throws {
+        let file = root.appendingPathComponent("recordings.json"), aside = root.appendingPathComponent("aside.json")
+        let files = FileManager.default
+        for isMissing in [false, true] {
+            let id = record()
+            try interrupted(id, started: true, receipt: ["channel_id": "U0FAKE12345", "message": "m"])
+            store.waitForPendingWrites()
+            try files.moveItem(at: file, to: aside)
+            if !isMissing { try files.createDirectory(at: file, withIntermediateDirectories: false) }
+            launch()
+            XCTAssertTrue(store.recordings.isEmpty)
+            await runner.resume()
+            store.waitForPendingWrites()
+            try? files.removeItem(at: file)
+            try files.moveItem(at: aside, to: file)
+            launch()
+            await runner.resume()
+            XCTAssertEqual(item(id, .slack)?.state, .sent, "missing: \(isMissing)")
+        }
+    }
+
     // MARK: Something else
 
     func test_custom_uses_only_what_the_user_allowed() async {
