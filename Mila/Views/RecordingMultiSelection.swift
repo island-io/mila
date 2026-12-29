@@ -221,6 +221,7 @@ struct RecordingBulkActionBar: View {
 
     @EnvironmentObject private var multi: RecordingMultiSelection
     @EnvironmentObject private var store: RecordingStore
+    @EnvironmentObject private var toasts: ToastCenter
 
     @State private var promptForNewFolder = false
     @State private var newFolderDraft = ""
@@ -292,7 +293,7 @@ struct RecordingBulkActionBar: View {
                     .fixedSize()
                     .accessibilityIdentifier("bulk.moveToFolder")
                     Button(role: .destructive) {
-                        store.softDelete(ids: multi.ids)
+                        toasts.moveToTrash(multi.ids, in: store)
                         multi.clear()
                     } label: {
                         Label("Move to Trash", systemImage: "trash")

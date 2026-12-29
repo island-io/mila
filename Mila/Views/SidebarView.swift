@@ -57,6 +57,7 @@ extension UTType {
 struct SidebarView: View {
     @Binding var selection: SidebarSelection?
     @EnvironmentObject private var store: RecordingStore
+    @EnvironmentObject private var toasts: ToastCenter
 
     @State private var showingNewFolderSheet = false
     @State private var newFolderName = ""
@@ -145,7 +146,7 @@ struct SidebarView: View {
                                 renameTarget = name
                             }
                             Button("Delete Folder", role: .destructive) {
-                                store.deleteFolder(name)
+                                toasts.deleteFolder(name, in: store)
                                 if case .folder(let sel) = selection, sel == name {
                                     selection = .defaultFolder
                                 }
@@ -421,6 +422,7 @@ private struct SidebarFooter: View {
     @EnvironmentObject private var store: RecordingStore
     @EnvironmentObject private var llm: LLMSettings
     @EnvironmentObject private var guide: SetupGuide
+    @EnvironmentObject private var toasts: ToastCenter
     @State private var trashTargeted = false
 
     var body: some View {
@@ -460,7 +462,7 @@ private struct SidebarFooter: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("sidebar.trash")
             .dropDestination(for: RecordingDragPayload.self) { items, _ in
-                store.softDelete(ids: Set(items.flatMap(\.ids))) > 0
+                toasts.moveToTrash(Set(items.flatMap(\.ids)), in: store)
             } isTargeted: { trashTargeted = $0 }
         }
     }

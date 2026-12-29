@@ -35,3 +35,25 @@ final class ToastCenter: ObservableObject {
         toasts.removeAll { $0.id == id }
     }
 }
+
+extension ToastCenter {
+    /// Every way to delete recordings in the window goes through here, so that
+    /// each one can be undone.
+    @discardableResult
+    func moveToTrash(_ ids: Set<UUID>, in store: RecordingStore) -> Bool {
+        let going = Set(store.recordings.filter { ids.contains($0.id) && !$0.isTrashed }.map(\.id))
+        guard store.softDelete(ids: going) > 0 else { return false }
+        show(going.count == 1 ? "Moved to Trash" : "\(going.count) recordings moved to Trash", icon: .trash) { [weak store] in
+            store?.restore(ids: going)
+        }
+        return true
+    }
+
+    func deleteFolder(_ name: String, in store: RecordingStore) {
+        guard store.folders.contains(name) else { return }
+        let members = store.deleteFolder(name)
+        show("Deleted the folder \u{201C}\(name)\u{201D}", icon: .folder) { [weak store] in
+            store?.restoreFolder(name, with: members)
+        }
+    }
+}

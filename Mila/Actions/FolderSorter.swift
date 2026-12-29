@@ -221,7 +221,7 @@ final class FolderSorter: ObservableObject {
         let before = chosen.compactMap { recording in recording.folder.map { (recording.id, $0) } }
         job = Job(scope: scope, total: chosen.count, left: chosen.map(\.id),
                   before: Dictionary(before, uniquingKeysWith: { $1 }),
-                  lessons: history.corrections(in: store.recordings))
+                  lessons: history.corrections(in: store.recordings, folders: store.folders))
         job?.unsure = []
         job?.misfits = []
         job?.original = store.folders

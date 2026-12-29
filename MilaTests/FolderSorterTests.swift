@@ -457,13 +457,23 @@ final class FolderSorterTests: XCTestCase {
         history.add(corrected, folder: "Work")
         let right = add("Hiring call", in: "Work")
         history.add(right, folder: "Work")
-        let lessons = history.corrections(in: store.recordings)
+        let lessons = history.corrections(in: store.recordings, folders: store.folders)
         XCTAssertEqual(lessons.count, 1)
         await sort(.everything)
         for call in calls { XCTAssertTrue(call.prompt.contains(lessons[0])) }
-        XCTAssertEqual(history.corrections(in: store.recordings), [])
+        XCTAssertEqual(history.corrections(in: store.recordings, folders: store.folders), [])
         try undo()
-        XCTAssertEqual(history.corrections(in: store.recordings), lessons)
+        XCTAssertEqual(history.corrections(in: store.recordings, folders: store.folders), lessons)
+    }
+
+    /// The recordings are in no folder because the user didn't want the folder.
+    func test_deleting_a_folder_corrects_nothing() {
+        let history = FiledHistory(defaults: defaults)
+        history.add(add("Design talk", in: "Work"), folder: "Work")
+        let members = store.deleteFolder("Work")
+        XCTAssertEqual(history.corrections(in: store.recordings, folders: store.folders), [])
+        store.restoreFolder("Work", with: members)
+        XCTAssertEqual(history.corrections(in: store.recordings, folders: store.folders), [])
     }
 
     // MARK: - The user at the same time

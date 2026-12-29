@@ -114,14 +114,10 @@ struct RecordingRow<Label: View>: View {
     private func restore() { store.restore(recording) }
 
     private func moveToTrash() {
-        store.softDelete(recording)
+        toasts.moveToTrash([recording.id], in: store)
         // Where the Delete key goes too.
         if selection == .recording(recording.id) {
             selection = .afterTrashing(recording, folders: store.folders)
-        }
-        toasts.show("Moved to Trash", icon: .trash) { [weak store, id = recording.id] in
-            guard let store, let row = store.recordings.first(where: { $0.id == id }), row.isTrashed else { return }
-            store.restore(row)
         }
     }
 }

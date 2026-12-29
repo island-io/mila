@@ -16,6 +16,7 @@ struct ContentView: View {
     @EnvironmentObject private var updater: UpdaterViewModel
     @EnvironmentObject private var shareImporter: RecordingShareImporter
     @EnvironmentObject private var setup: SetupGuide
+    @EnvironmentObject private var toasts: ToastCenter
 
     @State private var selection: SidebarSelection? = .home
     @State private var search: String = ""
@@ -437,7 +438,7 @@ struct ContentView: View {
             if isViewingTrash {
                 multiSelection.requestPermanentDelete(multiSelection.ids)
             } else {
-                store.softDelete(ids: multiSelection.ids)
+                toasts.moveToTrash(multiSelection.ids, in: store)
                 multiSelection.clear()
             }
             return true
@@ -469,7 +470,7 @@ struct ContentView: View {
         guard let id = pendingTrashRecordingID else { return }
         pendingTrashRecordingID = nil
         guard let rec = store.recordings.first(where: { $0.id == id }), !rec.isTrashed else { return }
-        store.softDelete(rec)
+        toasts.moveToTrash([id], in: store)
         if selectedRecordingID == id {
             selection = .afterTrashing(rec, folders: store.folders)
         }

@@ -2273,14 +2273,28 @@ final class RecordingStore: ObservableObject {
     }
 
     /// Delete a folder. Recordings filed under it become unfiled (folder = nil).
-    func deleteFolder(_ name: String) {
-        guard folders.contains(name) else { return }
+    /// Returns which ones, trashed ones too, for `restoreFolder`.
+    @discardableResult
+    func deleteFolder(_ name: String) -> Set<UUID> {
+        guard folders.contains(name) else { return [] }
         folders.removeAll { $0 == name }
-        for i in recordings.indices where recordings[i].folder == name {
-            recordings[i].folder = nil
+        var updated = recordings
+        var members: Set<UUID> = []
+        for i in updated.indices where updated[i].folder == name {
+            updated[i].folder = nil
+            members.insert(updated[i].id)
         }
+        if !members.isEmpty { recordings = updated }
         persistFolders()
         persistNow()  // as in `renameFolder`: a deleted folder stays deleted
+        return members
+    }
+
+    /// Undoes `deleteFolder`. A recording that was put in another folder
+    /// since stays there.
+    func restoreFolder(_ name: String, with members: Set<UUID>) {
+        guard let name = createFolder(name) else { return }
+        refile(recordings.filter { members.contains($0.id) && $0.folder == nil }.map { ($0.id, name) })
     }
 
     private func load() {

@@ -620,7 +620,7 @@ final class RecordingOrganizer: ObservableObject {
                 whatever language the recording is in, 1 to 3 words, that would also suit the next one. Leave it empty for anything that happens once.
                 """)
             parts.append(Self.folderList(store.folders, in: store.recordings, excluding: recording.id))
-            let lessons = filed.corrections(in: store.recordings)
+            let lessons = filed.corrections(in: store.recordings, folders: store.folders)
             if !lessons.isEmpty {
                 parts.append("The user corrected these earlier. Learn from them:\n" + lessons.joined(separator: "\n"))
             }
@@ -984,10 +984,13 @@ struct FiledHistory {
                      forKey: Self.key)
     }
 
-    func corrections(in recordings: [Recording]) -> [String] {
+    /// Nothing about a folder that is gone: its recordings are in no folder
+    /// because the user deleted it, not because they don't fit.
+    func corrections(in recordings: [Recording], folders: [String]) -> [String] {
         let byID = Dictionary(recordings.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return entries.compactMap { entry in
-            guard let recording = byID[entry.id], !recording.isTrashed, recording.folder != entry.folder else { return nil }
+            guard folders.contains(entry.folder), let recording = byID[entry.id], !recording.isTrashed,
+                  recording.folder != entry.folder else { return nil }
             let title = "\"\(recording.title.prefix(80))\""
             guard let folder = recording.folder else { return "- \(title) does not belong in \(entry.folder)" }
             return "- \(title) belongs in \(folder), not in \(entry.folder)"
