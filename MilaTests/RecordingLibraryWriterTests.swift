@@ -354,12 +354,12 @@ final class RecordingLibraryWriterTests: XCTestCase {
         XCTAssertEqual(store.emptyTrash(), 1)
         XCTAssertTrue(try rowsOnDisk(of: store).isEmpty)
 
-        // Stop on a queued transcription moves it to Recently Deleted too.
+        // One that waits for its transcript goes the same way.
         let stopped = Recording(title: "stopped", source: .microphone, audioFileName: "stopped.wav")
         store.add(stopped)
-        store.stopTranscription(stopped)
+        store.softDelete(ids: [stopped.id])
         let stoppedRow = try XCTUnwrap(rowsOnDisk(of: store).first { $0["title"] as? String == "stopped" })
-        XCTAssertNotNil(stoppedRow["deletedAt"], "a stopped transcription is not in Recently Deleted on disk yet")
+        XCTAssertNotNil(stoppedRow["deletedAt"], "a waiting recording is not in Recently Deleted on disk yet")
         XCTAssertFalse(probe.backgroundHoldTimedOut, "a background hold ran out, so the test did not run against held writes")
 
         // The held write is older than all of that, so letting it finish

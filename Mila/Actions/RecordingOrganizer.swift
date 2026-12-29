@@ -236,6 +236,8 @@ final class RecordingOrganizer: ObservableObject {
 
     private func rerunEnded(_ id: UUID) {
         let hadATurn = interrupted.remove(id) != nil
+        // It ended because the recording was deleted.
+        if hadATurn, live(id) == nil, store.recordings.contains(where: { $0.id == id }) { skipped.insert(id) }
         guard let recording = live(id), hadATurn || isUnfinished(recording) else { return }
         resume(recording)
     }

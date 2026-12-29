@@ -954,12 +954,11 @@ private struct QueueView: View {
         var seen = Set<UUID>()
         var ordered: [Recording] = []
         // Only surface the engine's active recording while it's still in a
-        // queue state and not trashed. When the user hits Stop,
-        // `stopTranscription` flips the store status to `.failed` and moves it
-        // to Recently Deleted immediately, but the engine's `activeRecordingID`
-        // only clears ~100ms later once `whisper_full` unwinds. Without this
-        // guard the cancelled row lingers as "Transcribing" in that window, so
-        // Stop looks unresponsive and the user clicks it repeatedly.
+        // queue state and not trashed. A stop settles the row at once, but the
+        // engine's `activeRecordingID` only clears ~100ms later once
+        // `whisper_full` unwinds. Without this guard the stopped row lingers as
+        // "Transcribing" in that window, so Stop looks unresponsive and the
+        // user clicks it repeatedly.
         if let activeID = transcription.activeRecordingID,
            let active = store.recordings.first(where: { $0.id == activeID }),
            !active.isTrashed,
@@ -969,7 +968,7 @@ private struct QueueView: View {
         }
         for id in transcription.pendingIDs {
             if !seen.contains(id),
-               let rec = store.recordings.first(where: { $0.id == id }) {
+               let rec = store.recordings.first(where: { $0.id == id }), !rec.isTrashed {
                 ordered.append(rec)
                 seen.insert(id)
             }
@@ -1021,6 +1020,7 @@ private struct QueueRow: View {
     @Binding var selection: SidebarSelection?
     @EnvironmentObject private var store: RecordingStore
     @EnvironmentObject private var transcription: TranscriptionService
+    @EnvironmentObject private var toasts: ToastCenter
 
     /// Gate before "Remove" wipes the audio + any transcript — there's no
     /// Trash to restore from (same rationale as the context menu's permanent
@@ -1088,15 +1088,12 @@ private struct QueueRow: View {
         }
     }
 
-    /// Stop the transcription and move the recording to Recently Deleted so it
-    /// leaves the list instead of lingering as a "Failed" row. Trip the engine
-    /// abort flag (unwinds `whisper_full` in ~100ms / drops it from the pending
-    /// queue), then `stopTranscription` flips the status terminal and soft-
-    /// deletes it — the audio survives in the trash, restorable if this was a
-    /// misclick (or a re-transcription of an already-completed recording).
+    /// Moving it to the trash is what stops the transcription. Nothing
+    /// happens when it finished just before the click.
     private func cancel() {
-        transcription.cancel(recordingID: recording.id)
-        store.stopTranscription(recording)
+        guard let status = store.recordings.first(where: { $0.id == recording.id })?.status,
+              status == .pending || status == .running else { return }
+        toasts.moveToTrash([recording.id], in: store)
     }
 
     /// Stop AND delete: abort the run, then remove the recording and its audio

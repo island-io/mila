@@ -386,6 +386,12 @@ final class TranscriptionService: ObservableObject {
         store.permanentlyDeleted
             .sink { [weak self] ids in self?.cancelRuns(forDeleting: ids) }
             .store(in: &cancellables)
+        store.trashed
+            .sink { [weak self] ids in ids.forEach { self?.stopForTrash($0) } }
+            .store(in: &cancellables)
+        store.restored
+            .sink { [weak self] ids in ids.forEach { self?.goOnAfterTrash($0) } }
+            .store(in: &cancellables)
     }
 
     // MARK: - Local model lifetime
@@ -803,6 +809,10 @@ final class TranscriptionService: ObservableObject {
     /// previously failed empty also has empty `fullText`, so inference alone
     /// could hard-delete it (plus its audio) on a deliberate retry.
     private var retranscriptionIDs: Set<UUID> = []
+
+    /// Recordings whose first transcription was stopped because they were
+    /// moved to the trash. It goes on if they come back.
+    private var stoppedForTrash: Set<UUID> = []
 
     /// Enqueue a recording for transcription. Returns immediately.
     /// Calls don't overlap — the queue drains FIFO on a single background task.
@@ -1666,6 +1676,29 @@ final class TranscriptionService: ObservableObject {
         return true
     }
 
+    /// Moving a recording to the trash stops its transcription as "Later"
+    /// does, so nothing is worked on that the user threw away and the
+    /// recording is usable when it is restored.
+    private func stopForTrash(_ id: UUID) {
+        guard deferTranscription(of: id) else { return }
+        noteStoppedForTrash(id)
+    }
+
+    private func noteStoppedForTrash(_ id: UUID) {
+        // Processing a recording again was undone, and stays so.
+        guard store.recordings.first(where: { $0.id == id })?.isTranscriptionDeferred == true else { return }
+        stoppedForTrash.insert(id)
+    }
+
+    /// Undo, or Restore: a recording that was still waiting for its transcript
+    /// goes back in line.
+    private func goOnAfterTrash(_ id: UUID) {
+        guard stoppedForTrash.remove(id) != nil, !isBusy(id) || stoppingRecordingID == id,
+              store.recordings.first(where: { $0.id == id })?.isTranscriptionDeferred == true,
+              let prepared = store.prepareForRetranscription(id: id) else { return }
+        enqueue(prepared, isRetranscription: true)
+    }
+
     /// Whether the recording is in the queue or being transcribed right now,
     /// and not already stopping — i.e. whether Stop Transcribing has anything
     /// left to do. The UI keys that control on this rather than on the row's
@@ -1813,6 +1846,9 @@ final class TranscriptionService: ObservableObject {
                 skipped \(working.id.uuidString.prefix(8), privacy: .public) \
                 (\(working.title, privacy: .private)): deleted before processing
                 """)
+            // Trashed before it was in line, while Stop was still saving it.
+            store.markTranscriptionDeferred(working.id)
+            noteStoppedForTrash(working.id)
             return
         }
 

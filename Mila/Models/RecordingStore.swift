@@ -88,13 +88,15 @@ final class RecordingStore: ObservableObject {
     /// runs to completion, holding one of its `maxConcurrent` slots and
     /// spending an LLM call on output that has nowhere to go.
     /// `TranscriptionService` subscribes to stop a transcription still queued
-    /// or running for one (a trashed recording can still have one).
+    /// or running for one.
     ///
     /// A subject rather than an `on…` closure because the subscriber lives
     /// on an object (with its own cancellable bag), not in `MilaApp.init`,
     /// and a subject lets more than one object listen. Moving a row to
     /// Recently Deleted does NOT emit: that is reversible.
     let permanentlyDeleted = PassthroughSubject<[UUID], Never>()
+    /// Recordings that were just moved to "Recently Deleted".
+    let trashed = PassthroughSubject<[UUID], Never>()
     /// Recordings that just came back from "Recently Deleted".
     let restored = PassthroughSubject<[UUID], Never>()
     /// "Re-process" was asked for: what the AI is doing for this recording
@@ -1959,35 +1961,8 @@ final class RecordingStore: ObservableObject {
         }
     }
 
-    /// Stop a queued/active transcription from the Queue and move the
-    /// recording to "Recently Deleted" rather than leaving a `.failed` row
-    /// cluttering the list. The status also flips to a terminal `.failed` so
-    /// the launch crash-recovery sweep and the Queue don't resurrect it. The
-    /// audio stays on disk (recoverable via Restore), so this is safe for mic
-    /// recordings and re-transcriptions of already-completed recordings — the
-    /// user gets their content back from the trash if they hit Stop by
-    /// mistake. No-op if the recording is already terminal (guards a stale
-    /// click racing a just-finished run).
-    ///
-    /// Paired with `TranscriptionService.cancel(recordingID:)`, which trips the
-    /// engine's abort flag so the in-flight whisper pass unwinds. That path
-    /// deliberately leaves the store status alone (the discard coordinator owns
-    /// the delete), so a Queue-level stop must flip the status itself —
-    /// otherwise a `.running` item would sit in the Queue forever.
-    func stopTranscription(_ recording: Recording) {
-        guard let idx = recordings.firstIndex(where: { $0.id == recording.id }) else { return }
-        guard recordings[idx].status == .pending || recordings[idx].status == .running else { return }
-        recordings[idx].status = .failed
-        recordings[idx].deletedAt = Date()
-        // Settled: nothing left for a stop to undo.
-        recordings[idx].retranscriptionPriorState = nil
-        // A deletion, like `softDelete`: on disk before mila-mcp can list it.
-        persistNow()
-    }
-
     /// "Stop Transcribing": the user stopped a queued/active transcription to
-    /// run it later. Unlike `stopTranscription`, the recording stays in the
-    /// library — this is "not now", not "throw it away".
+    /// run it later, or moved it to the trash.
     ///
     /// The status has to leave `.pending`/`.running`, or the Queue keeps
     /// listing the row and the launch recovery sweep restarts the run — the
@@ -2009,15 +1984,14 @@ final class RecordingStore: ObservableObject {
     ///    marking it `.completed` would skip the completion work (SRT,
     ///    summary, compression) only a finished pass triggers.
     ///
-    /// Applies to a row in Recently Deleted too: a pass keeps running after a
-    /// soft delete, and a stopped pass writes no status itself, so skipping
-    /// the row here would strand it at `.running` — and the launch sweep would
-    /// restart it every launch.
+    /// Applies to a row in Recently Deleted too: moving one there stops its
+    /// run, and a stopped pass writes no status itself, so skipping the row
+    /// here would strand it at `.running`, "Starting" forever once restored.
     ///
     /// No-op unless the row is still `.pending`/`.running`, so a click racing
     /// a just-finished pass leaves the finished row alone. Pair with
-    /// `TranscriptionService.deferTranscription(of:)`, which is the only
-    /// caller — it decides whether there is a run to stop at all.
+    /// `TranscriptionService.deferTranscription(of:)`, which decides whether
+    /// there is a run to stop at all.
     func markTranscriptionDeferred(_ id: UUID) {
         guard let idx = recordings.firstIndex(where: { $0.id == id }) else { return }
         let row = recordings[idx]
@@ -2029,7 +2003,7 @@ final class RecordingStore: ObservableObject {
         // Consumed either way: the row is settled, there is no re-run left
         // to undo.
         recordings[idx].retranscriptionPriorState = nil
-        // On disk now, as in `stopTranscription`: a row still `.pending` or
+        // On disk now: a row still `.pending` or
         // `.running` in the file is one the launch sweep restarts.
         persistNow()
         rerunEndedWithoutTranscript.send(id)
@@ -2040,6 +2014,7 @@ final class RecordingStore: ObservableObject {
         guard let idx = recordings.firstIndex(where: { $0.id == recording.id }) else { return }
         recordings[idx].deletedAt = Date()
         persistNow()
+        trashed.send([recording.id])
     }
 
     /// Restore from "Recently Deleted".
@@ -2058,15 +2033,16 @@ final class RecordingStore: ObservableObject {
         let now = Date()
         // A local copy, published once — see `assign(ids:toFolder:)`.
         var updated = recordings
-        var count = 0
+        var gone: [UUID] = []
         for idx in updated.indices where ids.contains(updated[idx].id) && !updated[idx].isTrashed {
             updated[idx].deletedAt = now
-            count += 1
+            gone.append(updated[idx].id)
         }
-        guard count > 0 else { return 0 }
+        guard !gone.isEmpty else { return 0 }
         recordings = updated
         persistNow()
-        return count
+        trashed.send(gone)
+        return gone.count
     }
 
     /// Bulk restore from "Recently Deleted". Returns how many were restored.
@@ -2204,17 +2180,9 @@ final class RecordingStore: ObservableObject {
     /// Voice Memos. Returns the number moved to the trash.
     @discardableResult
     func softDeleteVoiceMemos(fromFolderID folderID: String) -> Int {
-        let now = Date()
-        var count = 0
-        for idx in recordings.indices where
-            !recordings[idx].isTrashed
-            && recordings[idx].source == .voiceMemo
-            && recordings[idx].voiceMemoFolderUUID == folderID {
-            recordings[idx].deletedAt = now
-            count += 1
-        }
-        if count > 0 { persistNow() }
-        return count
+        softDelete(ids: Set(recordings.filter {
+            $0.source == .voiceMemo && $0.voiceMemoFolderUUID == folderID
+        }.map(\.id)))
     }
 
     /// Non-trashed recordings that haven't been filed anywhere yet. These

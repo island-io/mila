@@ -92,6 +92,11 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 - Every recording row in a list is a `RecordingRow`: ⋯ and then delete under the pointer, and the same as VoiceOver actions. The ⋯ opens `RecordingMenu`, a `PopoverMenu` drawn by Mila. Rows have no right-click menu, and with several rows checked only the bar below the list acts.
 - `MilaAppDelegate.applyChrome` runs on every window of the app, and the menu bar item is one of them. Whatever it sets must skip windows without a title bar (`isChromeExempt`).
 
+### Deleting
+
+- Recordings go to the trash through `ToastCenter.moveToTrash` and folders are deleted through `ToastCenter.deleteFolder`, so every delete in the window has an Undo.
+- The trash ends the recording's job (`RecordingStore.trashed` → `TranscriptionService.stopForTrash`): a first transcription waits and goes on after a restore, a re-process is undone.
+
 ### The main window's width
 
 - The window goes down to 620 points without the sidebar and 840 with it (`MainWindowSize`). Look at a new page or card at both.
