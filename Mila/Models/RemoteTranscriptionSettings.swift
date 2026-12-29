@@ -427,6 +427,14 @@ final class RemoteTranscriptionSettings: ObservableObject {
         return url
     }
 
+    /// Why the connection can't be checked yet, or nil when it can.
+    var addressProblem: String? {
+        guard endpointURL == nil else { return nil }
+        return endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Write the server's address first."
+            : "The server's address isn't right. It has to start with http:// or https://."
+    }
+
     /// "Enabled AND ready to use" — the invariant the routing layer relies on
     /// before it skips the local-model gate. The endpoint must parse, and
     /// OpenAI's own endpoint additionally needs an API key (self-hosted servers

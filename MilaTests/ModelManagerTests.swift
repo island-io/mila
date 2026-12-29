@@ -45,6 +45,8 @@ final class ModelManagerTests: XCTestCase {
             XCTAssertFalse(model.name.isEmpty)
             XCTAssertFalse(model.displayName.isEmpty)
             XCTAssertGreaterThan(model.sizeBytes, 100_000_000, "\(model.name) size implausibly small")
+            XCTAssertEqual(model.downloadSize, ByteCountFormatter.string(
+                fromByteCount: model.sizeBytes + model.coreMLSizeBytes, countStyle: .file), "with its CoreML part")
             XCTAssertEqual(model.url.scheme, "https")
             XCTAssertTrue(model.url.host?.contains("huggingface.co") == true,
                           "Expected HuggingFace URL for \(model.name)")

@@ -56,9 +56,8 @@ struct LanguageRows: View {
             if models.downloads[model.name] != nil {
                 SettingsNote("The speech model for these languages is downloading.").padding(.vertical, 10)
             } else {
-                let size = ByteCountFormatter.string(fromByteCount: Int64(model.sizeBytes), countStyle: .file)
                 SettingsWarning(text: "The speech model for these languages isn't on this Mac.") {
-                    Button("Download \(size)") { models.download(model) }.buttonStyle(.milaNormal)
+                    Button("Download \(model.downloadSize)") { models.download(model) }.buttonStyle(.milaNormal)
                 }
             }
         }
@@ -96,6 +95,11 @@ struct AddLanguageSheet: View {
             .filter { !$0.languages.isEmpty }
     }
 
+    static func nothingFound(search: String, settings: RecordingLanguageSettings) -> String {
+        settings.choices.first { $0.matches(search) }.map { "\($0.displayName) is already in your languages." }
+            ?? "No language with that name."
+    }
+
     var body: some View {
         let groups = Self.groups(search: search, settings: settings)
         VStack(alignment: .leading, spacing: 12) {
@@ -121,7 +125,7 @@ struct AddLanguageSheet: View {
                         }
                     }
                     if groups.isEmpty {
-                        Text("No language with that name.")
+                        Text(Self.nothingFound(search: search, settings: settings))
                             .font(Theme.text)
                             .foregroundStyle(Theme.muted)
                             .padding(12)

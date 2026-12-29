@@ -48,6 +48,11 @@ struct RecordingSettingsPage: View {
         .onAppear { microphones.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             microphones.refresh()
+            // They may come from System Settings, where they turned it on.
+            retryMicrophone()
+        }
+        .onChange(of: microphones.devices) {
+            retryMicrophone()
         }
         // The meter runs only while this page is open. Settings is its own
         // window, so it can't rely on Home starting or stopping it.
@@ -82,9 +87,29 @@ struct RecordingSettingsPage: View {
                 }
                 .accessibilityIdentifier("audio.input.picker")
             }
-            MicrophoneLevel(isLive: monitor.isRunning && !captureOwnsInput)
-                .padding(.bottom, 14)
+            if let problem = monitor.problem, !captureOwnsInput {
+                microphoneProblem(problem).padding(.bottom, 6)
+            } else {
+                MicrophoneLevel(isLive: monitor.isRunning && !captureOwnsInput)
+                    .padding(.bottom, 14)
+            }
             SettingsLine()
+        }
+    }
+
+    @ViewBuilder
+    private func microphoneProblem(_ problem: InputLevelMonitor.Problem) -> some View {
+        switch problem {
+        case .notAllowed:
+            SettingsWarning(text: "Mila isn't allowed to use the microphone. Turn Mila on in System Settings, under Privacy & Security → Microphone. Then quit Mila and open it again.") {
+                Button("Open Privacy Settings") { actions.openMicrophoneSettings() }.buttonStyle(.milaNormal)
+            }
+        case .noMicrophone:
+            SettingsWarning("This Mac has no microphone. Connect one to record.")
+        case .failed:
+            SettingsWarning(text: "This microphone didn't start. Choose another one, or disconnect it and connect it again.") {
+                Button("Try again") { Task { await monitor.restart() } }.buttonStyle(.milaNormal)
+            }
         }
     }
 
@@ -106,8 +131,10 @@ struct RecordingSettingsPage: View {
     /// True from the click on Record, not only once audio arrives (#321).
     private var captureOwnsInput: Bool { actions.isRecording || actions.isStartingRecording }
 
-    private var meterStatus: String {
+    private var meterStatus: String? {
         if captureOwnsInput { return "The level pauses while you record" }
+        // Said below, with what to do.
+        if monitor.problem != nil { return nil }
         return monitor.isRunning ? "Say something. The bar should move." : "Starting the microphone"
     }
 
@@ -117,6 +144,13 @@ struct RecordingSettingsPage: View {
         } else {
             await monitor.start()
         }
+    }
+
+    /// Only after a problem: a page that was closed has none, so this never
+    /// opens the microphone behind it.
+    private func retryMicrophone() {
+        guard monitor.problem != nil else { return }
+        Task { await refreshMonitor() }
     }
 
     // MARK: Transcribe on
@@ -317,7 +351,7 @@ private struct SpeechModelRow: View {
     @State private var deleteError: String?
 
     var body: some View {
-        SettingsRow(title: model.displayName, detail: size(model.sizeBytes)) {
+        SettingsRow(title: model.displayName, detail: model.downloadSize) {
             if let progress = manager.downloads[model.name] {
                 HStack(spacing: 10) {
                     ProgressView(value: progress).tint(Theme.fill).frame(width: 100)
@@ -345,7 +379,7 @@ private struct SpeechModelRow: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("To use it again, Mila has to download \(size(downloadSize)).")
+            Text("To use it again, Mila has to download \(model.downloadSize).")
         }
         .alert("Couldn't delete the model", isPresented: Binding(
             get: { deleteError != nil },
@@ -355,18 +389,5 @@ private struct SpeechModelRow: View {
         } message: {
             Text(deleteError ?? "")
         }
-    }
-
-    /// The model and its CoreML encoder are deleted and downloaded together
-    /// (#265), so both count.
-    private var downloadSize: Int64 {
-        model.sizeBytes + (model.coreMLURL == nil ? 0 : model.coreMLSizeBytes)
-    }
-
-    private func size(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .binary
-        formatter.allowedUnits = [.useGB, .useMB]
-        return formatter.string(fromByteCount: bytes)
     }
 }

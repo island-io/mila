@@ -117,13 +117,14 @@ struct TranscriptionServerFields: View {
                     }
                 }
                 .buttonStyle(.milaNormal)
-                .disabled(remote.endpointURL == nil || remote.testStatus == .testing)
+                .disabled(remote.addressProblem != nil || remote.testStatus == .testing)
                 testResult
                 Spacer(minLength: 0)
                 Link("How to run your own server", destination: Self.setupGuide)
                     .font(Theme.small)
                     .foregroundStyle(Theme.accent)
             }
+            if let problem = remote.addressProblem { SettingsWarning(problem) }
         }
         // A model that arrives from a configuration file may not be a known one.
         .onChange(of: remote.model) { _, _ in

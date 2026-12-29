@@ -179,6 +179,9 @@ final class RecordingLanguageSettingsTests: XCTestCase {
         }
         XCTAssertEqual(AddLanguageSheet.groups(search: "turkce", settings: settings).flatMap(\.languages).map(\.rawValue), ["tr"])
         XCTAssertTrue(AddLanguageSheet.groups(search: "zzz", settings: settings).isEmpty)
+        XCTAssertEqual(AddLanguageSheet.nothingFound(search: "zzz", settings: settings), "No language with that name.")
+        XCTAssertTrue(AddLanguageSheet.groups(search: "french", settings: settings).isEmpty)
+        XCTAssertEqual(AddLanguageSheet.nothingFound(search: "french", settings: settings), "French is already in your languages.")
     }
 
     /// A recording tagged by an older build still carries `"auto"`; the UI must

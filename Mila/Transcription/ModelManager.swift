@@ -31,6 +31,12 @@ struct WhisperModel: Identifiable, Hashable, Codable {
     var coreMLSizeBytes: Int64
     var coreMLSHA256: String?
 
+    /// "2.8 GB", the one number to show. The model and its CoreML encoder are
+    /// downloaded and deleted together (#265), so both count.
+    var downloadSize: String {
+        ByteCountFormatter.string(fromByteCount: sizeBytes + (coreMLURL == nil ? 0 : coreMLSizeBytes), countStyle: .file)
+    }
+
     /// Hebrew default. The full ivrit.ai `large-v3` finetune (~3 GB, ~2x
     /// slower than the turbo variant). Empirically noticeably more accurate
     /// than the turbo finetune on Hebrew speech, which is why we ship it as

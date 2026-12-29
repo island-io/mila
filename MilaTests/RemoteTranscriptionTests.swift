@@ -44,10 +44,14 @@ final class RemoteTranscriptionSettingsTests: XCTestCase {
         let settings = makeSettings()
         settings.endpoint = "not a url"
         XCTAssertNil(settings.endpointURL)
+        XCTAssertEqual(settings.addressProblem, "The server's address isn't right. It has to start with http:// or https://.")
+        settings.endpoint = " "
+        XCTAssertEqual(settings.addressProblem, "Write the server's address first.")
         settings.endpoint = "ftp://example.com"
         XCTAssertNil(settings.endpointURL, "Only http(s) is allowed")
         settings.endpoint = "https://example.com/v1"
         XCTAssertNotNil(settings.endpointURL)
+        XCTAssertNil(settings.addressProblem)
     }
 
     func test_currentConfig_trimsAndFallsBackModel() {
