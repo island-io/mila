@@ -187,7 +187,7 @@ private struct LiveMoreMenu: View {
         .accessibilityIdentifier("liveAI.more")
         .onAppear { microphones.refresh() }
         .popover(isPresented: $isEditingNotes, arrowEdge: .bottom) {
-            LiveNotesEditor(notes: $liveAISettings.meetingContext)
+            LiveNotesEditor(notes: $liveAISettings.meetingContext) { isEditingNotes = false }
         }
     }
 
@@ -212,11 +212,13 @@ private struct LiveMoreMenu: View {
 /// An agenda, names or acronyms that help the AI understand this meeting.
 private struct LiveNotesEditor: View {
     @Binding var notes: String
+    let close: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Notes for the summary").font(Theme.sectionHeading)
-            DraftTextBox(placeholder: "Agenda, names, acronyms", text: $notes, minHeight: 96)
+            DraftTextBox(placeholder: "Agenda, names, acronyms", text: $notes, minHeight: 96, takesFocus: true)
+                .onKeyPress(.escape) { close(); return .handled }
                 .accessibilityIdentifier("liveAI.context.field")
             Text("Only for this recording. They help the AI spell names and follow the topics, and are not summarized.")
                 .font(Theme.small)

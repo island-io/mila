@@ -71,7 +71,12 @@ struct SaveRecordingDialog: View {
                         detail: "The audio and transcript are deleted. You can't get them back.")
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
-                Button("Keep it") { isDiscarding = false }
+                Button("Keep it") {
+                    isDiscarding = false
+                    // Or nothing has the keyboard, not even for Esc. Next
+                    // turn: the field has to be back first.
+                    DispatchQueue.main.async { isNameFocused = true }
+                }
                     .buttonStyle(.milaNormal)
                     .keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier("save.keep")

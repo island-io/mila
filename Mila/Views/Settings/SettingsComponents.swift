@@ -367,13 +367,15 @@ struct MilaTextBox: View {
     let placeholder: String
     @Binding var text: String
     var minHeight: CGFloat = 60
+    var takesFocus = false
 
     @FocusState private var focused: Bool
 
-    init(_ placeholder: String = "", text: Binding<String>, minHeight: CGFloat = 60) {
+    init(_ placeholder: String = "", text: Binding<String>, minHeight: CGFloat = 60, takesFocus: Bool = false) {
         self.placeholder = placeholder
         self._text = text
         self.minHeight = minHeight
+        self.takesFocus = takesFocus
     }
 
     var body: some View {
@@ -399,6 +401,6 @@ struct MilaTextBox: View {
             .milaField(isFocused: focused)
             .accessibilityHint(Text(placeholder))
             // macOS gives a page's first text field the cursor.
-            .onAppear { DispatchQueue.main.async { focused = false } }
+            .onAppear { DispatchQueue.main.async { focused = takesFocus } }
     }
 }

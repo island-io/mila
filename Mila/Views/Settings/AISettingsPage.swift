@@ -141,13 +141,14 @@ struct DraftTextBox: View {
     let placeholder: String
     @Binding var text: String
     var minHeight: CGFloat = 60
+    var takesFocus = false
 
     @State private var draft: String?
 
     var body: some View {
         MilaTextBox(placeholder,
                     text: Binding(get: { draft ?? text }, set: { draft = $0 }),
-                    minHeight: minHeight)
+                    minHeight: minHeight, takesFocus: takesFocus)
             .task(id: draft) {
                 try? await Task.sleep(for: .milliseconds(500))
                 if !Task.isCancelled { save() }
