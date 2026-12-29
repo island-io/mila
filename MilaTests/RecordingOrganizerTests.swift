@@ -779,7 +779,7 @@ final class RecordingOrganizerTests: XCTestCase {
         }
         let id = add()
         await organize(id)
-        XCTAssertEqual(calls.map(\.timeout), [60, 60])
+        XCTAssertEqual(calls.map(\.timeout), [60, 300], "slow twice is a slow model, not a stuck one")
         XCTAssertEqual(row(id).title, "Launch plan")
         XCTAssertTrue(organizer.failures.isEmpty)
 
@@ -796,6 +796,13 @@ final class RecordingOrganizerTests: XCTestCase {
         answer(name: "Launch plan")
         await organize(add())
         XCTAssertEqual(calls.map(\.timeout), [600], "allowed by the user, for a slow model")
+
+        llm.cliTimeout = 300
+        llm.tool = .openaiCompatible
+        (llm.openAIBaseURL, llm.openAIModelName) = ("http://localhost:1234/v1", "local")
+        calls = []
+        await organize(add())
+        XCTAssertEqual(calls.map(\.timeout), [300], "a model on this Mac can need minutes")
     }
 
     // MARK: "Naming…"

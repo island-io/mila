@@ -34,7 +34,7 @@ final class RecordingOrganizer: ObservableObject {
         /// ahead of the prompt.
         @MainActor
         init(prompt: String, summary: String = "", transcript: String, for job: LLMSettings.Job,
-             feature: LLMFeature, llm: LLMSettings, liveAI: LiveAISettings) {
+             feature: LLMFeature, isRetry: Bool = false, llm: LLMSettings, liveAI: LiveAISettings) {
             tool = llm.tool
             self.prompt = SummaryPromptContext.prompt(
                 prompt, withContext: SummaryPromptContext.background(aboutMe: llm.aboutMe, file: nil))
@@ -45,10 +45,11 @@ final class RecordingOrganizer: ObservableObject {
             model = choice.name
             extraArgs = llm.extraArgsTokens
             // A name takes seconds. A longer one is stuck, and asking again is
-            // quicker than waiting. Unless the user allowed more than the
-            // default: their model is slow.
-            timeout = feature == .name && llm.cliTimeout <= LLMSettings.defaultTimeout
-                ? min(llm.cliTimeout, 60) : llm.cliTimeout
+            // quicker than waiting. Not when the model can just be slow: it
+            // runs on someone's own computer, took too long before, or the
+            // user allowed more than the default.
+            let canBeSlow = tool == .openaiCompatible || isRetry || llm.cliTimeout > LLMSettings.defaultTimeout
+            timeout = feature == .name && !canBeSlow ? min(llm.cliTimeout, 60) : llm.cliTimeout
             openAIBaseURL = llm.openAIBaseURL
             openAIAPIKey = llm.openAIAPIKey
             self.feature = feature
@@ -436,7 +437,7 @@ final class RecordingOrganizer: ObservableObject {
                     summary: summary,
                     // The summary of a very short recording can say too little.
                     transcript: summary.isEmpty || hadNoName ? Self.excerpt(of: transcript) : "",
-                    for: .short, feature: .name, llm: llm, liveAI: liveAI)
+                    for: .short, feature: .name, isRetry: attempt > 1, llm: llm, liveAI: liveAI)
                 do {
                     let raw = try await call.answer(from: runLLM, llm: llm)
                     guard !isOver() else { return true }
