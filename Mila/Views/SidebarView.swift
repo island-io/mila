@@ -5,21 +5,26 @@ enum SidebarSelection: Hashable {
     case home
     case queue
     case category(HistoryCategory)
-    /// "All recordings": everything that isn't in the trash. A recording
-    /// dropped on it is taken out of its folder.
+    /// "All recordings": everything that isn't in the trash.
     case defaultFolder
+    /// "No folder". A recording dropped on it is taken out of its folder.
+    case unfiled
     case folder(String)
     case recording(Recording.ID)
 }
 
 extension SidebarSelection {
+    /// The row a recording belongs to.
+    static func place(of recording: Recording) -> SidebarSelection {
+        if recording.isTrashed { return .category(.recentlyDeleted) }
+        return recording.folder.map(SidebarSelection.folder) ?? .unfiled
+    }
+
     /// Where the detail pane goes once the open recording is moved to the
-    /// trash: the folder it was filed in, or All recordings.
+    /// trash: the place it was in, or All recordings if that folder is gone.
     static func afterTrashing(_ recording: Recording, folders: [String]) -> SidebarSelection {
-        if let folder = recording.folder, folders.contains(folder) {
-            return .folder(folder)
-        }
-        return .defaultFolder
+        if let folder = recording.folder, !folders.contains(folder) { return .defaultFolder }
+        return recording.folder.map(SidebarSelection.folder) ?? .unfiled
     }
 }
 
@@ -62,24 +67,19 @@ struct SidebarView: View {
     /// open instead of silently no-op'ing and closing.
     @State private var renameError: String?
 
-    /// Whether the "All recordings" row is expanded to show its
-    /// recordings inline. Persisted so the user's choice survives app
-    /// launches (issue #28).
-    @AppStorage("sidebar.allTranscriptions.expanded")
-    private var allTranscriptionsExpanded = false
-
     /// The row drawn as selected. While a recording is open that is the place
-    /// it is in, unless the recording has a row of its own here.
+    /// it is in.
     private func highlighted(in all: [Recording]) -> SidebarSelection? {
-        guard case .recording(let id) = selection, !allTranscriptionsExpanded,
+        guard case .recording(let id) = selection,
               let recording = all.first(where: { $0.id == id }) else { return selection }
-        return recording.folder.map(SidebarSelection.folder) ?? .defaultFolder
+        return .place(of: recording)
     }
 
     var body: some View {
         let all = store.recordings(in: .transcriptions)
         let shown = highlighted(in: all)
         let folderCounts = Dictionary(grouping: all.compactMap(\.folder), by: { $0 }).mapValues(\.count)
+        let unfiled = all.count { $0.folder == nil }
         let queued = all.count { $0.status == .running || $0.status == .pending }
 
         VStack(spacing: 0) {
@@ -96,25 +96,11 @@ struct SidebarView: View {
                             .sidebarRow(selected: selection == .queue)
                             .accessibilityIdentifier("sidebar.queue")
                     }
-                    // Doubles as a collapsible section (issue #28): the
-                    // disclosure triangle lists the recordings inline, so the
-                    // user can jump straight to one. Tapping the row itself
-                    // opens the full list; only the triangle toggles expansion.
-                    AllRecordingsRow(
-                        expanded: $allTranscriptionsExpanded,
-                        count: all.count,
-                        isSelected: shown == .defaultFolder
-                    ) { payload in
-                        if let ids = payload?.ids {
-                            store.assign(ids: Set(ids), toFolder: nil)
-                        }
-                    }
-
-                    if allTranscriptionsExpanded {
-                        ForEach(all) { rec in
-                            RecordingSubRow(recording: rec, selection: $selection)
-                        }
-                    }
+                    SidebarLabel(icon: .tray, title: "All recordings", count: all.count,
+                                 isSelected: shown == .defaultFolder)
+                        .tag(SidebarSelection.defaultFolder)
+                        .sidebarRow(selected: shown == .defaultFolder)
+                        .accessibilityIdentifier("sidebar.folder.default")
 
                     // A plain row, not a Section header: macOS paints sidebar
                     // section headers as decorations and doesn't reliably
@@ -163,6 +149,21 @@ struct SidebarView: View {
                                 if case .folder(let sel) = selection, sel == name {
                                     selection = .defaultFolder
                                 }
+                            }
+                        }
+                    }
+
+                    // Last, and only while there is something in it or it is
+                    // open: a list whose selected row goes away loses its page.
+                    if unfiled > 0 || shown == .unfiled {
+                        FolderRow(icon: .noFolder,
+                                  label: "No folder",
+                                  count: unfiled,
+                                  selection: .unfiled,
+                                  isSelected: shown == .unfiled,
+                                  identifier: "sidebar.unfiled") { payload in
+                            if let ids = payload?.ids {
+                                store.assign(ids: Set(ids), toFolder: nil)
                             }
                         }
                     }
@@ -250,12 +251,11 @@ private extension View {
 
 /// Icon, name and count, the same in every sidebar row. Sets its own colors:
 /// a `Label` here takes the system's tint, which grays out with the window.
-private struct SidebarLabel<Accessory: View>: View {
+private struct SidebarLabel: View {
     let icon: MilaIcon
     let title: String
     var count = 0
     var isSelected = false
-    @ViewBuilder var accessory: Accessory
 
     var body: some View {
         HStack(spacing: 9) {
@@ -267,23 +267,14 @@ private struct SidebarLabel<Accessory: View>: View {
                 .lineLimit(1)
                 .accessibilityValue(count > 0 ? "\(count)" : "")
             Spacer(minLength: 0)
-            Group {
-                accessory
-                if count > 0 {
-                    Text("\(count)")
-                        .font(Theme.small.monospacedDigit())
-                        // Read as the name's value, not as a second element.
-                        .accessibilityHidden(true)
-                }
+            if count > 0 {
+                Text("\(count)")
+                    .font(Theme.small.monospacedDigit())
+                    .foregroundStyle(isSelected ? Color.white : Theme.muted)
+                    // Read as the name's value, not as a second element.
+                    .accessibilityHidden(true)
             }
-            .foregroundStyle(isSelected ? Color.white : Theme.muted)
         }
-    }
-}
-
-extension SidebarLabel where Accessory == EmptyView {
-    init(icon: MilaIcon, title: String, count: Int = 0, isSelected: Bool = false) {
-        self.init(icon: icon, title: title, count: count, isSelected: isSelected) { EmptyView() }
     }
 }
 
@@ -326,6 +317,7 @@ extension SidebarView {
 /// the entire row width the drop target, which is what users expect from
 /// a sidebar.
 private struct FolderRow: View {
+    var icon = MilaIcon.folder
     let label: String
     let count: Int
     let selection: SidebarSelection
@@ -336,7 +328,7 @@ private struct FolderRow: View {
     @State private var isTargeted = false
 
     var body: some View {
-        SidebarLabel(icon: .folder, title: label, count: count, isSelected: isSelected)
+        SidebarLabel(icon: icon, title: label, count: count, isSelected: isSelected)
         .contentShape(Rectangle())
         .dropDestination(for: RecordingDragPayload.self) { items, _ in
             guard let first = items.first else { return false }
@@ -346,95 +338,6 @@ private struct FolderRow: View {
         .tag(selection)
         .accessibilityIdentifier(identifier)
         .sidebarRow(selected: isSelected, targeted: isTargeted)
-    }
-}
-
-/// Header row for the collapsible "All recordings" list (issue #28).
-///
-/// Mirrors `FolderRow` (selectable + drop destination for unfiling a dragged
-/// recording) but adds a disclosure triangle that toggles the inline
-/// recording list independently of selection. The triangle is a `.plain`
-/// Button so clicking it flips `expanded` without also selecting the row;
-/// clicking anywhere else on the row falls through to List selection and
-/// navigates to `.defaultFolder`, exactly as the old plain row did.
-private struct AllRecordingsRow: View {
-    @Binding var expanded: Bool
-    let count: Int
-    let isSelected: Bool
-    let onDrop: (RecordingDragPayload?) -> Void
-
-    @State private var isTargeted = false
-    @State private var hovering = false
-
-    var body: some View {
-        SidebarLabel(icon: .tray, title: "All recordings", count: count, isSelected: isSelected) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
-            } label: {
-                MilaIcon.chevronDown.view(size: 13)
-                    .rotationEffect(.degrees(expanded ? 0 : -90))
-                    .frame(width: 18, height: 18)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            // Always shown while open, so an open list can be closed; the
-            // rest of the time only on hover, to keep the row quiet.
-            .opacity(count > 0 && (hovering || expanded) ? 1 : 0)
-            .disabled(count == 0)
-            .help(expanded ? "Hide recordings" : "Show recordings")
-            .accessibilityLabel(expanded ? "Hide recordings" : "Show recordings")
-            .accessibilityIdentifier("sidebar.folder.default.disclosure")
-        }
-        .onHover { hovering = $0 }
-        .contentShape(Rectangle())
-        .dropDestination(for: RecordingDragPayload.self) { items, _ in
-            guard let first = items.first else { return false }
-            onDrop(first)
-            return true
-        } isTargeted: { isTargeted = $0 }
-        .tag(SidebarSelection.defaultFolder)
-        .accessibilityIdentifier("sidebar.folder.default")
-        .sidebarRow(selected: isSelected, targeted: isTargeted)
-    }
-}
-
-/// Inline sub-row shown under an expanded "All recordings" (issue #28):
-/// the recording title as primary text with a smaller, gray timestamp
-/// beneath it. Tagged `.recording(id)` so List selection drives navigation
-/// straight to the transcript page, and `.draggable` so it can still be
-/// filed into a folder by dragging — same payload the history rows use.
-///
-/// A `RecordingRow` like the lists' own, so its buttons are here too (#62).
-private struct RecordingSubRow: View {
-    let recording: Recording
-    @Binding var selection: SidebarSelection?
-
-    private var isSelected: Bool { selection == .recording(recording.id) }
-
-    var body: some View {
-        RecordingRow(recording: recording, selection: $selection,
-                     isSelected: isSelected, isCompact: true) { _ in
-            VStack(alignment: .leading, spacing: 1) {
-                Text(recording.title)
-                    .font(Theme.small)
-                    .foregroundStyle(isSelected ? Color.white : recording.isNameTemporary ? Theme.muted : Theme.ink)
-                    .lineLimit(1)
-                Text(recording.createdAt,
-                     format: .dateTime.month().day().hour().minute())
-                    .font(.caption)
-                    .foregroundStyle(isSelected ? Color.white.opacity(0.8) : Theme.muted)
-            }
-            // Indent so the sub-rows read as children of the section header
-            // rather than peers of the folder rows.
-            .padding(.leading, 26)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("sidebar.recording.\(recording.title)")
-        }
-        .tag(SidebarSelection.recording(recording.id))
-        .sidebarRow(selected: isSelected)
-        .draggable(RecordingDragPayload(id: recording.id))
     }
 }
 

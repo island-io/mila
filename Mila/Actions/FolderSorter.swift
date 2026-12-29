@@ -36,6 +36,8 @@ final class FolderSorter: ObservableObject {
         let folders: Int
         /// Why some are still in no folder. Nil when all of them are in one.
         var rest: String?
+        /// Those that fit in none.
+        var misfits: Set<UUID> = []
 
         var text: String {
             guard sorted > 0 else { return "No folder clearly fits these recordings, so nothing was moved" }
@@ -109,7 +111,8 @@ final class FolderSorter: ObservableObject {
     private var job: Job?
     private var task: Task<Void, Never>?
     private var isRecording = false
-    private var startedAt = Date.distantPast
+    /// When a sort last began or ended.
+    private var changedAt = Date.distantPast
     private var cancellables: Set<AnyCancellable> = []
 
     init(store: RecordingStore, llm: LLMSettings, liveAI: LiveAISettings, toasts: ToastCenter,
@@ -204,6 +207,12 @@ final class FolderSorter: ObservableObject {
 
     var canUndo: Bool { job?.isOver == true }
 
+    /// The last sort looked at everything that is in no folder now.
+    var foundNoFolderForTheRest: Bool {
+        guard let outcome else { return false }
+        return candidates(.unfiled).allSatisfy { outcome.misfits.contains($0.id) }
+    }
+
     func start(_ scope: Scope) {
         guard !isActive, llm.isConfigured else { return }
         let chosen = candidates(scope)
@@ -223,7 +232,7 @@ final class FolderSorter: ObservableObject {
             toasts.show("Mila couldn't start sorting. Check that your disk isn't full.", icon: .folder)
             return show(.failed(NotSaved.message))
         }
-        startedAt = Date()
+        changedAt = Date()
         endOffer()
         outcome = nil
         show(.running(done: 0, total: chosen.count))
@@ -231,9 +240,10 @@ final class FolderSorter: ObservableObject {
         goOn()
     }
 
-    /// "Stop" comes up where "Sort" was: the second click is not for it.
+    /// "Stop" comes up where "Sort" was, and the other way round: the second
+    /// click is not for it.
     func isDoubleClick(at now: Date = Date()) -> Bool {
-        now.timeIntervalSince(startedAt) < NSEvent.doubleClickInterval
+        now.timeIntervalSince(changedAt) < NSEvent.doubleClickInterval
     }
 
     /// Call at launch: goes on with what a quit interrupted.
@@ -250,6 +260,7 @@ final class FolderSorter: ObservableObject {
         guard let job, !job.isOver else { return }
         task?.cancel()
         task = nil
+        changedAt = Date()
         if job.filed.isEmpty {
             forget()
         } else {
@@ -517,6 +528,7 @@ final class FolderSorter: ObservableObject {
 
     private func finish(isStopped: Bool = false) throws {
         guard let previous = job else { return }
+        changedAt = Date()
         var job = previous
         var cleared: [(id: UUID, folder: String?)] = []
         let emptied = emptiedFolders(job)
@@ -566,7 +578,8 @@ final class FolderSorter: ObservableObject {
     }
 
     private func outcome(of job: Job) -> Outcome {
-        Outcome(sorted: job.filed.count, total: job.total, folders: Set(job.filed.values).count, rest: rest(of: job))
+        Outcome(sorted: job.filed.count, total: job.total, folders: Set(job.filed.values).count, rest: rest(of: job),
+                misfits: job.misfits ?? [])
     }
 
     private func rest(of job: Job) -> String? {

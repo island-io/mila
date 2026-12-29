@@ -48,6 +48,16 @@ final class OrganizationUITests: XCTestCase {
                       "Seeded recording not visible in Default folder")
     }
 
+    /// The seeded recording is in no folder.
+    func test_a_recording_without_a_folder_is_under_no_folder() {
+        let app = launchApp()
+        tapSidebarCategory(app, "sidebar.unfiled")
+        let row = app.descendants(matching: .any)
+            .matching(identifier: "history.row.Seed Recording")
+            .firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5), "Seeded recording not under No folder")
+    }
+
     func test_rename_recording_via_detail_inline_edit() {
         let app = launchApp()
         tapSidebarCategory(app, "sidebar.folder.default")
@@ -82,22 +92,16 @@ final class OrganizationUITests: XCTestCase {
                       "Renamed recording did not appear in the list")
     }
 
-    /// A recording under the sidebar's "All recordings" has the same menu as
-    /// in the lists (#62). Its button shows while the pointer is on the row.
-    func test_sidebar_recording_has_a_menu() {
+    /// The row's buttons show while the pointer is on it (#62).
+    func test_a_recording_in_a_list_has_a_menu() {
         let app = launchApp()
-
-        // `--ui-test-seed-recording` pins the "All recordings" section
-        // open (see `MilaApp.init`), so the seeded recording is reachable as
-        // an inline sidebar sub-row without having to drive the disclosure
-        // triangle.
-        let subRow = app.descendants(matching: .any)
-            .matching(identifier: "sidebar.recording.Seed Recording")
+        tapSidebarCategory(app, "sidebar.folder.default")
+        let row = app.descendants(matching: .any)
+            .matching(identifier: "history.row.Seed Recording")
             .firstMatch
-        XCTAssertTrue(subRow.waitForExistence(timeout: 10),
-                      "Seeded recording sub-row not visible in the sidebar")
+        XCTAssertTrue(row.waitForExistence(timeout: 10), "Seeded recording not in the list")
 
-        subRow.hover()
+        row.hover()
         let more = app.descendants(matching: .any).matching(identifier: "row.more").firstMatch
         XCTAssertTrue(more.waitForExistence(timeout: 5), "No ⋯ on the row under the pointer")
         more.click()

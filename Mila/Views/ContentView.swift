@@ -393,7 +393,7 @@ struct ContentView: View {
     /// checked in: a folder or a category.
     private var isShowingRecordingList: Bool {
         switch selection ?? .home {
-        case .category, .defaultFolder, .folder:
+        case .category, .defaultFolder, .unfiled, .folder:
             return true
         case .home, .queue, .recording:
             return false
@@ -585,6 +585,8 @@ struct ContentView: View {
             HistoryListView(category: cat, searchText: $search, search: debouncedSearch, selection: $selection)
         case .defaultFolder:
             DefaultFolderListView(searchText: $search, search: debouncedSearch, selection: $selection)
+        case .unfiled:
+            UnfiledListView(searchText: $search, search: debouncedSearch, selection: $selection)
         case .folder(let name):
             FolderListView(folderName: name, searchText: $search, search: debouncedSearch, selection: $selection)
         case .recording(let id):
@@ -712,16 +714,12 @@ private struct Breadcrumb: View {
     @EnvironmentObject private var actions: QuickActionsController
     @State private var hovering = false
 
-    private var place: (name: String, selection: SidebarSelection) {
-        if recording.isTrashed { return ("Trash", .category(.recentlyDeleted)) }
-        if let folder = recording.folder { return (folder, .folder(folder)) }
-        return ("All recordings", .defaultFolder)
-    }
+    private var place: String { recording.isTrashed ? "Trash" : recording.folder ?? "No folder" }
 
     var body: some View {
         let width = room.breadcrumbWidth(isRecording: actions.isRecording)
         HStack(spacing: 6) {
-            Button(place.name) { open(place.selection) }
+            Button(place) { open(.place(of: recording)) }
                 .buttonStyle(.plain)
                 .foregroundStyle(hovering ? Theme.ink : Theme.muted)
                 .onHover { hovering = $0 }

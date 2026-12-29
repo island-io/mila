@@ -189,11 +189,21 @@ final class RecordingMultiSelectionTests: XCTestCase {
     /// trashing the open recording either way ends in the same list.
     func test_trashing_the_open_recording_returns_to_its_folder() {
         var rec = Recording(title: "A", source: .meeting, audioFileName: "A.m4a")
-        XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: ["Work"]), .defaultFolder)
+        XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: ["Work"]), .unfiled)
         rec.folder = "Work"
         XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: ["Work"]), .folder("Work"))
         XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: []), .defaultFolder,
                        "a folder deleted meanwhile falls back to All recordings")
+    }
+
+    /// The sidebar's highlighted row, and the way back above an open recording.
+    func test_a_recording_belongs_to_its_folder_or_to_no_folder() {
+        var rec = Recording(title: "A", source: .meeting, audioFileName: "A.m4a")
+        XCTAssertEqual(SidebarSelection.place(of: rec), .unfiled)
+        rec.folder = "Work"
+        XCTAssertEqual(SidebarSelection.place(of: rec), .folder("Work"))
+        rec.deletedAt = Date()
+        XCTAssertEqual(SidebarSelection.place(of: rec), .category(.recentlyDeleted))
     }
 
     func test_an_empty_permanent_delete_request_is_ignored() {

@@ -5,15 +5,12 @@ import AppKit
 /// delete in the trash. They show while the pointer is on the row. VoiceOver
 /// has them as the row's actions, since it has no pointer.
 ///
-/// Every list uses this, so they can't differ: the sidebar's rows once had no
-/// menu at all (#62). It also owns the sheets a row's menu opens, which
-/// outlive the pointer leaving the row.
+/// Every list uses this, so they can't differ (#62). It also owns the sheets a
+/// row's menu opens, which outlive the pointer leaving the row.
 struct RecordingRow<Label: View>: View {
     let recording: Recording
     @Binding var selection: SidebarSelection?
     var isSelected = false
-    /// In the sidebar: smaller buttons, and the list draws the background.
-    var isCompact = false
     /// The row's own content. It is told when the buttons show, to make room.
     @ViewBuilder let label: (_ showsButtons: Bool) -> Label
 
@@ -29,9 +26,9 @@ struct RecordingRow<Label: View>: View {
     /// There is no way back from this one, unlike moving to the trash.
     @State private var confirmsPermanentDelete = false
 
-    private var side: CGFloat { isCompact ? 22 : 30 }
-    private var gap: CGFloat { isCompact ? 0 : 2 }
-    private var edge: CGFloat { isCompact ? 0 : 10 }
+    private let side: CGFloat = 30
+    private let gap: CGFloat = 2
+    private let edge: CGFloat = 10
     private var isActive: Bool { isHovering || isMenuOpen }
 
     var body: some View {
@@ -56,7 +53,7 @@ struct RecordingRow<Label: View>: View {
                     .onTapGesture {}
             }
         }
-        .background(isCompact ? .clear : isSelected ? Theme.softFill : isActive ? Theme.hover : .clear)
+        .background(isSelected ? Theme.softFill : isActive ? Theme.hover : .clear)
         .contentShape(Rectangle())
         .onHover { isHovering = $0 }
         // Where the ⋯ is, before the trash. Not on the button itself, which is only there once
@@ -107,8 +104,8 @@ struct RecordingRow<Label: View>: View {
     }
 
     private func button(_ icon: MilaIcon, _ name: String, id: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { icon.view(size: (isCompact ? 14 : 17) + (icon == .more ? 3 : 0)) }
-            .buttonStyle(RowButtonStyle(side: side, ink: isCompact && isSelected ? .white : Theme.muted))
+        Button(action: action) { icon.view(size: icon == .more ? 20 : 17) }
+            .buttonStyle(RowButtonStyle(side: side))
             .help(name)
             .accessibilityLabel(name)
             .accessibilityIdentifier(id)
@@ -131,23 +128,21 @@ struct RecordingRow<Label: View>: View {
 
 private struct RowButtonStyle: ButtonStyle {
     let side: CGFloat
-    let ink: Color
 
     func makeBody(configuration: Configuration) -> some View {
-        Chrome(side: side, ink: ink, configuration: configuration)
+        Chrome(side: side, configuration: configuration)
     }
 
     private struct Chrome: View {
         let side: CGFloat
-        let ink: Color
         let configuration: Configuration
         @State private var isHovering = false
 
         var body: some View {
             configuration.label
-                .foregroundStyle(ink)
+                .foregroundStyle(Theme.muted)
                 .frame(width: side, height: side)
-                .background(ink.opacity(configuration.isPressed ? 0.24 : isHovering ? 0.14 : 0),
+                .background(Theme.muted.opacity(configuration.isPressed ? 0.24 : isHovering ? 0.14 : 0),
                             in: RoundedRectangle(cornerRadius: side / 3.6, style: .continuous))
                 .contentShape(Rectangle())
                 .onHover { isHovering = $0 }

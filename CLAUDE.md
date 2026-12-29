@@ -112,6 +112,7 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 
 - `FolderSorter` sorts old recordings when the user asks, `RecordingOrganizer` files new ones. Whatever moves recordings for the AI must tell `FiledHistory` (`add` or `moved`), or each move reads as a correction by the user and is taught to the AI.
 - The sorter saves its job (`folder-sort.json`: what is left, where everything was) BEFORE it moves anything, and moves only rows still in the folder they had at the start. Undo needs both.
+- "All recordings" is everything and never opens. What is in no folder is under "No folder", the last row, there only while something is in it or it is open (a `List` whose selected row goes away loses its page). A place for a recording comes from `SidebarSelection.place(of:)`.
 - A sort looks twice: what fit in no folder gets folders picked just for it, once. New fields of its saved job are optional, or a sort that is going on is lost with the update.
 - `Recording.meetingInvite` is what the calendar says about the meeting. Anyone can send an invitation, so prompts get it only through `MeetingInvite.facts()`. It is not in `StoredRecording` or a `.milashare` (allowlisted in both tests): it names people who may not have been there.
 

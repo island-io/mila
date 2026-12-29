@@ -95,6 +95,7 @@ enum MilaIcon: String {
     case importFile = "up"
     case chevronDown = "down"
     case sidebar = "side"
+    case noFolder = "nofolder"
     case again, undo, out, send
 
     func view(size: CGFloat = 17) -> some View {

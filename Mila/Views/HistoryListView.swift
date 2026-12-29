@@ -58,11 +58,32 @@ struct DefaultFolderListView: View {
     }
 }
 
+/// Detail view for the sidebar's "No folder".
+struct UnfiledListView: View {
+    @Binding var searchText: String
+    let search: String
+    @Binding var selection: SidebarSelection?
+
+    @EnvironmentObject private var store: RecordingStore
+
+    var body: some View {
+        RecordingListPage(title: "No folder",
+                          recordings: store.recordings(in: .transcriptions).filter { $0.folder == nil },
+                          isUnfiled: true,
+                          searchText: $searchText,
+                          search: search,
+                          selection: $selection)
+        .accessibilityIdentifier("folder.list.unfiled")
+    }
+}
+
 /// One page of recordings: its name, a search field and the list.
 private struct RecordingListPage: View {
     let title: String
     let recordings: [Recording]
     var inTrash = false
+    /// With the card that sorts them.
+    var isUnfiled = false
     /// What is in the field. `search` is the same text after a short pause,
     /// which is what filters (see `ContentView.debouncedSearch`).
     @Binding var searchText: String
@@ -89,10 +110,15 @@ private struct RecordingListPage: View {
                             EmptyTrashButton().buttonStyle(.milaNormal)
                         }
                     }
-                    SearchField(text: $searchText)
+                    if isUnfiled { UnfiledCard(recordings: recordings) }
+                    // The card says it when there are none.
+                    if !isUnfiled || !recordings.isEmpty { SearchField(text: $searchText) }
                 }
-                BucketedRecordingsView(recordings: recordings, search: search,
-                                       emptyText: emptyText, selection: $selection)
+                // Also when empty: it tells the bulk selection which rows are
+                // left, or Delete would reach the ones that were just filed.
+                BucketedRecordingsView(recordings: recordings,
+                                       search: isUnfiled && recordings.isEmpty ? "" : search,
+                                       emptyText: isUnfiled ? "" : emptyText, selection: $selection)
             }
             .padding(.horizontal, 28)
             .padding(.top, 6)

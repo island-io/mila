@@ -1,4 +1,5 @@
 import Combine
+import SwiftUI
 import XCTest
 @testable import Mila
 
@@ -95,6 +96,115 @@ final class FolderSorterTests: XCTestCase {
         let toast = try XCTUnwrap(toasts.toasts.last)
         XCTAssertNotNil(toast.undo)
         toasts.undo(toast)
+    }
+
+    // MARK: - "No folder"
+
+    private var card: UnfiledState {
+        let unfiled = store.recordings(in: .transcriptions).filter { $0.folder == nil }
+        return UnfiledState(recordings: unfiled, sorter: sorter, hasAI: llm.isConfigured)
+    }
+
+    func test_theCardUnderNoFolder_sorts_andSaysWhatIsLeft() async throws {
+        let design = add("Design review")
+        add("Dentist")
+        add("Broken", text: "", status: .failed)
+        XCTAssertEqual(card.action, .sort(2))
+        XCTAssertTrue(card.detail.hasSuffix(" 1 has no transcript to sort by."), card.detail)
+
+        var during: UnfiledState?
+        before = { [unowned self] _ in during = card; return nil }
+        await sort(.unfiled)
+        XCTAssertEqual(during?.action, .stop)
+        XCTAssertNotNil(during?.progress)
+
+        XCTAssertEqual(folder(design), "Design")
+        XCTAssertEqual(card.action, .sort(1))
+        XCTAssertTrue(card.detail.hasPrefix("Sorted 1 of 2 recordings into 1 folder. "), card.detail)
+    }
+
+    func test_theCardUnderNoFolder_offersNothingItCantDo() {
+        XCTAssertEqual(card.title, "Everything is in a folder")
+        XCTAssertNil(card.action)
+
+        let new = add("New", pending: PendingOrganizing(defaultTitle: "New", wantsName: true, wantsFolder: true))
+        XCTAssertEqual(card.title, "Waiting for a folder")
+        XCTAssertNil(card.action)
+
+        store.assign(row(new), toFolder: store.createFolder("Work"))
+        add("Broken", text: "", status: .failed)
+        XCTAssertEqual(card.title, "Choose a folder for this one yourself")
+        XCTAssertNil(card.action)
+
+        add("Design review")
+        llm.tool = .none
+        XCTAssertEqual(card.action, .connect)
+    }
+
+    func test_theCardUnderNoFolder_promisesAFolderOnlyToThoseThatGetOne() {
+        let soon = PendingOrganizing(defaultTitle: "New", wantsName: true, wantsFolder: true)
+        // Nothing happens to it until the user transcribes it again.
+        let failed = add("Failed", text: "", status: .failed, pending: soon)
+        XCTAssertEqual(card.title, "Choose a folder for this one yourself")
+
+        add("New", text: "", status: .running, pending: soon)
+        XCTAssertEqual(card.title, "Choose a folder for 1 of these yourself")
+
+        add("Design review")
+        XCTAssertTrue(card.detail.hasSuffix(" 1 has no transcript to sort by."), card.detail)
+
+        store.recordings.forEach { if $0.title != "New" { store.softDelete($0) } }
+        XCTAssertTrue(row(failed).isTrashed)
+        XCTAssertEqual(card.title, "Waiting for a folder")
+        // An old one that is transcribed again isn't filed by itself.
+        add("Old", text: "", status: .pending)
+        XCTAssertEqual(card.title, "Waiting for the transcript")
+        XCTAssertNil(card.action)
+    }
+
+    func test_theCardUnderNoFolder_showsAnOldResultOnlyForWhatWasLookedAt() async {
+        add("Dentist")
+        await sort(.unfiled)
+        XCTAssertEqual(card.title, "Sort these again?")
+        XCTAssertTrue(card.detail.hasPrefix("No folder clearly fits"), card.detail)
+
+        add("Design review")
+        XCTAssertEqual(card.title, "Sort these into folders?")
+        await sort(.unfiled)
+        XCTAssertEqual(card.title, "Sort these again?")
+        sorter = makeSorter()
+        XCTAssertEqual(card.title, "Sort these again?", "also after a relaunch")
+        add("Later")
+        XCTAssertEqual(card.title, "Sort these into folders?")
+        XCTAssertFalse(card.detail.contains("Sorted"), card.detail)
+    }
+
+    /// Delete would move the ones that were just filed to the trash.
+    func test_checkedRecordings_areNotCheckedAnyMore_onceAllAreFiled() async {
+        let recordings = [add("Design one"), add("Design two")]
+        let multi = RecordingMultiSelection()
+        let models = ModelManager(modelsDirectory: root.appendingPathComponent("Models"), defaults: defaults)
+        let service = TranscriptionService(
+            store: store, modelManager: models, diarizationSettings: DiarizationSettings(defaults: defaults),
+            remoteSettings: RemoteTranscriptionSettings(defaults: defaults), engine: StubWhisperEngine())
+        let page = UnfiledListView(searchText: .constant(""), search: "", selection: .constant(.unfiled))
+            .environmentObject(store).environmentObject(sorter).environmentObject(llm).environmentObject(toasts)
+            .environmentObject(multi).environmentObject(service)
+            .environmentObject(RecordingOrganizer(store: store, llm: llm, liveAI: LiveAISettings(defaults: defaults), toasts: toasts))
+            .environmentObject(SetupGuide(defaults: defaults, isNewUser: false, sorter: sorter, canUseTools: { true }))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 600), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: page)
+        defer { window.close() }
+        window.contentView?.layoutSubtreeIfNeeded()
+        await until { multi.visibleOrder.count == 2 }
+        multi.selectAllVisible()
+        XCTAssertEqual(multi.ids, Set(recordings))
+
+        store.assign(ids: Set(recordings), toFolder: store.createFolder("Design"))
+        await until { multi.visibleOrder.isEmpty }
+        XCTAssertTrue(multi.isEmpty)
     }
 
     // MARK: - What moves
@@ -399,6 +509,17 @@ final class FolderSorterTests: XCTestCase {
         sorter.start(.unfiled)
         XCTAssertTrue(sorter.isDoubleClick())
         XCTAssertFalse(sorter.isDoubleClick(at: Date().addingTimeInterval(5)))
+    }
+
+    /// And "Sort" where "Stop" was.
+    func test_the_second_click_of_a_double_click_on_stop_does_not_start_it_again() async throws {
+        add("Design talk")
+        sorter.wait(while: Just(true))
+        sorter.start(.unfiled)
+        try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval + 0.1))
+        XCTAssertFalse(sorter.isDoubleClick())
+        sorter.stop()
+        XCTAssertTrue(sorter.isDoubleClick())
     }
 
     func test_stop_before_anything_moved_says_nothing() async {

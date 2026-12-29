@@ -120,7 +120,7 @@ jobs:
               # this list to rot silently. Naming the whole directory cannot
               # rot. The identifiers these tests match on are spread across
               # SidebarView (sidebar.settings.link, sidebar.folder.default,
-              # sidebar.recording.*), RecordingDetailView
+              # sidebar.unfiled), RecordingDetailView
               # (detail.title.label), SettingsView (settings.section.* plus
               # most destination probes), StorageSettingsTab and
               # VoiceMemosSettingsTab (their probes) — all under Mila/Views.
