@@ -303,7 +303,10 @@ struct RecordingDetailView: View {
                 Button("Copy summary and action items") { copyOverview() }
                     .disabled(!hasOverviewToCopy)
                 if canRegenerateSummary {
-                    Button("Write the summary again") { summarizer.regenerate(recording) }
+                    Button(summarizer.isSummarizing(recording.id) ? "Writing the summary\u{2026}"
+                           : hasSummary ? "Write the summary again" : "Write the summary") {
+                        summarizer.regenerate(recording)
+                    }
                         .disabled(isTranscriptionBusy || summarizer.isSummarizing(recording.id))
                 }
                 Divider()
@@ -477,6 +480,9 @@ struct RecordingDetailView: View {
                     .onChange(of: titleFieldFocused) { _, focused in
                         if !focused { commitTitle() }
                     }
+                    // A click on something that takes no focus leaves the field
+                    // focused, so `titleFieldFocused` alone misses it.
+                    .background { ClickOutside(action: commitTitle) }
                     .accessibilityIdentifier("detail.title.field")
             } else {
                 Text(recording.title.directed(in: isTitleRTL))
@@ -485,6 +491,9 @@ struct RecordingDetailView: View {
                     .onTapGesture { beginTitleEdit() }
                     .help("Click to rename")
                     .accessibilityAddTraits([.isHeader, .isButton])
+                    .accessibilityLabel(Text(recording.title))
+                    // A tap gesture is not a press for VoiceOver.
+                    .accessibilityAction { beginTitleEdit() }
                     .accessibilityIdentifier("detail.title.label")
             }
         }
@@ -1435,11 +1444,11 @@ struct RecordingDetailView: View {
     /// Whether there's any AI overview content (summary or action items)
     /// to copy. Gates the header's "Copy summary + action items" button.
     private var hasOverviewToCopy: Bool {
-        let hasSummary = recording.summary?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .isEmpty == false
-        let hasItems = !(recording.actionItems ?? []).isEmpty
-        return hasSummary || hasItems
+        hasSummary || !(recording.actionItems ?? []).isEmpty
+    }
+
+    private var hasSummary: Bool {
+        recording.summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
     /// Copy the AI overview (summary + action items) as plain text: the

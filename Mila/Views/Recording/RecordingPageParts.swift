@@ -85,6 +85,34 @@ struct NoteCard<Actions: View>: View {
     }
 }
 
+/// Calls `action` for a click anywhere in the window but on the view it is
+/// behind. The click itself goes on to what was clicked.
+struct ClickOutside: NSViewRepresentable {
+    let action: () -> Void
+
+    func makeNSView(context: Context) -> Watcher { Watcher() }
+    func updateNSView(_ view: Watcher, context: Context) { view.action = action }
+
+    final class Watcher: NSView {
+        var action: () -> Void = {}
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = window == nil ? nil : NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                self?.clicked(event)
+                return event
+            }
+        }
+
+        func clicked(_ event: NSEvent) {
+            guard event.window === window, !bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+            action()
+        }
+    }
+}
+
 /// What a page says instead of content it doesn't have yet.
 struct PageMessage<Actions: View>: View {
     let title: String

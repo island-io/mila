@@ -734,7 +734,7 @@ final class SkipNamingSheetTests: XCTestCase {
             @EnvironmentObject var store: RecordingStore
             var body: some View {
                 RecordingDetailView(recording: store.recordings.first { $0.id == page.recording.id } ?? page.recording,
-                                    isEditingTitle: page.isEditingTitle, titleDraft: page.titleDraft,
+                                    clock: page.clock, reading: page.reading, isEditingTitle: page.isEditingTitle, titleDraft: page.titleDraft,
                                     titleBeforeEdit: page.titleBeforeEdit)
             }
         }
@@ -856,10 +856,12 @@ final class SkipNamingSheetTests: XCTestCase {
         try FileManager.default.moveItem(at: url, to: elsewhere)
         let page = try playerPage(speed: 1.5, showing: recording)
         try await waitFor { page.player.currentItem?.status == .failed }
-        try await page.press("Play")
-        try await waitFor { page.player.currentItem?.status == .failed }
+        try await waitFor { page.has("detail.playback.missing") }
+        XCTAssertFalse(page.isEnabled("Play"), "Play does nothing without the file")
 
         try FileManager.default.moveItem(at: elsewhere, to: url)
+        try await waitFor { page.isEnabled("Play") }
+        XCTAssertFalse(page.has("detail.playback.missing"))
         try await page.press("Play")
         try await waitFor { page.player.currentTime().seconds > 0.2 }
         XCTAssertEqual(page.playing.count, 1)
@@ -878,6 +880,134 @@ final class SkipNamingSheetTests: XCTestCase {
         XCTAssertEqual(page.player.currentTime().seconds, 30, accuracy: 8)
     }
 
+    // MARK: - The page of one recording
+
+    /// Playing drew the whole page 30 times a second, and every row read the
+    /// whole transcript again: a full core for a long recording.
+    func test_playing_draws_the_page_again_only_for_another_line() async throws {
+        llm.tool = .none    // opens on the transcript
+        let lines = (0..<40).map { TranscriptSegment(start: Double($0), end: Double($0) + 1, text: "Line \($0)", speaker: "SPEAKER_0\($0 % 2)") }
+        let recording = Recording(title: "Long", duration: 40, source: .microphone, audioFileName: "long.wav",
+                                  status: .completed, segments: lines, fullText: lines.map(\.text).joined(separator: " "))
+        try writeSilence(seconds: 1, to: store.audioURL(for: recording))
+        store.add(recording)
+        let (clock, reading) = (PlaybackClock(), TranscriptReading())
+        let main = MainWindow(controller: controller, store: store,
+                              content: detailPage(RecordingDetailView(recording: recording, clock: clock, reading: reading)))
+        main.window.setContentSize(NSSize(width: 800, height: 500))
+        func play(_ times: [Double]) async throws -> Int {
+            let before = reading.questions
+            for time in times {
+                clock.time = time
+                main.window.contentView?.layoutSubtreeIfNeeded()
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            for _ in 0..<5 {
+                try await Task.sleep(nanoseconds: 50_000_000)
+                main.window.contentView?.layoutSubtreeIfNeeded()
+            }
+            return reading.questions - before
+        }
+        _ = try await play([3.01])
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let onOneLine = try await play((1...30).map { 3.01 + Double($0) / 31 })
+        XCTAssertEqual(onOneLine, 0, "the page was drawn again while one line played")
+        let onAnotherLine = try await play([4.5])
+        XCTAssertGreaterThan(onAnotherLine, 0, "the line being played is not marked")
+        XCTAssertEqual(reading.readings, 1, "the transcript was read again")
+    }
+
+    /// The notes of the earlier transcript stay while a new one is made, and
+    /// nothing on them said so.
+    func test_the_notes_say_that_the_transcript_is_being_written_again() async throws {
+        setScreenReader(true)
+        defer { setScreenReader(false) }
+        let recording = try silentRecording(summary: "The team agreed to ship next week.")
+        let main = MainWindow(controller: controller, store: store,
+                              content: detailPage(RecordingDetailView(recording: recording)))
+        main.window.setContentSize(NSSize(width: 800, height: 500))
+        XCTAssertFalse(contains("recording.stopTranscribing", in: main))
+        await stub.setDefaultDelay(1)
+        await stub.setDefaultCanned([TranscriptSegment(start: 0, end: 1, text: "hello again")])
+        service.reprocess(recording.id, withAI: false)
+        try await waitFor { self.contains("recording.stopTranscribing", in: main) }
+        await service.waitForIdle()
+        try await waitFor { !self.contains("recording.stopTranscribing", in: main) }
+    }
+
+    /// A click on something that takes no focus left the title editor open.
+    func test_a_click_elsewhere_closes_the_title_editor_and_keeps_the_name() async throws {
+        let (older, main) = try olderRecordingPage(typed: "Typed name")
+        main.window.setContentSize(NSSize(width: 800, height: 500))
+        let field = try XCTUnwrap(main.textField)
+        let inside = field.convert(NSPoint(x: field.bounds.midX, y: field.bounds.midY), to: nil)
+        for (point, name) in [(inside, "Older"), (NSPoint(x: 400, y: 100), "Typed name")] {
+            let click = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: main.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            clickWatcher(in: main)?.clicked(click)
+            XCTAssertEqual(store.recordings.first { $0.id == older.id }?.title, name)
+        }
+        try await waitFor { main.textField == nil }
+    }
+
+    func test_voiceover_can_press_the_title() async throws {
+        setScreenReader(true)
+        defer { setScreenReader(false) }
+        let (_, main) = try olderRecordingPage(typed: nil)
+        main.window.setContentSize(NSSize(width: 800, height: 500))
+        var title: AnyObject?
+        try await waitFor {
+            title = self.element("detail.title.label", in: main)
+            return title != nil
+        }
+        XCTAssertEqual(title?.accessibilityPerformPress?(), true)
+        try await waitFor { main.textField != nil }
+    }
+
+    private func clickWatcher(in main: MainWindow) -> ClickOutside.Watcher? {
+        func find(_ view: NSView) -> ClickOutside.Watcher? {
+            view as? ClickOutside.Watcher ?? view.subviews.lazy.compactMap(find).first
+        }
+        return main.window.contentView.flatMap(find)
+    }
+
+    /// The name in a line is a link, which VoiceOver read as dimmed.
+    func test_voiceover_reads_a_line_with_its_speaker_as_one_text() async throws {
+        setScreenReader(true)
+        defer { setScreenReader(false) }
+        llm.tool = .none    // opens on the transcript
+        let recording = Recording(title: "Call", duration: 1, source: .microphone, audioFileName: "call.wav", status: .completed,
+                                  segments: [.init(start: 0, end: 1, text: "Hello there.", speaker: "SPEAKER_00")], fullText: "Hello there.")
+        try writeSilence(seconds: 1, to: store.audioURL(for: recording))
+        store.add(recording)
+        let main = MainWindow(controller: controller, store: store, content: detailPage(RecordingDetailView(recording: recording)))
+        main.window.setContentSize(NSSize(width: 800, height: 500))
+        main.window.contentView?.layoutSubtreeIfNeeded()
+        var texts: [String] = [], links = 0
+        func read(_ element: AnyObject) {
+            if let label = element.accessibilityLabel?() { texts.append(label) }
+            let value = Selector(("accessibilityValue"))
+            if element.responds?(to: value) == true, let text = element.perform(value)?.takeUnretainedValue() as? String { texts.append(text) }
+            if element.accessibilityRole?() == .link { links += 1 }
+            element.accessibilityChildren?()?.forEach { read($0 as AnyObject) }
+        }
+        read(try XCTUnwrap(main.window.contentView))
+        XCTAssertTrue(texts.contains("דובר א׳: Hello there."), "\(texts)")
+        XCTAssertEqual(links, 0)
+    }
+
+    private func contains(_ identifier: String, in main: MainWindow) -> Bool { element(identifier, in: main) != nil }
+
+    private func element(_ identifier: String, in main: MainWindow) -> AnyObject? {
+        func find(_ element: AnyObject) -> AnyObject? {
+            if element.accessibilityIdentifier?() == identifier { return element }
+            return element.accessibilityChildren?()?.lazy.compactMap { find($0 as AnyObject) }.first
+        }
+        main.window.contentView?.layoutSubtreeIfNeeded()
+        return main.window.contentView.flatMap(find)
+    }
+
     private func playerPage(speed: Double, showing recording: Recording? = nil) throws -> PlayerPage {
         let defaults = isolatedDefaults()
         defaults.set(speed, forKey: "detail.playback.speed")
@@ -887,9 +1017,10 @@ final class SkipNamingSheetTests: XCTestCase {
         }
     }
 
-    private func silentRecording() throws -> Recording {
-        let recording = Recording(title: "Silence", duration: 60, source: .microphone,
+    private func silentRecording(summary: String? = nil) throws -> Recording {
+        var recording = Recording(title: "Silence", duration: 60, source: .microphone,
                                   audioFileName: "silence-\(UUID()).wav", status: .completed, fullText: "hello")
+        recording.summary = summary
         try writeSilence(seconds: 60, to: store.audioURL(for: recording))
         store.add(recording)
         return recording
@@ -1186,6 +1317,20 @@ private final class PlayerPage {
             return button != nil
         }
         _ = button?.accessibilityPerformPress?()
+    }
+
+    func isEnabled(_ label: String) -> Bool {
+        setScreenReader(true)
+        return button(label, in: main.window.contentView!)?.isAccessibilityEnabled?() == true
+    }
+
+    func has(_ identifier: String) -> Bool {
+        setScreenReader(true)
+        func find(_ element: AnyObject) -> Bool {
+            element.accessibilityIdentifier?() == identifier
+                || element.accessibilityChildren?()?.contains { find($0 as AnyObject) } ?? false
+        }
+        return find(main.window.contentView!)
     }
 
     private func button(_ label: String, in element: AnyObject) -> AnyObject? {
