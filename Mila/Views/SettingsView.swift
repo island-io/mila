@@ -123,6 +123,9 @@ struct SettingsView: View {
                minHeight: Self.minWindowHeight,
                maxHeight: .infinity)
         .ignoresSafeArea()
+        // The system draws one over the page's heading whenever another app
+        // is in front.
+        .toolbarBackground(.hidden, for: .windowToolbar)
         .background(SettingsWindowSetup(title: selectedTab.title).frame(width: 0, height: 0))
         .onChange(of: SettingsNavigation.shared.pendingTab, initial: true) { _, tab in
             guard let tab else { return }
