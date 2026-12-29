@@ -144,6 +144,12 @@ final class ToolConnections: ObservableObject {
         }
     }
 
+    /// Something went out through it, so what was wrong with it is over.
+    func worked(_ service: ToolService) {
+        guard canForget(service), let connection = connections[service] else { return }
+        states[service] = .connected(connection.server)
+    }
+
     /// The servers "Something else" could use.
     func loadOtherServers() async {
         otherServersProblem = nil

@@ -496,11 +496,12 @@ final class AfterMeetingRunnerTests: XCTestCase {
         XCTAssertEqual(again.enabledKinds(connections), [])
     }
 
-    /// What the plan says. "!" is before what won't happen.
+    /// What the plan says. "!" is before what won't happen, "?" before what
+    /// Mila tries without being sure.
     private var plan: [String] {
         AfterMeetingPlan.lines(settings, connections, CalendarEvents(connections: connections, now: { [unowned self] in clock }),
                                assistant: "Claude")
-            .map { ($0.happens ? "" : "! ") + $0.text }
+            .map { ($0.chance == .sure ? "" : $0.chance == .maybe ? "? " : "! ") + $0.text }
     }
 
     func test_plan_says_what_happens() {
@@ -528,18 +529,23 @@ final class AfterMeetingRunnerTests: XCTestCase {
         settings.gmailOn = true
         settings.emailsEveryone = true
         connections.report(AssistantError.noServer, for: .calendar)
-        XCTAssertEqual(plan, ["! Nobody gets an email: without your calendar Mila can't see who was invited. "
-                              + "Connect it, or choose “Only me”."])
+        XCTAssertEqual(plan, ["? Everyone invited gets the summary by email once your calendar works again. "
+                              + "Connect it again, or choose “Only me”."], "it works again after a relaunch")
         settings.emailsEveryone = false
         XCTAssertEqual(plan, ["You get the summary and action items by email."], "its address is still known")
         connections.disconnect(.calendar)
+        settings.emailsEveryone = true
+        XCTAssertEqual(plan, ["! Nobody gets an email: without your calendar Mila can't see who was invited. "
+                              + "Connect it, or choose “Only me”."])
+        settings.emailsEveryone = false
         XCTAssertEqual(plan, ["! You don't get an email until Mila has your address."])
         settings.myAddress = "dana@example.com"
         XCTAssertEqual(plan, ["You get the summary and action items by email."])
 
         settings.slackOn = true
         connections.report(AssistantError.needsSignIn, for: .slack)
-        XCTAssertEqual(plan, ["! Slack isn't connected right now, so nothing is sent there. Connect it again.",
+        XCTAssertEqual(plan, ["? You get a Slack message with the summary and action items. "
+                              + "Slack didn't work last time, but Mila tries again after each meeting.",
                               "You get the summary and action items by email."])
 
         settings.slackOn = false
@@ -550,7 +556,26 @@ final class AfterMeetingRunnerTests: XCTestCase {
         XCTAssertEqual(plan, ["! Claude can't do your own step until you choose what it may use."])
         settings.customTools = ["mcp__gone__add"]
         await connections.loadOtherServers()
-        XCTAssertEqual(plan, ["! Claude can't do your own step: what you chose for it isn't connected right now."])
+        XCTAssertEqual(plan, ["? Claude can't do your own step: what you chose for it isn't connected right now. "
+                              + "Mila looks again after each meeting."])
+    }
+
+    /// The page said that nothing is sent, and at the next meeting the guests
+    /// got the summary.
+    func test_plan_never_promises_less_than_the_next_meeting_does() async {
+        settings.gmailOn = true
+        settings.emailsEveryone = true
+        claude.known.removeAll { $0.name == ToolServer.gmail.name }
+        let failed = record()
+        await runner.run(failed)
+        XCTAssertEqual(item(failed, .gmail)?.state, .failed)
+        XCTAssertFalse(connections.isConnected(.gmail))
+        XCTAssertEqual(plan, ["? Everyone invited gets the summary by email, you included. "
+                              + "Gmail didn't work last time, but Mila tries again after each meeting."])
+        claude.known.append(.gmail)
+        await runner.run(record())
+        XCTAssertEqual(claude.received(Fixture.mailSend).first?["to"] as? [String], ["dana@example.com", "yossi@example.com"])
+        XCTAssertEqual(plan, ["Everyone invited gets the summary by email, you included."], "it worked, so it is connected")
     }
 }
 

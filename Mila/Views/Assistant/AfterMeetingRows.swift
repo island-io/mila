@@ -38,7 +38,9 @@ struct AfterMeetingRows: View {
     /// Lines up with the titles, next to the icons.
     private static let indent: CGFloat = 46
 
-    private var showsMail: Bool { settings.gmailOn && connections.isConnected(.gmail) }
+    /// Also when the last try failed: the next one still goes to whoever is
+    /// chosen here.
+    private var showsMail: Bool { settings.enabledKinds(connections).contains(.gmail) }
 
     private func control(_ service: ToolService, _ isOn: Binding<Bool>) -> some View {
         HStack(spacing: 14) {
@@ -150,7 +152,8 @@ private struct CustomToolPicker: View {
 }
 
 /// Says exactly what will happen after each meeting, and why something that
-/// is turned on won't.
+/// is turned on won't. Never less than what can happen: a person who reads
+/// that nothing is sent must be able to rely on it.
 struct AfterMeetingPlan: View {
     @EnvironmentObject private var llm: LLMSettings
     @EnvironmentObject private var connections: ToolConnections
@@ -167,7 +170,7 @@ struct AfterMeetingPlan: View {
                 ForEach([Line(text: "Mila saves the summary in the app.")] + lines, id: \.self) { line in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Group {
-                            if line.happens {
+                            if line.chance == .sure {
                                 Text(verbatim: "•")
                             } else {
                                 Image(systemName: "exclamationmark.triangle.fill")
@@ -183,7 +186,7 @@ struct AfterMeetingPlan: View {
                     .foregroundStyle(Theme.ink)
                 }
             }
-            if !lines.contains(where: \.happens) { SettingsNote("Nothing is sent anywhere.") }
+            if lines.allSatisfy({ $0.chance == .none }) { SettingsNote("Nothing is sent anywhere.") }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)
@@ -195,48 +198,60 @@ struct AfterMeetingPlan: View {
     }
 
     struct Line: Hashable {
+        enum Chance {
+            case sure
+            /// It didn't work last time or can't right now. Mila tries anyway.
+            case maybe
+            /// It is turned on, and the text says why it won't happen.
+            case none
+        }
+
         let text: String
-        /// False: it is turned on, and the text says why it won't happen.
-        var happens = true
+        var chance = Chance.sure
     }
 
     static func lines(_ settings: AfterMeetingSettings, _ connections: ToolConnections, _ calendar: CalendarEvents,
                       assistant: String) -> [Line] {
         let kinds = settings.enabledKinds(connections)
-        func lost(_ service: ToolService) -> Line? {
-            connections.isConnected(service) ? nil
-                : Line(text: "\(service.title) isn't connected right now, so nothing is sent there. Connect it again.", happens: false)
+        // One failed try doesn't stop the next: `AfterMeetingRunner` uses every
+        // connection Mila remembers.
+        func sent(_ text: String, with service: ToolService) -> Line {
+            guard connections.canForget(service) else { return Line(text: text) }
+            return Line(text: "\(text) \(service.title) didn't work last time, but Mila tries again after each meeting.", chance: .maybe)
         }
         var lines: [Line] = []
-        let slack = lost(.slack)
         if kinds.contains(.slack) {
-            lines.append(slack ?? Line(text: "You get a Slack message with the summary and action items."))
+            lines.append(sent("You get a Slack message with the summary and action items.", with: .slack))
         }
         if kinds.contains(.gmail) {
-            if let gmail = lost(.gmail) {
-                lines.append(gmail)
-            } else if settings.emailsEveryone {
-                lines.append(connections.isConnected(.calendar)
-                    ? Line(text: "Everyone invited gets the summary by email, you included.")
-                    : Line(text: "Nobody gets an email: without your calendar Mila can't see who was invited. "
-                           + "Connect it, or choose “Only me”.", happens: false))
+            if settings.emailsEveryone {
+                if connections.isConnected(.calendar) {
+                    lines.append(sent("Everyone invited gets the summary by email, you included.", with: .gmail))
+                } else if connections.connections[.calendar] != nil {
+                    // It can work again by itself, at the latest after a relaunch.
+                    lines.append(Line(text: "Everyone invited gets the summary by email once your calendar works again. "
+                                      + "Connect it again, or choose “Only me”.", chance: .maybe))
+                } else {
+                    lines.append(Line(text: "Nobody gets an email: without your calendar Mila can't see who was invited. "
+                                      + "Connect it, or choose “Only me”.", chance: .none))
+                }
             } else if settings.ownAddress(connections, calendar) == nil {
-                lines.append(Line(text: "You don't get an email until Mila has your address.", happens: false))
+                lines.append(Line(text: "You don't get an email until Mila has your address.", chance: .none))
             } else {
-                lines.append(Line(text: kinds.contains(.slack) && slack == nil
-                    ? "You get the same summary by email." : "You get the summary and action items by email."))
+                lines.append(sent(kinds.contains(.slack) && !connections.canForget(.slack)
+                    ? "You get the same summary by email." : "You get the summary and action items by email.", with: .gmail))
             }
         }
         if settings.customOn {
             // What it can reach isn't known before it was asked.
             let reachable = connections.otherServers.map { Set($0.flatMap(\.tools)) } ?? settings.customTools
             if settings.customInstruction == nil {
-                lines.append(Line(text: "\(assistant) does your own step once you write what it should do.", happens: false))
+                lines.append(Line(text: "\(assistant) does your own step once you write what it should do.", chance: .none))
             } else if settings.customTools.isEmpty {
-                lines.append(Line(text: "\(assistant) can't do your own step until you choose what it may use.", happens: false))
+                lines.append(Line(text: "\(assistant) can't do your own step until you choose what it may use.", chance: .none))
             } else if settings.customTools.isDisjoint(with: reachable) {
-                lines.append(Line(text: "\(assistant) can't do your own step: what you chose for it isn't connected right now.",
-                                  happens: false))
+                lines.append(Line(text: "\(assistant) can't do your own step: what you chose for it isn't connected right now. "
+                                  + "Mila looks again after each meeting.", chance: .maybe))
             } else {
                 lines.append(Line(text: "\(assistant) does this: \(settings.customInstruction ?? "")"))
             }

@@ -219,6 +219,7 @@ final class AfterMeetingRunner: ObservableObject {
             saved = change(kind, of: recordingID, to: nothingStarted, nothingStarted == .waiting ? nil : problem(failure, kind))
         } else if plan.isConfirmed(by: ToolGate.receipts(in: folder), finished: finished) {
             saved = change(kind, of: recordingID, to: .sent, plan.doneText)
+            if let service = Self.service(kind) { connections.worked(service) }
             onSent?(kind == .custom ? "Your own step is done" : plan.doneText)
         } else {
             saved = change(kind, of: recordingID, to: .maybe, Self.maybeText(kind))
@@ -388,8 +389,16 @@ final class AfterMeetingRunner: ObservableObject {
         return store.setAfterMeeting(items, recordingID: recordingID)
     }
 
+    private static func service(_ kind: AfterMeetingItem.Kind) -> ToolService? {
+        switch kind {
+        case .slack: return .slack
+        case .gmail: return .gmail
+        case .custom: return nil
+        }
+    }
+
     private func problem(_ error: Error?, _ kind: AfterMeetingItem.Kind) -> String {
-        let service: ToolService? = kind == .slack ? .slack : kind == .gmail ? .gmail : nil
+        let service = Self.service(kind)
         if let error, let service { connections.report(error, for: service) }
         let what = service?.title ?? "Your own step"
         switch error as? AssistantError {
