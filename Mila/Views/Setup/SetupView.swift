@@ -74,7 +74,7 @@ struct SetupView: View {
         case .folders:
             if sorter.offer != nil { return "Sort your recordings into folders?" }
             if sorter.isActive { return "Sorting your recordings" }
-            return sorter.outcome == nil ? "Nothing was moved" : "Sorting is done"
+            return sorter.outcome == nil ? "Your recordings are where they were" : "Sorting is done"
         case .ready: return "You're ready"
         }
     }

@@ -163,6 +163,8 @@ struct ContentView: View {
     private var setupOrNavigation: some View {
         if let step = setupStep {
             SetupView(step: step)
+                // Like the pages: no line when another app is in front.
+                .toolbarBackground(.hidden, for: .windowToolbar)
                 .withoutToolbarTitle()
         } else {
             recordingNavigation
