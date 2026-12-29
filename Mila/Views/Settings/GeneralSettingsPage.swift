@@ -1,7 +1,8 @@
 import SwiftUI
 import Carbon.HIToolbox
 
-/// Settings → General: dictation shortcuts, updates, and other apps' access.
+/// Settings → General: dictation shortcuts, sorting into folders, updates, and
+/// other apps' access.
 struct GeneralSettingsPage: View {
     @EnvironmentObject private var updater: UpdaterViewModel
     @AppStorage(UpdaterViewModel.betaChannelDefaultsKey) private var betaChannel = false
@@ -9,6 +10,7 @@ struct GeneralSettingsPage: View {
     var body: some View {
         SettingsPage(title: SettingsTab.general.title) {
             DictationShortcutRows()
+            SortFoldersRow()
             // Sparkle keeps this choice itself, so Mila stores no copy of it.
             SettingsSwitchRow(title: "Update automatically",
                               detail: "You have version \(version).",

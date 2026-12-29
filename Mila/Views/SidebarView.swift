@@ -188,6 +188,10 @@ struct SidebarView: View {
                 .padding(.bottom, 10)
         }
         .floatingSidebar()
+        // Sorting, or an Undo, removed the folder on screen.
+        .onChange(of: store.folders) { _, folders in
+            if case .folder(let name) = selection, !folders.contains(name) { selection = .defaultFolder }
+        }
         .sheet(isPresented: $showingNewFolderSheet) {
             FolderNameSheet(
                 title: "New Folder",

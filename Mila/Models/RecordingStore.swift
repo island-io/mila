@@ -1846,6 +1846,28 @@ final class RecordingStore: ObservableObject {
         return count
     }
 
+    /// Moves many recordings, each to its own folder, with one publish and one
+    /// write. New folders are made, and those in `emptied` that no recording
+    /// is in afterwards are removed. For `FolderSorter` and its Undo, which
+    /// give exact names.
+    func refile(_ moves: [(id: UUID, folder: String?)], removing emptied: Set<String> = []) {
+        let target = Dictionary(moves.map { ($0.id, $0.folder) }, uniquingKeysWith: { $1 })
+        var updated = recordings
+        for idx in updated.indices {
+            if let folder = target[updated[idx].id] { updated[idx].folder = folder }
+        }
+        let used = Set(updated.compactMap(\.folder))
+        let names = used.union(folders).subtracting(emptied.subtracting(used))
+        if !moves.isEmpty { recordings = updated }
+        guard names != Set(folders) else {
+            if !moves.isEmpty { persist() }
+            return
+        }
+        folders = names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        persistFolders()
+        persistNow()  // same turn as folders.json, as in `assign(_:toFolder:)`
+    }
+
     /// Persist (or clear) the `.txt` sidecar for a recording. Empty text
     /// removes the file so we never leave a stale transcript around after a
     /// re-transcription that came up silent.

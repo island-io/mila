@@ -344,6 +344,7 @@ struct MilaApp: App {
     @StateObject private var toasts: ToastCenter
     @StateObject private var setup: SetupGuide
     @StateObject private var organizer: RecordingOrganizer
+    @StateObject private var folderSorter: FolderSorter
     @StateObject private var diarizationSettings: DiarizationSettings
     @StateObject private var remoteTranscriptionSettings: RemoteTranscriptionSettings
     @StateObject private var speechChunkingSettings: SpeechChunkingSettings
@@ -627,6 +628,8 @@ struct MilaApp: App {
         organizer.writeSummary = { [weak summarizer] in summarizer?.regenerate($0) }
         organizer.findInvite = { [weak calendarEvents] in await calendarEvents?.invite(for: $0) }
         summarizer.cachedInvite = { [weak calendarEvents] in calendarEvents?.cachedInvite(for: $0) }
+        let folderSorter = FolderSorter(store: store, llm: llm, liveAI: liveAI, toasts: toasts)
+        folderSorter.wait(while: actions.$activeJob.map(\.isRecording))
         coordinator.onSaved = { [weak organizer, weak afterMeetingRunner] id in
             afterMeetingRunner?.userSaved(id)
             organizer?.userSaved()
@@ -1013,6 +1016,7 @@ struct MilaApp: App {
         _toasts = StateObject(wrappedValue: toasts)
         _setup = StateObject(wrappedValue: setup)
         _organizer = StateObject(wrappedValue: organizer)
+        _folderSorter = StateObject(wrappedValue: folderSorter)
         _meetingDetectionSettings = StateObject(wrappedValue: meetingSettings)
         _meetingDetector = StateObject(wrappedValue: detector)
         _meetingPrompt = StateObject(wrappedValue: promptCoordinator)
@@ -1119,6 +1123,7 @@ struct MilaApp: App {
                 .of("toasts", toasts),
                 .of("setup", setup),
                 .of("organizer", organizer),
+                .of("folderSorter", folderSorter),
                 .of("visuals", visuals),
                 .of("meetingDetectionSettings", meetingSettings),
                 .of("meetingDetector", detector),
@@ -1176,6 +1181,7 @@ struct MilaApp: App {
                 .environmentObject(toasts)
                 .environmentObject(setup)
                 .environmentObject(organizer)
+                .environmentObject(folderSorter)
                 .environmentObject(diarizationSettings)
                 .environmentObject(remoteTranscriptionSettings)
                 .environmentObject(speechChunkingSettings)
@@ -1216,6 +1222,7 @@ struct MilaApp: App {
                 .task {
                     recordingSummarizer.backfillIfNeeded()
                     organizer.resume()
+                    folderSorter.resume()
                     await afterMeetingRunner.resume()
                 }
                 .task { await calendarEvents.refreshIfNeeded() }
@@ -1363,6 +1370,7 @@ struct MilaApp: App {
                 .environmentObject(inputLevelMonitor)
                 .environmentObject(inputLevelMonitor.meter)
                 .environmentObject(actions)
+                .environmentObject(folderSorter)
                 .environmentObject(llmSettings)
                 .environmentObject(diarizationSettings)
                 .environmentObject(remoteTranscriptionSettings)

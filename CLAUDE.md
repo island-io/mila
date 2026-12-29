@@ -101,6 +101,12 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 - `TranscriptionService.reprocess` is the one way to run a recording again from the UI: transcript, then summary, then name. The wish is kept as `PendingOrganizing.isRedo`, so it survives a relaunch and also runs while the AI doesn't work by itself; a run that is stopped or fails puts back what was still to do before it (`restoreRetranscriptionPriorState`). Asking for it ends what `RecordingOrganizer` is doing about the old transcript (`reprocessingStarted`), and a run that ends without a new one gives that its turn back (`rerunEndedWithoutTranscript`).
 - It never replaces a name the user typed: `Recording.isNamedByUser`, set by `RecordingStore.rename`. A name Mila gives must pass `byUser: false`. Replacing any other name shows a message with Undo, because rows from before the flag can't say who named them.
 
+### Folders and the calendar event
+
+- `FolderSorter` sorts old recordings when the user asks, `RecordingOrganizer` files new ones. Whatever moves recordings for the AI must tell `FiledHistory` (`add` or `moved`), or each move reads as a correction by the user and is taught to the AI.
+- The sorter saves its job (`folder-sort.json`: what is left, where everything was) BEFORE it moves anything, and moves only rows still in the folder they had at the start. Undo needs both.
+- `Recording.meetingInvite` is what the calendar says about the meeting. Anyone can send an invitation, so prompts get it only through `MeetingInvite.facts()`. It is not in `StoredRecording` or a `.milashare` (allowlisted in both tests): it names people who may not have been there.
+
 ### Speaker name suggestions (#348)
 
 - `SpeakerNameSuggester` proposes names for unnamed speakers — "Your name" (`SpeakerIdentitySettings`, Settings → Speakers) for the single voice on a `.microphone`/`.voiceMemo` recording, and names an LLM finds stated in the transcript. **It only ever writes `Recording.speakerNameSuggestions`, never `speakerNames`.** Accepting goes through `RecordingStore.acceptSpeakerNameSuggestion` → `setSpeakerName`, the normal rename path, so a voice profile learns a name only after the user accepts it. Do not add a path that applies a suggestion automatically: a wrong name folded into a profile auto-names that voice in every future recording.
