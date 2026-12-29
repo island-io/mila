@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Mila
 
@@ -100,6 +101,37 @@ final class SpeakerDirectoryTests: XCTestCase {
         XCTAssertEqual(voiceNamed("dan", in: candidates), candidates[1].id)
         XCTAssertNil(voiceNamed("da", in: candidates))
         XCTAssertNil(voiceNamed("", in: candidates))
+    }
+
+    /// The arrow keys went to rows below the ones on screen.
+    func test_the_import_list_follows_the_arrow_keys() async throws {
+        let candidates = (0..<30).map {
+            SpeakerProfileImportPlan.Candidate(profile: VoiceProfile(id: UUID(), name: "Voice \($0)", embedding: [1, 0], sampleCount: 1, createdAt: Date(), lastSeenAt: Date()), similarity: 0.9, nameMatches: false)
+        }
+        let row = SpeakerProfileImportPlan.Row(
+            incoming: SharedSpeakerProfile(name: "Dana", embedding: [1, 0], sampleCount: 1, embeddingModel: "m"), rawIDs: [],
+            candidates: candidates, suggested: .skip, suggestionReason: "", suggestionWarns: false, suggestedNewName: "Dana",
+            blocker: nil, alreadyImported: false, target: .skip)
+        let host = NSHostingView(rootView: SharedSpeakerTargetPicker(row: .constant(row)))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        func find<V: NSView>(_ type: V.Type, in view: NSView) -> V? {
+            view as? V ?? view.subviews.lazy.compactMap { find(type, in: $0) }.first
+        }
+        let list = try XCTUnwrap(find(NSScrollView.self, in: host))
+        let top = list.documentVisibleRect.minY
+        XCTAssertTrue(window.makeFirstResponder(try XCTUnwrap(find(NSTextField.self, in: host))))
+        for _ in 0..<20 {
+            let key = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [.numericPad, .function], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: "\u{F701}", charactersIgnoringModifiers: "\u{F701}", isARepeat: false, keyCode: 125))
+            window.sendEvent(key)
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertGreaterThan(list.documentVisibleRect.minY, top + 200)
     }
 
     func test_names_persist_across_instances() {

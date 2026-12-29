@@ -157,10 +157,6 @@ private struct SharedSpeakerImportRow: View {
     }
 }
 
-/// Popover for choosing what happens to one shared voice profile:
-/// type-to-filter over every local profile (best voice match first, with
-/// its percentage), plus "add as new" and "skip". Mirrors
-/// `SpeakerNamePicker`, so the two pickers feel like one control.
 /// Which voice Return merges into: only one whose name was typed in full, or
 /// the one the arrow keys went to. The best match is first in the list, but a
 /// merge into the wrong voice can't be taken apart again.
@@ -168,7 +164,11 @@ func voiceNamed(_ query: String, in candidates: [SpeakerProfileImportPlan.Candid
     candidates.first { !query.isEmpty && $0.profile.name.isSameName(as: query) }?.id
 }
 
-private struct SharedSpeakerTargetPicker: View {
+/// Popover for choosing what happens to one shared voice profile:
+/// type-to-filter over every local profile (best voice match first, with
+/// its percentage), plus "add as new" and "skip". Mirrors
+/// `SpeakerNamePicker`, so the two pickers feel like one control.
+struct SharedSpeakerTargetPicker: View {
     @Binding var row: SpeakerProfileImportPlan.Row
 
     @Environment(\.dismiss) private var dismiss
@@ -197,30 +197,33 @@ private struct SharedSpeakerTargetPicker: View {
                 }
                 .padding(12)
                 .accessibilityIdentifier("share.import.voiceProfiles.search")
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(filtered) { candidate in
-                        PopoverRow(isChosen: row.target == .merge(into: candidate.id),
-                                   isHighlighted: candidate.id == highlighted) {
-                            choose(.merge(into: candidate.id))
-                        } label: {
-                            Text(candidate.profile.name).truncationMode(.middle)
-                            Spacer(minLength: 4)
-                            Text("\(candidate.percent)%")
-                                .font(Theme.small.monospacedDigit())
-                                .foregroundStyle(candidate.nameMatches ? Theme.ink : Theme.muted)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(filtered) { candidate in
+                            PopoverRow(isChosen: row.target == .merge(into: candidate.id),
+                                       isHighlighted: candidate.id == highlighted) {
+                                choose(.merge(into: candidate.id))
+                            } label: {
+                                Text(candidate.profile.name).truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                Text("\(candidate.percent)%")
+                                    .font(Theme.small.monospacedDigit())
+                                    .foregroundStyle(candidate.nameMatches ? Theme.ink : Theme.muted)
+                            }
+                        }
+                        if filtered.isEmpty {
+                            SettingsNote(row.candidates.isEmpty
+                                         ? "You have no voice profiles yet."
+                                         : "No profile matches “\(query.trimmingCharacters(in: .whitespacesAndNewlines))”.")
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
                         }
                     }
-                    if filtered.isEmpty {
-                        SettingsNote(row.candidates.isEmpty
-                                     ? "You have no voice profiles yet."
-                                     : "No profile matches “\(query.trimmingCharacters(in: .whitespacesAndNewlines))”.")
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                    }
                 }
+                .frame(maxHeight: 220)
+                .onChange(of: highlighted) { _, id in if let id { scroll.scrollTo(id) } }
             }
-            .frame(maxHeight: 220)
             Theme.line.frame(height: 1).padding(.vertical, 6)
             PopoverRow(isChosen: row.target == .addAsNew(name: row.suggestedNewName)) {
                 choose(.addAsNew(name: row.suggestedNewName))
