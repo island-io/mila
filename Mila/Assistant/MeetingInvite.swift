@@ -7,7 +7,8 @@ import Foundation
 /// Anyone who can send an invitation writes this text, so every field is one
 /// short line and the AI is told it is data.
 struct MeetingInvite: Codable, Hashable {
-    /// Empty when the event has none.
+    /// Empty when the event has none, or is only called "Meeting": that names
+    /// nothing either, and the AI finds a better one.
     var title: String
     var start: Date
     var end: Date

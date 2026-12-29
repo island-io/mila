@@ -596,6 +596,21 @@ final class RecordingOrganizerTests: XCTestCase {
         }
     }
 
+    /// The recording still has its temporary name: that comes first.
+    func test_a_folder_name_that_could_not_be_translated_does_not_hold_up_the_name() async {
+        respond = { [unowned self] in
+            if calls.count == 1 { return #"{"name": "", "new_folder": "עיצוב"}"# }
+            if calls.count == 2 { throw Offline() }
+            return #"{"name": "Launch plan", "new_folder": "Design"}"#
+        }
+        let id = add()
+        await organize(id)
+        XCTAssertEqual(row(id).title, "Launch plan")
+        XCTAssertEqual(row(id).folder, "Design")
+        XCTAssertNil(row(id).pendingOrganizing)
+        XCTAssertEqual(calls.count, 3)
+    }
+
     func test_a_folder_the_user_named_in_another_language_is_used_as_it_is() async {
         store.createFolder("עיצוב")
         for answered in [("עיצוב", ""), ("", "עיצוב")] {

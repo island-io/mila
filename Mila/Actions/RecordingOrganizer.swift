@@ -428,7 +428,10 @@ final class RecordingOrganizer: ObservableObject {
             // Without clearing `wantsFolder`: asked again below.
             guard needsFolder(), !missedAFolder(answer) else { return }
             var answer = answer
-            answer.newFolder = try await inEnglish(answer)
+            do { answer.newFolder = try await inEnglish(answer) } catch where needsName() && !LLMSettings.isUsageLimit(error) {
+                // The name matters more. The call for it asks for the folder too.
+                return
+            }
             // In Recently Deleted by now: it still wants one after Undo.
             guard !isOver(), live(id) != nil else { return }
             if needsFolder() { file(id, answer) }
