@@ -542,7 +542,19 @@ final class RecordingOrganizerTests: XCTestCase {
             XCTAssertEqual(row(id).folder, folder, said)
         }
         XCTAssertEqual(store.folders, ["1:1", "Customers"], "no second folder for the same thing")
-        XCTAssertEqual(toasts.toasts.first?.text, "Filed in Customers")
+    }
+
+    /// Several can be on their way, and the message comes minutes later.
+    func test_the_message_says_which_recording_was_filed() async {
+        store.createFolder("Customers")
+        answer(name: "A call", folder: "Customers")
+        await organize(add())
+        XCTAssertEqual(toasts.toasts.last?.text, "Filed in Customers", "there is only one")
+        await organize(add())
+        XCTAssertEqual(toasts.toasts.last?.text, "Filed \u{201C}A call\u{201D} in Customers")
+        answer(name: "", folder: "Customers")
+        await organize(add("Weekly planning with the whole product team", wantsName: false))
+        XCTAssertEqual(toasts.toasts.last?.text, "Filed \u{201C}Weekly planning with the whole…\u{201D} in Customers")
     }
 
     /// The calendar has nothing better than "Meeting" for these.
@@ -671,7 +683,7 @@ final class RecordingOrganizerTests: XCTestCase {
             XCTAssertEqual(row(id).folder, "Design")
             XCTAssertEqual(store.folders, ["Design"])
             let toast = try XCTUnwrap(toasts.toasts.last)
-            XCTAssertEqual(toast.text, "Made a new folder, Design, and filed this there")
+            XCTAssertEqual(toast.text, "Made a new folder, Design, and filed \(hasOther ? "\u{201C}A call\u{201D}" : "this") there")
 
             if hasOther { store.assign(row(add()), toFolder: "Design") }
             toasts.undo(toast)

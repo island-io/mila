@@ -545,13 +545,31 @@ final class RecordingOrganizer: ObservableObject {
         guard let folder = known ?? (made ? answer.newFolder : nil) else { return }
         store.assign(recording, toFolder: folder)
         filed.add(id, folder: folder)
-        toasts.show(made ? "Made a new folder, \(folder), and filed this there" : "Filed in \(folder)",
+        // Only one recording: it can't be another.
+        let isOnlyOne = !store.recordings.contains { $0.id != id && !$0.isTrashed }
+        toasts.show(Self.filedMessage(isOnlyOne ? nil : live(id)?.title, folder: folder, isNew: made),
                     icon: .folder) { [weak store] in
             guard let store, let current = store.recordings.first(where: { $0.id == id }),
                   current.folder == folder else { return }
             store.assign(current, toFolder: nil)
             if made, !store.recordings.contains(where: { $0.folder == folder }) { store.deleteFolder(folder) }
         }
+    }
+
+    /// `title` is the recording's, when several could be meant.
+    static func filedMessage(_ title: String?, folder: String, isNew: Bool) -> String {
+        let what = title.map { "\u{201C}\(shortTitle($0))\u{201D}" }
+        if isNew { return "Made a new folder, \(folder), and filed \(what ?? "this") there" }
+        return what.map { "Filed \($0) in \(folder)" } ?? "Filed in \(folder)"
+    }
+
+    /// A message has two short lines. Cut after a word where there is one.
+    private static func shortTitle(_ title: String) -> String {
+        let limit = 32
+        guard title.count > limit else { return title }
+        let start = title.prefix(limit)
+        let words = start.lastIndex(where: \.isWhitespace).map { start[..<$0] } ?? start
+        return (words.count > limit / 2 ? words : start).trimmingCharacters(in: .whitespaces) + "…"
     }
 
     /// The new folder's name, in English. The AI sometimes answers in the
