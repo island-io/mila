@@ -7,6 +7,7 @@ import Foundation
 /// Anyone who can send an invitation writes this text, so every field is one
 /// short line and the AI is told it is data.
 struct MeetingInvite: Codable, Hashable {
+    /// Empty when the event has none.
     var title: String
     var start: Date
     var end: Date
@@ -19,7 +20,7 @@ struct MeetingInvite: Codable, Hashable {
     static let maxPeople = 30
 
     init(_ event: CalendarEvent) {
-        title = Self.clean(event.title, limit: 200)
+        title = event.title == CalendarEvent.untitled ? "" : Self.clean(event.title, limit: 200)
         start = event.start
         end = event.end
         people = event.people.prefix(Self.maxPeople).map(Self.name)
@@ -33,7 +34,7 @@ struct MeetingInvite: Codable, Hashable {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = timeZone
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        var lines = ["Title: \(title)", "Time: \(formatter.string(from: start)) to \(formatter.string(from: end))"]
+        var lines = (title.isEmpty ? [] : ["Title: \(title)"]) + ["Time: \(formatter.string(from: start)) to \(formatter.string(from: end))"]
         if let organizer { lines.append("Organized by: \(organizer)") }
         if !people.isEmpty {
             lines.append("Invited: " + people.joined(separator: "; ") + (morePeople.map { "; and \($0) more" } ?? ""))

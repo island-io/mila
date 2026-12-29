@@ -529,6 +529,22 @@ final class RecordingOrganizerTests: XCTestCase {
         XCTAssertEqual(toasts.toasts.first?.text, "Filed in Customers")
     }
 
+    /// The calendar has nothing better than "Meeting" for these.
+    func test_a_meeting_without_a_title_gets_its_name_from_the_ai() async throws {
+        let event = try XCTUnwrap(CalendarEvent.parse(#"""
+            {"events": [{"id": "1", "start": {"dateTime": "2026-12-01T10:00:00Z"}, "end": {"dateTime": "2026-12-01T10:30:00Z"},
+                         "attendees": [{"email": "dana@example.com", "displayName": "Dana"}]}]}
+            """#).first)
+        XCTAssertEqual(event.title, "Meeting")
+        organizer.findInvite = { _ in MeetingInvite(event) }
+        answer(name: "Launch plan")
+        let id = add()
+        await organize(id)
+        XCTAssertEqual(row(id).title, "Launch plan")
+        XCTAssertFalse(calls[0].prompt.contains("Title: "))
+        XCTAssertTrue(calls[0].prompt.contains("Dana"))
+    }
+
     // MARK: English folder names
 
     func test_a_new_folder_is_named_in_english_whatever_the_meeting_is_in() async {
@@ -556,6 +572,27 @@ final class RecordingOrganizerTests: XCTestCase {
             XCTAssertEqual(store.folders, [])
             XCTAssertNil(row(id).pendingOrganizing, "nothing is still owed")
             XCTAssertEqual(calls.count, 2, "asked once more, not again and again")
+        }
+    }
+
+    /// A problem with the AI is not an answer: the folder is still to do.
+    func test_a_folder_name_that_could_not_be_translated_is_asked_for_again() async {
+        for problem in [Offline() as Error, limitReached] {
+            calls = []
+            respond = { [unowned self] in
+                if calls.count == 2 { throw problem }
+                return #"{"name": "A call", "new_folder": "עיצוב"}"#
+            }
+            let id = add()
+            await organize(id)
+            XCTAssertEqual(row(id).title, "A call")
+            XCTAssertNil(row(id).folder)
+            XCTAssertEqual(row(id).pendingOrganizing?.wantsFolder, true)
+            answer(newFolder: "Design")
+            llm.noteSuccess()
+            organizer.retry(id)
+            await organizer.finish()
+            XCTAssertEqual(row(id).folder, "Design")
         }
     }
 

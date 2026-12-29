@@ -54,6 +54,9 @@ extension CalendarEvent {
         return events.sorted { $0.start < $1.start }
     }
 
+    /// Shown for an event without a title. It names nothing.
+    static let untitled = "Meeting"
+
     private init?(json: [String: Any]) {
         guard json["status"] as? String != "cancelled",
               let id = json["id"] as? String,
@@ -63,7 +66,7 @@ extension CalendarEvent {
         self.end = end.day
         isAllDay = start.isAllDay || !["default", "", "fromGmail"].contains(json["eventType"] as? String ?? "")
         let title = (json["summary"] as? String ?? "").split(whereSeparator: \.isNewline).joined(separator: " ")
-        self.title = title.isEmpty ? "Meeting" : title
+        self.title = title.isEmpty ? Self.untitled : title
 
         let organizer = json["organizer"] as? [String: Any]
         isMissingPeople = json["attendeesOmitted"] as? Bool ?? false
