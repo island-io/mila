@@ -274,6 +274,39 @@ final class RecordingOrganizerTests: XCTestCase {
         XCTAssertEqual(settled, [id])
     }
 
+    /// The name a summary prompt with `{{TITLE}}` asks for has no turn in the
+    /// queue, and can come back after the new transcript is there.
+    func test_reprocessing_while_a_name_for_the_summary_is_on_its_way() async {
+        let id = add(folder: "Work")
+        respond = { [unowned self] in
+            XCTAssertNotNil(store.prepareForReprocessing(id: id, withAI: true))
+            // A summary of the old transcript that only starts now.
+            answer(name: "Another old name")
+            let asked = await organizer.nameBeforeSummary(id)
+            XCTAssertFalse(asked)
+            finish(id)
+            return #"{"name": "Old name"}"#
+        }
+        _ = await organizer.nameBeforeSummary(id)
+        XCTAssertEqual(row(id).title, temporary)
+        XCTAssertEqual(row(id).pendingOrganizing?.wantsName, true)
+
+        // The same while it is still waiting for the calendar.
+        organizer.eventTitle = { [unowned self] _ in
+            XCTAssertNotNil(store.prepareForReprocessing(id: id, withAI: true))
+            finish(id)
+            return "Old event"
+        }
+        _ = await organizer.nameBeforeSummary(id)
+        XCTAssertEqual(row(id).title, temporary)
+        XCTAssertEqual(calls.count, 1)
+
+        organizer.eventTitle = { _ in nil }
+        answer(name: "Budget review")
+        await organize(id)
+        XCTAssertEqual(row(id).title, "Budget review")
+    }
+
     func test_reprocessing_without_an_ai_only_transcribes() {
         let recording = Recording(title: "Plan", source: .meeting, audioFileName: "a.wav", status: .completed, fullText: "hi")
         store.add(recording)

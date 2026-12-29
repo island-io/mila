@@ -59,6 +59,9 @@ final class RecordingOrganizer: ObservableObject {
     /// Recordings whose turn was taken away by "Re-process". They get it back
     /// if that ends without a new transcript.
     private var interrupted: Set<UUID> = []
+    /// How often "Re-process" was asked for. An answer from before the last
+    /// time is about an old transcript.
+    private var reprocessed: [UUID: Int] = [:]
     private var queue: [UUID] = []
     private var running: (id: UUID, task: Task<Void, Never>)?
     private var cancellables: Set<AnyCancellable> = []
@@ -143,6 +146,7 @@ final class RecordingOrganizer: ObservableObject {
     private func interrupt(_ id: UUID) {
         let hadATurn = queue.contains(id) || running?.id == id
         cancel(id)
+        reprocessed[id, default: 0] += 1
         if hadATurn { interrupted.insert(id) }
     }
 
@@ -184,7 +188,8 @@ final class RecordingOrganizer: ObservableObject {
     /// Names a recording from its transcript, for a summary prompt that uses
     /// `{{TITLE}}`. Returns whether there was anything to do.
     func nameBeforeSummary(_ id: UUID) async -> Bool {
-        guard let recording = live(id), recording.pendingOrganizing?.wantsName == true,
+        guard let recording = live(id), let pending = recording.pendingOrganizing, pending.wantsName,
+              !(pending.isRedo == true && recording.isRetranscriptionInFlight),
               llm.runsByItself else { return false }
         _ = await organize(recording, filing: false)
         return true
@@ -266,10 +271,13 @@ final class RecordingOrganizer: ObservableObject {
     private func organize(_ recording: Recording, filing: Bool) async -> Bool {
         guard let pending = recording.pendingOrganizing else { return true }
         let id = recording.id
+        let request = reprocessed[id]
+        // `nameBeforeSummary` has no turn that could be cancelled.
+        func isOver() -> Bool { Task.isCancelled || reprocessed[id] != request }
         var needsName = pending.wantsName && recording.title == pending.defaultTitle
         let needsFolder = filing && pending.wantsFolder && recording.folder == nil
         let event = needsName || needsFolder ? await eventTitle(recording) : nil
-        guard !Task.isCancelled, let current = live(id) else { return true }
+        guard !isOver(), let current = live(id) else { return true }
         if needsName, current.title == pending.defaultTitle,
            let title = event.map(Self.title(from:)), !title.isEmpty {
             rename(current, to: title)
@@ -301,7 +309,7 @@ final class RecordingOrganizer: ObservableObject {
         failures[id] = nil
         do {
             let raw = try await runLLM(call)
-            try Task.checkCancellation()
+            guard !isOver() else { return true }
             llm.noteSuccess()
             guard let answer = Answer(raw) else { throw LLMRunnerError.emptyOutput }
             // Read again: the user can have named or filed it meanwhile.
@@ -317,7 +325,7 @@ final class RecordingOrganizer: ObservableObject {
             }
             organizerLog.log("\(id.uuidString.prefix(8), privacy: .public): done")
         } catch {
-            guard !Task.isCancelled else { return true }
+            guard !isOver() else { return true }
             organizerLog.error("failed \(id.uuidString.prefix(8), privacy: .public): \(LLMRunnerError.logMessage(for: error), privacy: .public)")
             llm.noteFailure(error)
             // The summary is about to run anyway, and this comes again after it.
