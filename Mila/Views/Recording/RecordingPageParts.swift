@@ -235,6 +235,35 @@ struct SpeakerNameSuggestionsCard: View {
     }
 }
 
+/// "Dana  See you on Monday.": the name is part of the text, so a long line
+/// wraps under it, and a link, so a click on it isn't one on the line.
+enum SpeakerLine {
+    private static let link = URL(string: "mila-speaker:rename")!
+
+    /// `isRTL` is how the line is laid out. A name or words in the other
+    /// direction keep their own order inside it.
+    static func content(name: String?, text: String, isRTL: Bool, size: CGFloat) -> AttributedString {
+        guard let name else { return AttributedString(text.directed(in: isRTL)) }
+        var link = AttributedString(TextDirection.isolated(name))
+        link.font = .system(size: size, weight: .semibold)
+        link.link = Self.link
+        let words = text.trimmingCharacters(in: .whitespaces)
+        let wordsRTL = words.readsRightToLeft(in: isRTL)
+        return AttributedString(TextDirection.mark(isRTL)) + link
+            + AttributedString("  " + (wordsRTL == isRTL ? words : TextDirection.isolated(words, isRTL: wordsRTL)))
+    }
+}
+
+extension View {
+    /// One element for VoiceOver: the name inside the line is a link, which it
+    /// calls dimmed and can't press. "Rename speaker" is an action of the line.
+    func spokenLine(name: String?, text: String) -> some View {
+        accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: [name, text].compactMap { $0 }.joined(separator: ": ")))
+            .accessibilityAddTraits(.isStaticText)
+    }
+}
+
 /// One line of a recording's transcript: time, who, what.
 struct SegmentRow: View {
     let segment: TranscriptSegment
@@ -265,8 +294,6 @@ struct SegmentRow: View {
 
     @State private var isNaming = false
 
-    private static let speakerLink = URL(string: "mila-speaker:rename")!
-
     private var speaker: String? {
         guard showSpeaker, let raw = segment.speaker, !raw.isEmpty else { return nil }
         return raw
@@ -295,8 +322,6 @@ struct SegmentRow: View {
         .onTapGesture { onTap() }
     }
 
-    /// The name is part of the text, so a long line wraps under it. It is a
-    /// link, which takes the click before the row does.
     private var line: some View {
         Text(content)
             .font(.system(size: 15))
@@ -313,18 +338,16 @@ struct SegmentRow: View {
                      arrowEdge: .bottom) {
                 if let speaker { picker(for: speaker) }
             }
+            .spokenLine(name: shownName, text: segment.text)
             .accessibilityActions {
                 if speaker != nil { Button("Rename speaker") { isNaming = true } }
             }
     }
 
+    private var shownName: String? { speaker?.displaySpeakerName(names: speakerNames, language: language) }
+
     private var content: AttributedString {
-        guard let speaker else { return AttributedString(segment.text) }
-        var name = AttributedString(speaker.displaySpeakerName(names: speakerNames, language: language))
-        name.font = .system(size: 15, weight: .semibold)
-        name.link = Self.speakerLink
-        // A Latin name must not turn a Hebrew line around.
-        return AttributedString(isRTL ? "\u{200F}" : "") + name + AttributedString("  " + segment.text)
+        SpeakerLine.content(name: shownName, text: segment.text, isRTL: isRTL, size: 15)
     }
 
     private func picker(for raw: String) -> some View {

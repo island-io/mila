@@ -33,30 +33,45 @@ extension String {
         return counts.hebrew + counts.otherRTL + counts.ltr > 0
     }
 
-    /// Ranges instead of Unicode properties: this runs over whole transcripts
-    /// while they are on screen.
     private var letterCounts: (hebrew: Int, otherRTL: Int, ltr: Int) {
         var hebrew = 0
         var otherRTL = 0
         var ltr = 0
         for scalar in unicodeScalars {
-            switch scalar.value {
-            case 0x41...0x5A, 0x61...0x7A:
-                ltr += 1
-            case 0..<0xC0, 0xD7, 0xF7,
-                 0x0660...0x0669, 0x06F0...0x06F9,  // Arabic digits
-                 0x2000...0x2BFF, 0x3000...0x303F,  // punctuation and symbols
-                 0xFE00...0xFE1F, 0xFF00...0xFF20, 0x1F000...0x1FFFF:
-                break
-            // Also covers final-form letters + cantillation marks.
-            case 0x0590...0x05FF, 0xFB1D...0xFB4F:
-                hebrew += 1
-            case 0x0600...0x08FF, 0xFB50...0xFDFF, 0xFE70...0xFEFF:
-                otherRTL += 1
-            default:
-                ltr += 1
+            switch LetterDirection(scalar) {
+            case .hebrew: hebrew += 1
+            case .otherRTL: otherRTL += 1
+            case .ltr: ltr += 1
+            case nil: break
             }
         }
         return (hebrew, otherRTL, ltr)
+    }
+}
+
+/// Which way a letter is written. nil for digits, spaces and signs, which go
+/// along with the letters around them.
+enum LetterDirection {
+    case hebrew, otherRTL, ltr
+
+    /// Ranges instead of Unicode properties: this runs over whole transcripts
+    /// while they are on screen.
+    init?(_ scalar: Unicode.Scalar) {
+        switch scalar.value {
+        case 0x41...0x5A, 0x61...0x7A:
+            self = .ltr
+        case 0..<0xC0, 0xD7, 0xF7,
+             0x0660...0x0669, 0x06F0...0x06F9,  // Arabic digits
+             0x2000...0x2BFF, 0x3000...0x303F,  // punctuation and symbols
+             0xFE00...0xFE1F, 0xFF00...0xFF20, 0x1F000...0x1FFFF:
+            return nil
+        // Also covers final-form letters + cantillation marks.
+        case 0x0590...0x05FF, 0xFB1D...0xFB4F:
+            self = .hebrew
+        case 0x0600...0x08FF, 0xFB50...0xFDFF, 0xFE70...0xFEFF:
+            self = .otherRTL
+        default:
+            self = .ltr
+        }
     }
 }

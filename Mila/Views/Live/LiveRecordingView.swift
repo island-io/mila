@@ -270,10 +270,8 @@ private struct LiveLine: View {
     @State private var hovering = false
     @State private var isNaming = false
 
-    private static let speakerLink = URL(string: "mila-speaker:rename")!
-
     /// Per line: one English remark in a Hebrew call still reads left to right.
-    private var isRTL: Bool { segment.text.isPredominantlyRTL }
+    private var isRTL: Bool { segment.text.readsRightToLeft(in: RecordingLanguage.isRTL(code: language)) }
 
     var body: some View {
         // The modifier is conditional, not its content: an empty context menu
@@ -307,6 +305,7 @@ private struct LiveLine: View {
                                           onAssign: { onAssignName(raw, $0) })
                     }
                 }
+                .spokenLine(name: shownName, text: segment.text)
                 .accessibilityActions {
                     if segment.speaker != nil { Button("Rename speaker") { isNaming = true } }
                 }
@@ -337,12 +336,9 @@ private struct LiveLine: View {
             }
     }
 
+    private var shownName: String? { segment.speaker?.displaySpeakerName(names: speakerNames, language: language) }
+
     private var content: AttributedString {
-        guard let raw = segment.speaker else { return AttributedString(segment.text) }
-        var name = AttributedString(raw.displaySpeakerName(names: speakerNames, language: language))
-        name.font = .system(size: 14, weight: .semibold)
-        name.link = Self.speakerLink
-        // A Latin name must not turn a Hebrew line around.
-        return AttributedString(isRTL ? "\u{200F}" : "") + name + AttributedString("  " + segment.text)
+        SpeakerLine.content(name: shownName, text: segment.text, isRTL: isRTL, size: 14)
     }
 }

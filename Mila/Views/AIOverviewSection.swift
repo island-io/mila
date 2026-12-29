@@ -75,6 +75,11 @@ struct AIOverviewSection: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         // Mirrors `.leading`, bullets and boxes to the right for Hebrew or Arabic.
         .environment(\.layoutDirection, isRTL ? .rightToLeft : .leftToRight)
+        // ⌘C and "Copy selected text" are both menu items.
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didSendActionNotification)) { note in
+            guard (note.userInfo?["MenuItem"] as? NSMenuItem)?.action == #selector(NSText.copy(_:)) else { return }
+            TextDirection.removeMarks(from: .general)
+        }
     }
 
     private var writingText: String {
@@ -114,7 +119,7 @@ struct AIOverviewSection: View {
 
     @ViewBuilder
     private func row(_ line: SummaryLine) -> some View {
-        let text = Text(line.formatted)
+        let text = Text(AttributedString(line.text.directionMark(in: isRTL)) + line.formatted)
             .font(.system(size: 15, weight: line.kind == .heading ? .semibold : .regular))
             .lineSpacing(6)
             .foregroundStyle(Theme.ink)
@@ -145,7 +150,7 @@ struct AIOverviewSection: View {
                     } else {
                         Text(verbatim: "•").foregroundStyle(Theme.muted).accessibilityHidden(true)
                     }
-                    Text(item.text)
+                    Text(item.text.directed(in: isRTL))
                         .font(.system(size: 15))
                         .lineSpacing(6)
                         .strikethrough(item.isDone == true)

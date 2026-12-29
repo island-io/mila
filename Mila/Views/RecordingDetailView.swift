@@ -422,7 +422,7 @@ struct RecordingDetailView: View {
                     }
                     .accessibilityIdentifier("detail.title.field")
             } else {
-                Text(recording.title)
+                Text(recording.title.directed(in: isTitleRTL))
                     .lineLimit(2)
                     .contentShape(Rectangle())
                     .onTapGesture { beginTitleEdit() }
@@ -434,8 +434,11 @@ struct RecordingDetailView: View {
         .font(.system(size: 28, weight: .semibold))
         .foregroundStyle(Theme.ink)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .environment(\.layoutDirection, recording.title.isPredominantlyRTL ? .rightToLeft : .leftToRight)
+        .environment(\.layoutDirection, isTitleRTL ? .rightToLeft : .leftToRight)
     }
+
+    /// By its own words: an English title of a Hebrew recording is English.
+    private var isTitleRTL: Bool { recording.title.readsRightToLeft(in: isRTL) }
 
     private func beginTitleEdit() {
         titleDraft = recording.title
