@@ -10,7 +10,7 @@ final class InputLevelMonitorTests: XCTestCase {
         private let lock = NSLock()
         private var _problem: InputLevelMonitor.Problem?
         private var _opened = 0, _closed = 0
-        /// Opening waits for this when it is set.
+        /// The first opening waits for this when it is set.
         let stuck: DispatchSemaphore?
 
         init(_ problem: InputLevelMonitor.Problem? = nil, stuck: DispatchSemaphore? = nil) {
@@ -26,8 +26,8 @@ final class InputLevelMonitorTests: XCTestCase {
         var closed: Int { lock.withLock { _closed } }
 
         func open() throws -> @Sendable () -> Void {
-            lock.withLock { _opened += 1 }
-            stuck?.wait()
+            let isFirst = lock.withLock { _opened += 1; return _opened == 1 }
+            if isFirst { stuck?.wait() }
             if let problem { throw problem }
             return { self.lock.withLock { self._closed += 1 } }
         }
@@ -85,6 +85,27 @@ final class InputLevelMonitorTests: XCTestCase {
         stuck.signal()
         await start.value
         XCTAssertNil(monitor.problem)
+        XCTAssertTrue(monitor.isRunning)
+        await monitor.stop()
+    }
+
+    /// The warning stayed after the user connected the microphone again.
+    func test_connecting_it_again_gives_up_on_a_stuck_one() async {
+        let stuck = DispatchSemaphore(value: 0)
+        let microphone = Microphone(stuck: stuck)
+        let monitor = monitor(microphone, patience: .milliseconds(50))
+        await monitor.microphonesChanged()
+        XCTAssertEqual(microphone.opened, 0, "no problem, so nothing to try again")
+        let start = Task { await monitor.start() }
+        for _ in 0..<500 where monitor.problem == nil { try? await Task.sleep(for: .milliseconds(10)) }
+        await monitor.microphonesChanged()
+        XCTAssertEqual(microphone.opened, 2)
+        XCTAssertNil(monitor.problem)
+        XCTAssertTrue(monitor.isRunning)
+        // The first one comes up after all: closed, and the second goes on.
+        stuck.signal()
+        await start.value
+        XCTAssertEqual(microphone.closed, 1)
         XCTAssertTrue(monitor.isRunning)
         await monitor.stop()
     }

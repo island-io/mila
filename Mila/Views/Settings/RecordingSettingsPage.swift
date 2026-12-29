@@ -52,7 +52,7 @@ struct RecordingSettingsPage: View {
             retryMicrophone()
         }
         .onChange(of: microphones.devices) {
-            retryMicrophone()
+            Task { if !captureOwnsInput { await monitor.microphonesChanged() } }
         }
         // The meter runs only while this page is open. Settings is its own
         // window, so it can't rely on Home starting or stopping it.

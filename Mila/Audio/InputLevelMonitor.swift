@@ -134,6 +134,15 @@ final class InputLevelMonitor: ObservableObject {
         }
     }
 
+    /// A microphone was connected or disconnected. Only after a problem: a
+    /// page that was closed has none, so this never opens the microphone
+    /// behind it. Not `start()`, which goes on waiting for a stuck one that
+    /// may be the one that was just disconnected.
+    func microphonesChanged() async {
+        guard problem != nil else { return }
+        await restart()
+    }
+
     func stop() async {
         generation += 1
         let toTeardown = close
