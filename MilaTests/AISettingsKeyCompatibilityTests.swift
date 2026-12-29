@@ -75,12 +75,12 @@ final class AISettingsKeyCompatibilityTests: XCTestCase {
     func test_openAI_endpoint_keys_round_trip() {
         defaults.set("groq", forKey: "llm.openai.provider")
         defaults.set("https://api.groq.com/openai/v1", forKey: "llm.openai.baseURL")
-        defaults.set("llama-3.3-70b-versatile", forKey: "llm.openai.modelName")
+        defaults.set("openai/gpt-oss-20b", forKey: "llm.openai.modelName")
 
         let llm = makeLLM()
         XCTAssertEqual(llm.openAIProvider, .groq)
         XCTAssertEqual(llm.openAIBaseURL, "https://api.groq.com/openai/v1")
-        XCTAssertEqual(llm.openAIModelName, "llama-3.3-70b-versatile")
+        XCTAssertEqual(llm.openAIModelName, "openai/gpt-oss-20b")
 
         llm.openAIProvider = .deepseek
         llm.openAIBaseURL = "https://api.deepseek.com/v1"

@@ -180,18 +180,18 @@ final class LLMAutomaticAITests: XCTestCase {
         func models() -> [String?] { [LLMSettings.Job.summary, .short, .sorting].map { llm.model(for: $0, liveAI: live) } }
 
         llm.tool = .claude
-        XCTAssertEqual(models(), ["sonnet", "haiku", "claude-haiku-5-5"])
+        XCTAssertEqual(models(), ["claude-sonnet-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"])
         // Live AI's default is a Claude model, which other tools don't know.
-        for tool in [LLMTool.cursor, .gemini, .agy] {
+        for (tool, model) in [(LLMTool.cursor, "claude-sonnet-5-6-medium"), (.gemini, "flash"), (.agy, nil)] {
             llm.tool = tool
-            XCTAssertEqual(models(), [nil, nil, nil], "\(tool)")
+            XCTAssertEqual(models(), [model, model, model], "\(tool)")
         }
         llm.tool = .claude
         llm.extraArgs = "--model opus"
         XCTAssertEqual(models(), [nil, nil, nil], "the user's own argument decides")
         llm.extraArgs = ""
         llm.modelName = "opus"
-        XCTAssertEqual(models(), ["opus", "opus", "opus"], "picked in Settings")
+        XCTAssertEqual(models(), ["opus", "opus", "claude-haiku-5-5"], "picked in Settings; sorting stays cheap")
         llm.tool = .openaiCompatible
         XCTAssertEqual(models(), [nil, nil, nil], "a server never gets another tool's model")
         llm.openAIModelName = "gpt-4o-mini"
@@ -224,7 +224,7 @@ final class LLMAutomaticAITests: XCTestCase {
         XCTAssertEqual(llm.modelName, "", "moved only once")
         llm.modelName = "claude-opus-4-1"
         llm.tool = .gemini
-        XCTAssertNil(llm.model(for: .summary, liveAI: live))
+        XCTAssertEqual(llm.model(for: .summary, liveAI: live), "flash")
     }
 
     func test_a_profiles_model_is_not_taken_over() {

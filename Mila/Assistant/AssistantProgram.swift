@@ -133,7 +133,7 @@ final class ClaudeProgram: AssistantProgram {
 
     /// If the hooks are switched off the AI does get the question, so its
     /// tools have to be out of reach here too.
-    static func listArguments() throws -> [String] {
+    static func listArguments(model: String = model) throws -> [String] {
         let block = #"{"decision":"block","reason":"Mila only needed the list"}"#
         let settings: [String: Any] = [
             "permissions": ["ask": ToolGate.askAboutEverything],

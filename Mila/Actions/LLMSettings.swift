@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+import os
+
+private let modelLog = Logger(subsystem: "io.island.whisper.IslandWhisper", category: "LLMSettings")
 
 /// A closed set of OpenAI-compatible `/v1/chat/completions` providers. Each
 /// ships a base URL and a default model name so the Settings UI can offer
@@ -52,15 +55,47 @@ enum OpenAIProvider: String, CaseIterable, Identifiable, Codable {
     var requiresAPIKey: Bool { self != .ollamaLocal }
 
     /// Per-preset default model name. Empty for `.custom` (user-supplied).
-    var defaultModelName: String {
+    var defaultModelName: String { models.first?.id ?? "" }
+
+    /// What the menu offers, the default first. See `AIModels`.
+    var models: [AIModel] {
         switch self {
-        case .ollamaLocal:  return "llama3.1"
-        case .ollamaCloud:  return "llama3.1"
-        case .openai:       return "gpt-4o-mini"
-        case .openrouter:   return "openai/gpt-4o-mini"
-        case .groq:         return "llama-3.3-70b-versatile"
-        case .deepseek:     return "deepseek-chat"
-        case .custom:       return ""
+        case .ollamaLocal:
+            return [AIModel(id: "gemma4", name: "Gemma 4")]
+        case .ollamaCloud:
+            return [AIModel(id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash"),
+                    AIModel(id: "gpt-oss:120b", name: "GPT-OSS 120B"),
+                    AIModel(id: "gemma4:31b", name: "Gemma 4 31B")]
+        case .openai:
+            return [AIModel(id: "gpt-6-luna", name: "GPT-6 Luna"),
+                    AIModel(id: "gpt-6.1-terra", name: "GPT-6.1 Terra"),
+                    AIModel(id: "gpt-6.2-sol", name: "GPT-6.2 Sol"),
+                    AIModel(id: "gpt-6.3-astra", name: "GPT-6.3 Astra")]
+        case .openrouter:
+            return [AIModel(id: "openai/gpt-6-luna", name: "GPT-6 Luna"),
+                    AIModel(id: "anthropic/claude-haiku-5.5", name: "Claude Haiku 5.5"),
+                    AIModel(id: "google/gemini-3.8-flash", name: "Gemini 3.8 Flash"),
+                    AIModel(id: "anthropic/claude-sonnet-5.6", name: "Claude Sonnet 5.6")]
+        case .groq:
+            return [AIModel(id: "openai/gpt-oss-120b", name: "GPT-OSS 120B"),
+                    AIModel(id: "openai/gpt-oss-20b", name: "GPT-OSS 20B")]
+        case .deepseek:
+            return [AIModel(id: "deepseek-flash", name: "DeepSeek Flash"),
+                    AIModel(id: "deepseek-v4-pro", name: "DeepSeek V4 Pro")]
+        case .custom:
+            return []
+        }
+    }
+
+    /// What Mila filled in here up to 2.0. Nobody had to choose it.
+    var oldDefaultModelName: String {
+        switch self {
+        case .ollamaLocal, .ollamaCloud: return "llama3.1"
+        case .openai: return "gpt-4o-mini"
+        case .openrouter: return "openai/gpt-4o-mini"
+        case .groq: return "llama-3.3-70b-versatile"
+        case .deepseek: return "deepseek-chat"
+        case .custom: return ""
         }
     }
 }
@@ -224,7 +259,8 @@ struct ModelEndpoint: Equatable {
             if address != service.baseURL { key = "" }
             address = service.baseURL
         }
-        if model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model == provider.defaultModelName {
+        if model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || [provider.defaultModelName, provider.oldDefaultModelName].contains(model) {
             model = service.defaultModelName
         }
         provider = service
@@ -380,22 +416,85 @@ final class LLMSettings: ObservableObject {
 
     // MARK: - Model
 
-    /// What a call is for. Names and folders are easy, so they get a
-    /// cheaper model.
+    /// What a call is for. `sorting` is many old recordings at once: easy work
+    /// that adds up, so Claude does it with its cheapest model.
     enum Job { case summary, short, sorting }
 
+    /// Set by the app. Without it Claude is simply asked for its default.
+    var claudeModels: ClaudeModelLookup?
+
     /// The model to ask for, or nil for the tool's own choice.
-    func model(for job: Job, liveAI: LiveAISettings) -> String? {
-        if tool == .openaiCompatible { return openAIModelName.isEmpty ? nil : openAIModelName }
-        if liveAI.isManaged(.liveAIModel) { return liveAI.model.isEmpty ? nil : liveAI.model }
-        if !modelName.isEmpty { return modelName }
-        guard tool == .claude, !extraArgsTokens.contains(where: { $0 == "--model" || $0.hasPrefix("--model=") })
-        else { return nil }
-        switch job {
-        case .summary: return "sonnet"
-        case .short: return "haiku"
-        case .sorting: return "claude-haiku-5-5"
+    func model(for job: Job, liveAI: LiveAISettings) -> String? { modelChoice(for: job, liveAI: liveAI).name }
+
+    /// The same with what to try if the program refuses Mila's default. Run
+    /// the call with `withModel`.
+    func modelChoice(for job: Job, liveAI: LiveAISettings) -> ModelChoice {
+        ModelChoice(tool: tool, names: modelNames(for: job, liveAI: liveAI))
+    }
+
+    private func modelNames(for job: Job, liveAI: LiveAISettings) -> [String?] {
+        if tool == .openaiCompatible { return [openAIModelName.isEmpty ? nil : openAIModelName] }
+        if liveAI.isManaged(.liveAIModel) { return [liveAI.model.isEmpty ? nil : liveAI.model] }
+        if extraArgsNameModel { return [nil] }
+        if job == .sorting, tool == .claude {
+            return claudeModels?.usesShortNames == true
+                ? ["haiku", "sonnet"] : [AIModels.haiku, "haiku", AIModels.sonnet]
         }
+        if !modelName.isEmpty { return [modelName] }
+        switch tool {
+        case .claude: return claudeModels?.usesShortNames == true ? ["sonnet"] : [AIModels.sonnet, "sonnet"]
+        // Free plans have only "auto".
+        case .cursor: return [AIModels.builtIn(.cursor)[0].id, "auto"]
+        case .gemini: return [AIModels.builtIn(.gemini)[0].id, nil]
+        case .none, .agy, .openaiCompatible: return [nil]
+        }
+    }
+
+    /// The user's own options come last on the command line, so they decide.
+    var extraArgsNameModel: Bool {
+        extraArgsTokens.contains { token in
+            ["--model", "-m"].contains { token == $0 || token.hasPrefix($0 + "=") }
+        }
+    }
+
+    /// Runs `call` with the model of `choice`. When Mila chose it and the
+    /// program refuses it or would quietly use another one, the next is tried.
+    /// A model the user or their organization chose is never replaced.
+    func withModel<T: Sendable>(_ choice: ModelChoice,
+                                _ call: @MainActor (String?) async throws -> T) async throws -> T {
+        var names = choice.names[await firstAnswering(choice)...]
+        while let name = names.popFirst() {
+            do {
+                return try await call(name)
+            } catch where !names.isEmpty && !Task.isCancelled && LLMRunner.refusedModel(error) {
+                modelLog.notice("\(choice.tool.rawValue, privacy: .public) refused the default model, trying another")
+            }
+        }
+        // Never reached: the last one returns or throws.
+        return try await call(nil)
+    }
+
+    private func firstAnswering(_ choice: ModelChoice) async -> Int {
+        guard choice.tool == .claude, choice.names.count > 1, let claudeModels else { return 0 }
+        for (index, name) in choice.names.enumerated() {
+            guard let name, let answering = await claudeModels.answering(name, executablePath: executablePath),
+                  !AIModels.isSame(name, answering) else { return index }
+        }
+        return choice.names.count - 1
+    }
+
+    /// The model Claude uses for summaries when it isn't the one Settings
+    /// shows. nil when it is, or can't be told.
+    func otherModelAnswering(liveAI: LiveAISettings) async -> String? {
+        guard tool == .claude, !extraArgsNameModel, let claudeModels else { return nil }
+        claudeModels.forget()
+        let choice = modelChoice(for: .summary, liveAI: liveAI)
+        guard let asked = choice.name, let name = choice.names[await firstAnswering(choice)],
+              let answering = await claudeModels.answering(name, executablePath: executablePath) else { return nil }
+        // Settings shows Mila's default by its full name, also when a company
+        // decides what "sonnet" means.
+        let shown = choice.names == ["sonnet"] && modelName.isEmpty ? AIModels.sonnet : asked
+        return AIModels.isSame(shown, answering) ? nil : answering
     }
 
     /// Models used to be chosen in Live AI. Moves that choice here, where
@@ -576,21 +675,29 @@ final class LLMSettings: ObservableObject {
         isTesting = true
         lastTestResult = nil
         defer { isTesting = false }
-        let result = await LLMRunner.diagnose(
-            tool: tool,
-            prompt: namePrompt,
-            transcript: testTranscript,
-            extraArgs: extraArgsTokens,
-            executablePathOverride: executablePath.isEmpty ? nil : executablePath,
-            model: model(for: .short, liveAI: liveAI),
-            // Use the same timeout real runs use so the test faithfully
-            // reproduces production behaviour — including letting the user
-            // confirm that raising the timeout fixes a slow agentic run.
-            timeout: cliTimeout,
-            openAIBaseURL: openAIBaseURL,
-            openAIAPIKey: openAIAPIKey,
-            jsonMode: false)
-        lastTestResult = result
+        let choice = modelChoice(for: .short, liveAI: liveAI)
+        for name in choice.names[await firstAnswering(choice)...] {
+            let result = await LLMRunner.diagnose(
+                tool: tool,
+                prompt: namePrompt,
+                transcript: testTranscript,
+                extraArgs: extraArgsTokens,
+                executablePathOverride: executablePath.isEmpty ? nil : executablePath,
+                model: name,
+                // Use the same timeout real runs use so the test faithfully
+                // reproduces production behaviour — including letting the user
+                // confirm that raising the timeout fixes a slow agentic run.
+                timeout: cliTimeout,
+                openAIBaseURL: openAIBaseURL,
+                openAIAPIKey: openAIAPIKey,
+                jsonMode: false)
+            lastTestResult = result
+            // As in `withModel`.
+            guard let code = result.exitCode, code != 0,
+                  LLMRunner.refusedModel(LLMRunnerError.nonZeroExit(
+                    code: code, stderr: LLMRunner.failureText(stdout: result.stdout, stderr: result.stderr)))
+            else { return }
+        }
     }
 
     /// Sample meeting transcript used by the test panel. Deliberately short,
@@ -634,14 +741,29 @@ final class LLMSettings: ObservableObject {
         self.automaticSince = (defaults.object(forKey: Keys.automaticSince) as? Double)
             .map(Date.init(timeIntervalSince1970:))
 
-        self.openAIProvider = OpenAIProvider(rawValue:
-            defaults.string(forKey: Keys.openAIProvider) ?? "") ?? .custom
-        self.openAIBaseURL = defaults.string(forKey: Keys.openAIBaseURL) ?? ""
-        self.openAIModelName = defaults.string(forKey: Keys.openAIModelName) ?? ""
+        let provider = OpenAIProvider(rawValue: defaults.string(forKey: Keys.openAIProvider) ?? "") ?? .custom
+        let address = defaults.string(forKey: Keys.openAIBaseURL) ?? ""
+        self.openAIProvider = provider
+        self.openAIBaseURL = address
+        self.openAIModelName = Self.currentModelName(in: defaults, provider: provider, address: address)
         // Start empty; defer the Keychain read until OpenAI is the active tool
         // (here if it's the restored choice, otherwise lazily in `tool.didSet`).
         self.openAIAPIKey = ""
         if tool == .openaiCompatible { loadOpenAIAPIKeyIfNeeded() }
+    }
+
+    /// The services stopped offering the models Mila used to fill in, or are
+    /// about to. One the user typed instead stays, and so does a model on
+    /// their own Mac, which works as long as it is installed.
+    private static func currentModelName(in defaults: UserDefaults, provider: OpenAIProvider, address: String) -> String {
+        let stored = defaults.string(forKey: Keys.openAIModelName) ?? ""
+        // Once: typed again after this, it is a choice.
+        guard !defaults.bool(forKey: Keys.openAIModelMoved) else { return stored }
+        defaults.set(true, forKey: Keys.openAIModelMoved)
+        guard !stored.isEmpty, provider != .ollamaLocal, address == provider.baseURL,
+              stored == provider.oldDefaultModelName else { return stored }
+        defaults.set(provider.defaultModelName, forKey: Keys.openAIModelName)
+        return provider.defaultModelName
     }
 
     /// The separate switches are gone (#503). Removes their keys, and returns
@@ -708,6 +830,7 @@ final class LLMSettings: ObservableObject {
         static let openAIProvider = "llm.openai.provider"
         static let openAIBaseURL = "llm.openai.baseURL"
         static let openAIModelName = "llm.openai.modelName"
+        static let openAIModelMoved = "llm.openai.modelName.moved"
         static let openAIAPIKey = "llm.openai.apiKey"   // Keychain item, not UserDefaults
     }
 }

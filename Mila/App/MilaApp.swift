@@ -519,6 +519,7 @@ struct MilaApp: App {
             : .live
         let liveAI = LiveAISettings(capabilities: liveAICapabilities, managed: managedSettings)
         llm.adoptModel(from: liveAI)
+        llm.claudeModels = ClaudeModels()
         let liveTrans = LiveTranscriber(transcription: svc)
         // Dictation gets its OWN LiveTranscriber instance so triggering
         // a dictation overlay while a meeting recording is in flight

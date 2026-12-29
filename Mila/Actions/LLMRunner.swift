@@ -405,7 +405,7 @@ enum LLMRunner {
                             } else if outcome.exitCode != 0 {
                                 continuation.resume(throwing: LLMRunnerError.nonZeroExit(
                                     code: outcome.exitCode,
-                                    stderr: outcome.stderr.isEmpty ? outcome.stdout : outcome.stderr))
+                                    stderr: failureText(stdout: outcome.stdout, stderr: outcome.stderr)))
                             } else {
                                 continuation.resume(returning: outcome.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
                             }
@@ -433,6 +433,31 @@ enum LLMRunner {
                                  session: session, extraArgs: extraArgs, timeout: timeout,
                                  feature: feature, olderProgram: true)
         }
+    }
+
+    /// What a program said about its failure. Claude's note about a model
+    /// newer than itself is not that, and would hide the real reason, which
+    /// Claude prints on the other stream.
+    static func failureText(stdout: String, stderr: String) -> String {
+        let lines = stderr.components(separatedBy: "\n").filter { !$0.contains("[claude-code:unrecognized_model]") }
+        let said = lines.joined(separator: "\n")
+        return said.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? stdout : said
+    }
+
+    /// Whether a program failed because of the model it was asked for: a
+    /// version, plan or company setup that doesn't have it.
+    static func refusedModel(_ error: Error) -> Bool {
+        guard case LLMRunnerError.nonZeroExit(_, let output) = error, !LLMSettings.isUsageLimit(error) else { return false }
+        // The ends only: some programs print the whole prompt back, and
+        // Cursor lists every model it has after the first words.
+        let words = [output.prefix(400), output.suffix(400)].joined(separator: "\n").lowercased()
+        let phrases = ["issue with the selected model", "cannot use this model", "named models unavailable",
+                       "modelnotfound", "requested entity was not found", "model identifier is invalid",
+                       "does not support this model", "restricts model selection", "outside your aws region"]
+        return phrases.contains { words.contains($0) }
+            || words.range(of: #"\bmodel\b[^\n]{0,200}(not found|not available|isn't available|not a recognized|isn't recognized|is restricted)"#,
+                           options: .regularExpression) != nil
+            || words.range(of: #"(opus|sonnet|haiku|fable)[^\n]{0,40} is not available"#, options: .regularExpression) != nil
     }
 
     /// HTTP path for `tool == .openaiCompatible`: build the

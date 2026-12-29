@@ -86,13 +86,14 @@ enum SubprocessRunner {
         executable: URL,
         arguments: [String],
         environment: [String: String]? = nil,
+        directory: URL? = nil,
         stdout stdoutMode: Stream = .capture,
         stderr stderrMode: Stream = .capture,
         timeout: TimeInterval? = nil,
         onLaunch: (@Sendable (Process) -> Void)? = nil
     ) async throws -> Result {
         let job = Job(
-            executable: executable, arguments: arguments, environment: environment,
+            executable: executable, arguments: arguments, environment: environment, directory: directory,
             stdoutMode: stdoutMode, stderrMode: stderrMode, timeout: timeout, onLaunch: onLaunch)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Result, Swift.Error>) in
@@ -143,6 +144,7 @@ enum SubprocessRunner {
         let executable: URL
         let arguments: [String]
         let environment: [String: String]?
+        let directory: URL?
         let stdin: Data?
         let stdoutMode: Stream
         let stderrMode: Stream
@@ -162,12 +164,14 @@ enum SubprocessRunner {
         /// wait on it is bounded and extra signals are harmless.
         private let exited = DispatchSemaphore(value: 0)
 
-        init(executable: URL, arguments: [String], environment: [String: String]?, stdin: Data? = nil,
+        init(executable: URL, arguments: [String], environment: [String: String]?, directory: URL? = nil,
+             stdin: Data? = nil,
              stdoutMode: Stream, stderrMode: Stream, timeout: TimeInterval?,
              onLaunch: (@Sendable (Process) -> Void)?) {
             self.executable = executable
             self.arguments = arguments
             self.environment = environment
+            self.directory = directory
             self.stdin = stdin
             self.stdoutMode = stdoutMode
             self.stderrMode = stderrMode
@@ -194,6 +198,7 @@ enum SubprocessRunner {
             let process = Process()
             process.executableURL = executable
             process.arguments = arguments
+            if let directory { process.currentDirectoryURL = directory }
             if let environment {
                 var env = ProcessInfo.processInfo.environment
                 env.merge(environment) { _, new in new }

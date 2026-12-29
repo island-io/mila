@@ -218,7 +218,7 @@ struct OtherModelFields: View {
                         .accessibilityIdentifier("ai.provider.baseURL")
                 }
                 SettingsField(label: "Model") {
-                    MilaTextField("gpt-4o-mini", text: $endpoint.model)
+                    MilaTextField(OpenAIProvider.openai.defaultModelName, text: $endpoint.model)
                         .accessibilityLabel("Model")
                         .accessibilityIdentifier("ai.provider.model")
                 }

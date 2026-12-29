@@ -310,7 +310,7 @@ final class FolderSorter: ObservableObject {
         var wrong: [String] = []
         // A second time only when names came back in another language.
         for _ in 0..<2 {
-            let raw = try await runLLM(call(foldersPrompt(job, notEnglish: wrong), names))
+            let raw = try await call(foldersPrompt(job, notEnglish: wrong), names).answer(from: runLLM, llm: llm)
             guard isCurrent(job.id) else { return }
             llm.noteSuccess()
             guard let list = Self.object(raw)?["folders"] as? [Any] else { throw Unreadable() }
@@ -341,7 +341,7 @@ final class FolderSorter: ObservableObject {
         let folders = available(job)
         guard !recordings.isEmpty, !folders.isEmpty else { return finish() }
         let list = recordings.enumerated().map { Self.describe($1, number: $0 + 1) }.joined(separator: "\n\n")
-        let raw = try await runLLM(call(filingPrompt(job, folders), list))
+        let raw = try await call(filingPrompt(job, folders), list).answer(from: runLLM, llm: llm)
         guard isCurrent(job.id), var now = self.job else { return }
         llm.noteSuccess()
         guard let answers = Self.object(raw),

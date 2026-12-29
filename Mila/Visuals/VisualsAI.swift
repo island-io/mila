@@ -13,19 +13,23 @@ enum VisualsAI {
         { prompt, transcript in
             let tool = llm.tool, isEndpoint = tool == .openaiCompatible
             do {
-                let answer = try await LLMRunner.run(
-                    tool: tool,
-                    prompt: fullPrompt(prompt, llm: llm),
-                    transcript: transcript,
-                    executablePathOverride: llm.executablePath.isEmpty ? nil : llm.executablePath,
-                    model: llm.model(for: .summary, liveAI: liveAI),
-                    extraArgs: noToolsArguments(tool) + llm.extraArgsTokens,
-                    timeout: min(llm.cliTimeout, timeout),
-                    openAIBaseURL: isEndpoint ? llm.openAIBaseURL : nil,
-                    openAIAPIKey: isEndpoint ? llm.openAIAPIKey : nil,
-                    jsonMode: isEndpoint,
-                    temperature: isEndpoint ? 0.2 : nil,
-                    feature: .visuals)
+                let answer = try await llm.withModel(llm.modelChoice(for: .summary, liveAI: liveAI)) { model in
+                    try await LLMRunner.run(
+                        tool: tool,
+                        prompt: fullPrompt(prompt, llm: llm),
+                        transcript: transcript,
+                        executablePathOverride: llm.executablePath.isEmpty ? nil : llm.executablePath,
+                        model: model,
+                        extraArgs: noToolsArguments(tool) + llm.extraArgsTokens,
+                        timeout: min(llm.cliTimeout, timeout),
+                        openAIBaseURL: isEndpoint ? llm.openAIBaseURL : nil,
+                        openAIAPIKey: isEndpoint ? llm.openAIAPIKey : nil,
+                        jsonMode: isEndpoint,
+                        // Small models on the user's Mac need it. Models that
+                        // think before they answer can refuse it.
+                        temperature: isEndpoint && OpenAILocality.isLocal(baseURL: llm.openAIBaseURL) ? 0.2 : nil,
+                        feature: .visuals)
+                }
                 llm.noteSuccess()
                 return answer
             } catch {

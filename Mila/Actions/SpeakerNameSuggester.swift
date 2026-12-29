@@ -58,7 +58,7 @@ final class SpeakerNameSuggester {
         let prompt: String
         let transcript: String
         let executablePathOverride: String?
-        let model: String?
+        var model: String?
         let extraArgs: [String]
         let timeout: TimeInterval
         let openAIBaseURL: String?
@@ -224,6 +224,7 @@ final class SpeakerNameSuggester {
         guard !unnamed.isEmpty else { return }
 
         let tool = llmSettings.tool
+        let choice = llmSettings.modelChoice(for: .short, liveAI: liveAISettings)
         let call = Call(
             tool: tool,
             prompt: SummaryPromptContext.prompt(
@@ -231,7 +232,7 @@ final class SpeakerNameSuggester {
                 withContext: SummaryPromptContext.background(aboutMe: llmSettings.aboutMe, file: nil)),
             transcript: Self.labeledTranscript(for: live),
             executablePathOverride: llmSettings.executablePath.isEmpty ? nil : llmSettings.executablePath,
-            model: llmSettings.model(for: .short, liveAI: liveAISettings),
+            model: choice.name,
             extraArgs: llmSettings.extraArgsTokens,
             timeout: llmSettings.cliTimeout,
             openAIBaseURL: llmSettings.openAIBaseURL,
@@ -240,13 +241,18 @@ final class SpeakerNameSuggester {
         let snapshot = Snapshot(live)
         let token = UUID()
         let runLLM = self.runLLM
+        let llm = llmSettings
         suggesterLog.log("started \(Self.shortID(id), privacy: .public) unnamed=\(unnamed.count, privacy: .public)")
 
         let task = Task { @MainActor [weak self] in
             defer { self?.runEnded(id: id, token: token) }
             let raw: String
             do {
-                raw = try await runLLM(call)
+                raw = try await llm.withModel(choice) { model in
+                    var call = call
+                    call.model = model
+                    return try await runLLM(call)
+                }
             } catch {
                 // `logMessage(for:)`, never `localizedDescription`: a CLI's
                 // stderr can echo the prompt, i.e. the transcript (#193).

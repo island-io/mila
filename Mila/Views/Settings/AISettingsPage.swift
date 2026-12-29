@@ -32,6 +32,7 @@ struct AISettingsPage: View {
                         .buttonStyle(.milaPlain)
                         .accessibilityIdentifier("ai.disconnect")
                 }
+                AIModelRow()
                 about
                 if liveAI.allowsVisuals { drawing }
                 outputLanguage
@@ -169,7 +170,6 @@ private struct AIAdvancedOptions: View {
     @State private var showCheck = false
 
     var body: some View {
-        if !settings.isOpenAICompatible { modelRow }
         SettingsRow(title: "Give up after", detail: "For slow models or long meetings") {
             SettingsStepper(label: "Give up after", value: timeoutText,
                             number: Binding(get: { settings.cliTimeout },
@@ -196,53 +196,6 @@ private struct AIAdvancedOptions: View {
 
         if settings.tool == .claude { ManagedClaudeRow() }
         check
-    }
-
-    // MARK: Model
-
-    @ViewBuilder
-    private var modelRow: some View {
-        SettingsRow(title: "Model",
-                    detail: isManaged ? nil : "Leave on automatic unless you want a cheaper one",
-                    managed: isManaged ? .liveAIModel : nil) {
-            if settings.tool == .claude {
-                SettingsMenu(label: "Model", value: claudeModelName) {
-                    Picker("Model", selection: model) {
-                        Text("Automatic").tag("")
-                        ForEach(Self.claudeModels, id: \.self) { Text($0.capitalized).tag($0) }
-                        if !isListedModel { Text(model.wrappedValue).tag(model.wrappedValue) }
-                    }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
-                }
-                .disabled(isManaged)
-                .accessibilityIdentifier("ai.model")
-            } else {
-                MilaTextField("Automatic", text: model, width: 200)
-                    .disabled(isManaged)
-                    .accessibilityLabel("Model")
-                    .accessibilityIdentifier("ai.model")
-            }
-        }
-    }
-
-    /// Names the Claude program accepts for the newest model of each kind.
-    private static let claudeModels = ["haiku", "sonnet", "opus"]
-
-    /// The organization's profile sets it.
-    private var isManaged: Bool { liveAI.isManaged(.liveAIModel) }
-
-    private var model: Binding<String> {
-        isManaged ? .constant(liveAI.model) : $settings.modelName
-    }
-
-    private var isListedModel: Bool {
-        model.wrappedValue.isEmpty || Self.claudeModels.contains(model.wrappedValue)
-    }
-
-    private var claudeModelName: String {
-        if model.wrappedValue.isEmpty { return "Automatic" }
-        return isListedModel ? model.wrappedValue.capitalized : model.wrappedValue
     }
 
     private var timeoutText: String {

@@ -5,6 +5,8 @@ struct ToolReply {
     struct Result: Equatable { let tool: String; let text: String; let isError: Bool }
 
     var version = ""
+    /// The one it really uses, which isn't always the one it was asked for.
+    var model = ""
     var servers: [ToolServer] = []
     var results: [Result] = []
     /// The run came to its normal end.
@@ -18,6 +20,7 @@ struct ToolReply {
             switch event["type"] as? String {
             case "system" where event["subtype"] as? String == "init":
                 version = event["claude_code_version"] as? String ?? ""
+                model = event["model"] as? String ?? ""
                 let tools = event["tools"] as? [String] ?? []
                 servers = (event["mcp_servers"] as? [[String: Any]] ?? []).compactMap { server in
                     guard let name = server["name"] as? String else { return nil }

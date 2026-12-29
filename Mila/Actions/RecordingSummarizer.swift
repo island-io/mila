@@ -155,7 +155,7 @@ final class RecordingSummarizer: ObservableObject {
     private struct SummaryInputs: Equatable {
         let tool: LLMTool
         let executableOverride: String?
-        let model: String
+        let model: ModelChoice
         let extraArgs: [String]
         let promptLanguageName: String
         let prompt: String
@@ -650,6 +650,7 @@ final class RecordingSummarizer: ObservableObject {
         // here means the call below doesn't depend on `self` still being
         // alive when the LLM returns.
         let runLLM = self.runLLM
+        let llm = llmSettings
 
         inFlightIDs.insert(id)
         failures[id] = nil
@@ -734,19 +735,22 @@ final class RecordingSummarizer: ObservableObject {
                 let request = callInputs.meeting.isEmpty ? callInputs.prompt : callInputs.meeting + "\n\n" + callInputs.prompt
                 let prompt = SummaryPromptContext.prompt(request, withContext: SummaryPromptContext.background(
                     aboutMe: callInputs.aboutMe, file: context?.text))
-                let raw = try await runLLM(
-                    callInputs.tool,
-                    prompt,
-                    callInputs.transcript,
-                    callInputs.executableOverride,
-                    callInputs.model.isEmpty ? nil : callInputs.model,
-                    callInputs.extraArgs,
-                    timeout,
-                    callInputs.openAIBaseURL,
-                    openAIAPIKey,
-                    false,
-                    nil
-                )
+                let sent = callInputs
+                let raw = try await llm.withModel(sent.model) { model in
+                    try await runLLM(
+                        sent.tool,
+                        prompt,
+                        sent.transcript,
+                        sent.executableOverride,
+                        model,
+                        sent.extraArgs,
+                        timeout,
+                        sent.openAIBaseURL,
+                        openAIAPIKey,
+                        false,
+                        nil
+                    )
+                }
                 self?.llmSettings.noteSuccess()
                 // Split the CLI output into the plain-text summary and the
                 // action-items list. `parseSummaryAndItems` handles the
@@ -905,7 +909,7 @@ final class RecordingSummarizer: ObservableObject {
         let executableOverride = llmSettings.executablePath.isEmpty
             ? nil
             : llmSettings.executablePath
-        let model = llmSettings.model(for: .summary, liveAI: liveAISettings) ?? ""
+        let model = llmSettings.modelChoice(for: .summary, liveAI: liveAISettings)
         // Per-recording override first, then the global setting (with Auto
         // resolved against the transcript text). Resolved ONCE per run; a
         // pick while the call is out is caught by the completion.

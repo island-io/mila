@@ -18,12 +18,13 @@ final class RecordingOrganizer: ObservableObject {
         let summary: String
         let transcript: String
         let executablePath: String?
-        let model: String?
+        var model: String?
         let extraArgs: [String]
         let timeout: TimeInterval
         let openAIBaseURL: String
         let openAIAPIKey: String
         let feature: LLMFeature
+        private let choice: ModelChoice
 
         /// With the user's settings, and what they wrote about themselves
         /// ahead of the prompt.
@@ -36,12 +37,23 @@ final class RecordingOrganizer: ObservableObject {
             self.summary = summary
             self.transcript = transcript
             executablePath = llm.executablePath.isEmpty ? nil : llm.executablePath
-            model = llm.model(for: job, liveAI: liveAI)
+            choice = llm.modelChoice(for: job, liveAI: liveAI)
+            model = choice.name
             extraArgs = llm.extraArgsTokens
             timeout = llm.cliTimeout
             openAIBaseURL = llm.openAIBaseURL
             openAIAPIKey = llm.openAIAPIKey
             self.feature = feature
+        }
+
+        /// The answer, with another model if Mila's default isn't available.
+        @MainActor
+        func answer(from runLLM: RunLLM, llm: LLMSettings) async throws -> String {
+            try await llm.withModel(choice) { model in
+                var call = self
+                call.model = model
+                return try await runLLM(call)
+            }
         }
     }
     typealias RunLLM = @MainActor (Call) async throws -> String
@@ -329,7 +341,7 @@ final class RecordingOrganizer: ObservableObject {
             for: .short, feature: .name, llm: llm, liveAI: liveAI)
         failures[id] = nil
         do {
-            let raw = try await runLLM(call)
+            let raw = try await call.answer(from: runLLM, llm: llm)
             guard !isOver() else { return true }
             llm.noteSuccess()
             guard var answer = Answer(raw) else { throw LLMRunnerError.emptyOutput }
@@ -410,7 +422,7 @@ final class RecordingOrganizer: ObservableObject {
                 """,
             transcript: name, for: .short, feature: .name, llm: llm, liveAI: liveAI)
         do {
-            let english = Answer(try await runLLM(call))?.newFolder ?? ""
+            let english = Answer(try await call.answer(from: runLLM, llm: llm))?.newFolder ?? ""
             return Self.isInLatinLetters(english) ? english : ""
         } catch {
             organizerLog.error("folder name: \(LLMRunnerError.logMessage(for: error), privacy: .public)")

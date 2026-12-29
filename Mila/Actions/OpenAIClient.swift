@@ -212,22 +212,9 @@ enum OpenAIClient {
                             apiKey: String,
                             jsonMode: Bool,
                             temperature: Double?) throws -> URLRequest {
-        let trimmedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(trimmedBase)/chat/completions"),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = url.host, !host.isEmpty
-        else {
-            throw OpenAIRequestError.invalidEndpoint(trimmedBase)
-        }
-        var request = URLRequest(url: url)
+        var request = try request(baseURL: baseURL, path: "chat/completions", apiKey: apiKey)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedKey.isEmpty {
-            request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
-        }
 
         let body = OpenAIChatRequest(
             model: model.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -244,6 +231,31 @@ enum OpenAIClient {
         // request that the endpoint rejects with an unhelpful 400. The function
         // already throws, so let the encoding error surface.
         request.httpBody = try JSONEncoder().encode(body)
+        return request
+    }
+
+    /// `GET {baseURL}/models`: what the server has.
+    static func modelsRequest(baseURL: String, apiKey: String) throws -> URLRequest {
+        var request = try request(baseURL: baseURL, path: "models", apiKey: apiKey)
+        request.timeoutInterval = 10
+        return request
+    }
+
+    private static func request(baseURL: String, path: String, apiKey: String) throws -> URLRequest {
+        let trimmedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(trimmedBase)/\(path)"),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty
+        else {
+            throw OpenAIRequestError.invalidEndpoint(trimmedBase)
+        }
+        var request = URLRequest(url: url)
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+        }
         return request
     }
 
