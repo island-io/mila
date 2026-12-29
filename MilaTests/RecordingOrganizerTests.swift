@@ -512,7 +512,7 @@ final class RecordingOrganizerTests: XCTestCase {
             XCTAssertEqual(RecordingOrganizer.recordingName(from: raw), "Launch plan", raw)
             if raw.contains("**") { XCTAssertTrue(RecordingOrganizer.isUncleanedAnswer(raw), raw) }
         }
-        for name in ["**Q3** review", "Review **Q3**", "Title: Launch plan", "2 ** 8"] {
+        for name in ["**Q3** review", "Review **Q3**", "**Q3** review **final**", "Title: Launch plan", "2 ** 8"] {
             XCTAssertFalse(RecordingOrganizer.isUncleanedAnswer(name), "may be what the user typed: \(name)")
         }
         for name in ["Launch: the plan", "Naming the new product", "Domain name: what we pay"] {

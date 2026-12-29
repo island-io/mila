@@ -697,7 +697,7 @@ final class RecordingOrganizer: ObservableObject {
     /// A name an older version took from an AI's answer as it came: all of it
     /// bold, or with a bold label or a label ahead of it.
     nonisolated static func isUncleanedAnswer(_ name: String) -> Bool {
-        name.range(of: #"^(?:\*\*.*\*\*|\*\*[^*:]{1,30}(?::\*\*|\*\*:).*|[^*:]{1,30}:\s*\*\*.*)$"#, options: .regularExpression) != nil
+        name.range(of: #"^(?:\*\*[^*]+\*\*|\*\*[^*:]{1,30}(?::\*\*|\*\*:).*|[^*:]{1,30}:\s*\*\*.*)$"#, options: .regularExpression) != nil
     }
 
     /// The existing folder this name means, ignoring case, spaces,
