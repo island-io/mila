@@ -2,7 +2,7 @@ import SwiftUI
 
 /// The "Summary language" submenu: Default (the global Settings → AI
 /// → Output language value) plus the languages in the user's menus, with a ✓ on
-/// whichever is in force for this recording. Picking an entry persists the
+/// whichever the summary shown is written in. Picking an entry persists the
 /// choice on the recording AND regenerates its summary + action items right
 /// away; picking the ✓'d entry again does nothing. Every host's `onPick`
 /// routes to `RecordingSummarizer.setSummaryLanguage(_:for:)`, which owns
@@ -14,8 +14,7 @@ import SwiftUI
 /// ✓-prefixed `Button`s rather than a `Picker`: the selection is OPTIONAL
 /// (nil = Default), which a `Picker` over a non-optional enum doesn't model.
 struct SummaryLanguageMenu: View {
-    /// The recording's current override; nil = following the global setting.
-    let current: RecordingLanguage?
+    let current: SummaryLanguageChoice
     /// The global output language, shown in the Default entry's label so the
     /// user can see what "Default" will actually produce.
     let global: LiveAISettings.OutputLanguage
@@ -29,13 +28,13 @@ struct SummaryLanguageMenu: View {
 
     var body: some View {
         Menu("Summary language") {
-            Button(label("Default (\(global.displayName))", selected: current == nil)) {
+            Button(label("Default (\(global.displayName))", selected: current == .standard)) {
                 onPick(nil)
             }
             .accessibilityIdentifier("summaryLanguage.default")
             Divider()
             ForEach(languages) { lang in
-                Button(label("\(lang.displayName)", selected: current == lang)) {
+                Button(label("\(lang.displayName)", selected: current == .language(lang))) {
                     onPick(lang)
                 }
                 .accessibilityIdentifier("summaryLanguage.\(lang.rawValue)")

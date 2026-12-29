@@ -372,8 +372,9 @@ struct RecordingDetailView: View {
                         onRegenerateSummary: canRegenerateSummary ? { summarizer.regenerate(recording) } : nil,
                         isSummarizing: summarizer.isSummarizing(recording.id),
                         summaryLanguage: recording.summaryLanguageOverride,
+                        shownSummaryLanguage: shownSummaryLanguage,
                         globalOutputLanguage: liveAI.outputLanguage,
-                        languages: languageSettings.choices(with: recording.summaryLanguageOverride),
+                        languages: summaryLanguages,
                         onSetSummaryLanguage: canRegenerateSummary
                             ? { summarizer.setSummaryLanguage($0, for: recording.id) }
                             : nil,
@@ -407,10 +408,26 @@ struct RecordingDetailView: View {
         }
     }
 
-    /// Click-to-edit title. Pressing Return or losing focus commits the new
-    /// title via `store.rename`. Escape reverts without saving. The display
-    /// state intentionally does not look like a TextField until the user
-    /// clicks it — we don't want a 20pt input bar dominating the header.
+    /// The user's languages, with the one that is ticked and the one asked for.
+    private var summaryLanguages: [RecordingLanguage] {
+        let languages = languageSettings.choices(with: recording.summaryLanguageOverride)
+        guard let shown = shownSummaryLanguage.language, !languages.contains(shown) else { return languages }
+        return languages + [shown]
+    }
+
+    /// The language to tick. While a summary is being written, the one it
+    /// will be in.
+    private var shownSummaryLanguage: SummaryLanguageChoice {
+        summarizer.isSummarizing(recording.id)
+            ? SummaryLanguageChoice(recording.summaryLanguageOverride)
+            : reading.summaryLanguage(of: recording, global: liveAI.outputLanguage)
+    }
+
+    /// Click-to-edit title. Pressing Return, a click anywhere else or losing
+    /// focus commits the new title via `store.rename`. Escape reverts without
+    /// saving. The display state intentionally does not look like a TextField
+    /// until the user clicks it — we don't want a 20pt input bar dominating the
+    /// header.
     private var titleEditor: some View {
         Group {
             if isEditingTitle {

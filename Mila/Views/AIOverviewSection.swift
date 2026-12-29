@@ -16,6 +16,8 @@ struct AIOverviewSection: View {
     var isSummarizing: Bool = false
     /// The recording's own summary language (nil = the one in Settings).
     var summaryLanguage: RecordingLanguage? = nil
+    /// What to tick instead when the summary isn't written in that language.
+    var shownSummaryLanguage: SummaryLanguageChoice? = nil
     var globalOutputLanguage: LiveAISettings.OutputLanguage = .auto
     /// What the summary language menu offers.
     var languages: [RecordingLanguage] = [.hebrew, .english]
@@ -106,7 +108,7 @@ struct AIOverviewSection: View {
                     .accessibilityIdentifier("detail.summary.regenerate")
             }
             if let onSetSummaryLanguage {
-                SummaryLanguageMenu(current: summaryLanguage,
+                SummaryLanguageMenu(current: shownSummaryLanguage ?? SummaryLanguageChoice(summaryLanguage),
                                     global: globalOutputLanguage,
                                     languages: languages,
                                     // Not while one is being written: picking

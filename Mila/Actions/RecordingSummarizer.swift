@@ -507,9 +507,15 @@ final class RecordingSummarizer: ObservableObject {
     /// forever — and the TYPED override decides whether to regenerate, so
     /// that clean-up does not cost an LLM call for a summary that would come
     /// back in the same language.
+    ///
+    /// Picking the stored language again counts when the summary isn't written
+    /// in it: the first try failed, or Mila was closed before it was done.
     func setSummaryLanguage(_ language: RecordingLanguage?, for recordingID: UUID) {
         guard let live = liveRecording(recordingID) else { return }
         let code = language?.rawValue
+        let isMissing = !isSummarizing(recordingID)
+            && SummaryLanguageChoice.shown(for: live, global: liveAISettings.outputLanguage) != SummaryLanguageChoice(language)
+        if live.summaryLanguage == code, isMissing { return regenerate(live) }
         guard live.summaryLanguage != code else {
             summarizerLog.log("summary language \(self.shortID(recordingID), privacy: .public): unchanged — nothing to do")
             return
@@ -1124,15 +1130,18 @@ final class RecordingSummarizer: ObservableObject {
     /// `{{LANGUAGE}}` and appended by `promptWithActionItems`.
     static func promptLanguageName(for recording: Recording,
                                    global: LiveAISettings.OutputLanguage) -> String {
-        if let override = recording.summaryLanguageOverride {
-            return override.displayName
-        }
-        if let language = global.language { return language.displayName }
+        promptLanguage(for: recording, global: global).displayName
+    }
+
+    static func promptLanguage(for recording: Recording,
+                               global: LiveAISettings.OutputLanguage) -> RecordingLanguage {
+        if let override = recording.summaryLanguageOverride { return override }
+        if let language = global.language { return language }
         // Between Hebrew and English the text decides, because people forget
         // the menu. Whisper writes any other language only when it was chosen.
         if let spoken = RecordingLanguage.known(recording.transcriptLanguage),
-           spoken != .hebrew, spoken != .english { return spoken.displayName }
-        return recording.fullText.isPredominantlyHebrew ? "Hebrew" : "English"
+           spoken != .hebrew, spoken != .english { return spoken }
+        return recording.fullText.isPredominantlyHebrew ? .hebrew : .english
     }
 
     /// The one line that always carries the output language to the model.

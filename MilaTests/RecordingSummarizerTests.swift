@@ -2553,6 +2553,30 @@ final class RecordingSummarizerTests: XCTestCase {
         XCTAssertTrue(TranscriptionService.isRetranscription(hadSummaryBeforeRun: false, persisted: row))
     }
 
+    /// The choice is stored before anything is written. When that failed, or
+    /// Mila was closed, picking the language again has to write it.
+    func test_picking_a_language_again_writes_a_summary_that_was_never_written() async throws {
+        llm.tool = .claude
+        var calls = 0
+        useStubRunner { _, _, _, _, _, _, _, _, _, _, _ in
+            calls += 1
+            return "הצוות החליט להשיק את התוכנית החדשה בשבוע הבא, ודנה תכין את המצגת."
+        }
+        let rec = try addRecording(named: "Again", text: "we discussed the roadmap")
+        var summarized = rec
+        summarized.summary = "The team agreed to ship the new plan next week, and Dana will prepare the slides."
+        summarized.summaryLanguage = "he"
+        store.update(summarized)
+
+        summarizer.setSummaryLanguage(.hebrew, for: rec.id)
+        await summarizer.awaitInFlight(rec.id)
+        XCTAssertEqual(calls, 1)
+        // Now it is in Hebrew, and picking it does nothing.
+        summarizer.setSummaryLanguage(.hebrew, for: rec.id)
+        XCTAssertFalse(summarizer.isSummarizing(rec.id))
+        XCTAssertEqual(calls, 1)
+    }
+
     /// Re-picking the entry that is already ✓'d — Default while no override
     /// is set, or the language already in force — must neither write the row
     /// nor start an LLM call. The menu's job is to CHANGE the language;
