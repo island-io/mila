@@ -44,7 +44,7 @@ private struct DictationShortcutRows: View {
             ForEach(HotkeyAction.allCases) { action in
                 SettingsRow(title: action.settingsTitle, detail: detail(for: action)) {
                     if hotkeys.binding(for: action) != HotkeyAction.defaults[action], recordingAction != action {
-                        Button("Reset") { hotkeys.resetToDefault(action); lastError = nil }
+                        Button("Reset") { reset(action) }
                             .buttonStyle(.milaPlain)
                             .accessibilityLabel("Reset \(action.settingsTitle)")
                     }
@@ -88,19 +88,29 @@ private struct DictationShortcutRows: View {
             lastError = "Include at least one of ⌘, ⌃ or ⌥."
             return
         }
-        if let other = HotkeyAction.allCases.first(where: { $0 != action && hotkeys.binding(for: $0) == binding }) {
-            lastError = "\(binding.displayName) is already used for “\(other.settingsTitle)”."
-            return
+        if isFree(binding, for: action) { hotkeys.setBinding(binding, for: action) }
+    }
+
+    private func reset(_ action: HotkeyAction) {
+        guard let original = HotkeyAction.defaults[action], isFree(original, for: action) else { return }
+        hotkeys.resetToDefault(action)
+    }
+
+    /// Whether `action` can get this shortcut. Says why when it can't.
+    private func isFree(_ binding: HotkeyBinding, for action: HotkeyAction) -> Bool {
+        if let other = hotkeys.action(using: binding, besides: action) {
+            lastError = "\(binding.displayName) is already used for “\(other.settingsTitle)”. Change that one first."
+            return false
         }
         lastError = nil
-        guard binding != hotkeys.binding(for: action) else { return }
+        guard binding != hotkeys.binding(for: action) else { return false }
         // Checked before saving: a saved shortcut that can't be registered
         // looks fine and does nothing.
         guard HotkeyManager.shared.canRegister(binding) else {
             lastError = "\(binding.displayName) is used by another app or by macOS. Choose another."
-            return
+            return false
         }
-        hotkeys.setBinding(binding, for: action)
+        return true
     }
 }
 

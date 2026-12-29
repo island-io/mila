@@ -57,6 +57,22 @@ final class HotkeySettingsTests: XCTestCase {
                        HotkeyAction.defaults[.dictateEnglish]!)
     }
 
+    func test_reset_is_refused_while_the_other_action_uses_the_default() {
+        let settings = HotkeySettings(defaults: defaults)
+        let original = HotkeyAction.defaults[.dictateEnglish]!
+        let custom = HotkeyBinding(keyCode: UInt32(kVK_F5), modifiers: UInt32(cmdKey))
+        settings.setBinding(custom, for: .dictateEnglish)
+        settings.setBinding(original, for: .dictateHebrew)
+
+        settings.resetToDefault(.dictateEnglish)
+        XCTAssertEqual(settings.binding(for: .dictateEnglish), custom)
+        XCTAssertEqual(HotkeySettings(defaults: defaults).binding(for: .dictateEnglish), custom)
+
+        settings.resetToDefault(.dictateHebrew)
+        settings.resetToDefault(.dictateEnglish)
+        XCTAssertEqual(settings.binding(for: .dictateEnglish), original, "the other one was changed first")
+    }
+
     func test_display_name_uses_modifier_glyphs_in_canonical_order() {
         let binding = HotkeyBinding(
             keyCode: UInt32(kVK_ANSI_2),

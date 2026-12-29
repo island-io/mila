@@ -136,8 +136,8 @@ final class DictationController: ObservableObject {
 
     private let store: RecordingStore
     private let transcription: TranscriptionService
-    private let hotkeySettings: HotkeySettings
     private var bindingsObserver: AnyCancellable?
+    private let registerHotkey: (HotkeyAction, HotkeyBinding, @escaping () -> Void) -> Void
     /// Late-bound by MilaApp. Enforces the storage cap for dictation too,
     /// so a full library blocks new clips consistently with Settings copy.
     var storageSettings: RecordingStorageSettings?
@@ -152,6 +152,7 @@ final class DictationController: ObservableObject {
          hotkeySettings: HotkeySettings,
          liveTranscriber: LiveTranscriber,
          registersHotkeys: Bool = true,
+         registerHotkey: ((HotkeyAction, HotkeyBinding, @escaping () -> Void) -> Void)? = nil,
          promptsForAccessibility: Bool = true,
          requestMicAccess: (@MainActor () async -> Bool)? = nil,
          startRecorder: (@MainActor (CaptureStartCancellation) async throws -> Void)? = nil,
@@ -166,21 +167,19 @@ final class DictationController: ObservableObject {
         self.promptsForAccessibility = promptsForAccessibility
         self.store = store
         self.transcription = transcription
-        self.hotkeySettings = hotkeySettings
         self.liveTranscriber = liveTranscriber
+        self.registerHotkey = registerHotkey ?? { HotkeyManager.shared.register($0, binding: $1, onPressed: $2) }
         guard registersHotkeys else { return }
-        registerHotkeys()
-        bindingsObserver = hotkeySettings.$bindings
-            .dropFirst()
-            .sink { [weak self] _ in self?.registerHotkeys() }
+        // It comes with the new bindings before `hotkeySettings` has them,
+        // so they are passed on and not read from there.
+        bindingsObserver = hotkeySettings.$bindings.sink { [weak self] in self?.registerHotkeys($0) }
     }
 
     // MARK: - Hotkey wiring
 
-    private func registerHotkeys() {
-        for action in HotkeyAction.allCases {
-            let binding = hotkeySettings.binding(for: action)
-            HotkeyManager.shared.register(action, binding: binding) { [weak self] in
+    private func registerHotkeys(_ bindings: [HotkeyAction: HotkeyBinding]) {
+        for (action, binding) in bindings {
+            registerHotkey(action, binding) { [weak self] in
                 Task { await self?.toggle(action: action) }
             }
         }

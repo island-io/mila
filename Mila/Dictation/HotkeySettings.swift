@@ -39,12 +39,22 @@ final class HotkeySettings: ObservableObject {
         Self.save(binding, action: action, into: defaults)
     }
 
-    /// Restore the action to its compiled-in default.
-    func resetToDefault(_ action: HotkeyAction) {
+    /// The other action that has this shortcut. Two with the same one would
+    /// leave one of them dead.
+    func action(using binding: HotkeyBinding, besides action: HotkeyAction) -> HotkeyAction? {
+        HotkeyAction.allCases.first { $0 != action && self.binding(for: $0) == binding }
+    }
+
+    /// Restore the action to its compiled-in default. False, and nothing
+    /// changes, when the other action uses that one now.
+    @discardableResult
+    func resetToDefault(_ action: HotkeyAction) -> Bool {
         if let fallback = HotkeyAction.defaults[action] {
+            guard self.action(using: fallback, besides: action) == nil else { return false }
             setBinding(fallback, for: action)
         }
         defaults.removeObject(forKey: Self.key(action: action))
+        return true
     }
 
     // MARK: - Storage
