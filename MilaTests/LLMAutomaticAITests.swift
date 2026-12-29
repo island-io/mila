@@ -135,7 +135,7 @@ final class LLMAutomaticAITests: XCTestCase {
             await way(llm)
             XCTAssertTrue(llm.runsByItself, name)
             for llm in [llm, settings()] {
-                XCTAssertGreaterThanOrEqual(llm.automaticSince ?? .distantPast, before.addingTimeInterval(-0.001), name)
+                XCTAssertGreaterThanOrEqual(llm.automaticSince ?? .distantPast, before.addingTimeInterval(-1), name)
             }
         }
     }
@@ -197,7 +197,7 @@ final class LLMAutomaticAITests: XCTestCase {
             llm.tool = .gemini
             XCTAssertTrue(llm.runsByItself)
             for llm in [llm, settings()] {
-                XCTAssertGreaterThanOrEqual(llm.automaticSince ?? .distantPast, before.addingTimeInterval(-0.001), tool)
+                XCTAssertGreaterThanOrEqual(llm.automaticSince ?? .distantPast, before.addingTimeInterval(-1), tool)
             }
         }
     }

@@ -365,8 +365,11 @@ final class LLMSettings: ObservableObject {
     private(set) var automaticSince: Date?
 
     private func leaveEarlierRecordingsAlone(now: Date = Date()) {
-        automaticSince = now
-        defaults.set(now.timeIntervalSince1970, forKey: Keys.automaticSince)
+        // Whole seconds, as recordings.json saves dates: after a relaunch a
+        // recording from the same second must not look older.
+        let since = now.timeIntervalSince1970.rounded(.down)
+        automaticSince = Date(timeIntervalSince1970: since)
+        defaults.set(since, forKey: Keys.automaticSince)
     }
 
     /// Answers the notice.
