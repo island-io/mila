@@ -116,7 +116,7 @@ struct AIModelRow: View {
 
     private var detail: String? {
         if isManaged { return nil }
-        return isInOptions ? "Set under Advanced" : "For summaries, names and drawings"
+        return isInOptions ? "Set under Advanced" : settings.modelUse(liveAI: liveAI)
     }
 }
 

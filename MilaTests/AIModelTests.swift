@@ -41,6 +41,21 @@ final class AIModelTests: XCTestCase {
 
     // MARK: - Which model
 
+    /// Settings must not say that the chosen model does what Haiku does.
+    func test_settings_says_what_the_model_is_used_for() {
+        let all = "For summaries, names and drawings"
+        for tool in [LLMTool.claude, .cursor, .gemini, .agy, .openaiCompatible] {
+            llm.tool = tool
+            let isSame = llm.modelChoice(for: .short, liveAI: live) == llm.modelChoice(for: .summary, liveAI: live)
+            XCTAssertEqual(isSame, tool != .claude, "\(tool)")
+            XCTAssertEqual(llm.modelUse(liveAI: live), tool == .claude
+                           ? all + ". Small jobs, like who is speaking, use Haiku." : all, "\(tool)")
+        }
+        llm.tool = .claude
+        llm.modelName = "claude-opus-5-6"
+        XCTAssertEqual(llm.modelUse(liveAI: live), all)
+    }
+
     func test_sorting_uses_claudes_cheapest_model_and_the_same_as_ever_elsewhere() {
         llm.tool = .claude
         XCTAssertEqual(llm.model(for: .sorting, liveAI: live), "claude-haiku-5-5")

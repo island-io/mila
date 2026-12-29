@@ -475,6 +475,15 @@ final class LLMSettings: ObservableObject {
         }
     }
 
+    /// What the model shown in Settings does.
+    func modelUse(liveAI: LiveAISettings) -> String {
+        let all = "For summaries, names and drawings"
+        // Only Claude has a cheaper model for those. A new recording's name
+        // usually comes with its summary.
+        guard modelChoice(for: .short, liveAI: liveAI) != modelChoice(for: .summary, liveAI: liveAI) else { return all }
+        return all + ". Small jobs, like who is speaking, use Haiku."
+    }
+
     /// The user's own options come last on the command line, so they decide.
     var extraArgsNameModel: Bool {
         extraArgsTokens.contains { token in
