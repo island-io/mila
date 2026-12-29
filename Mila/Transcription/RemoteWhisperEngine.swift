@@ -160,12 +160,19 @@ actor RemoteWhisperEngine: RemoteTranscribing {
 
         /// OpenAI says `{"error": {"message": …}}`, other servers
         /// `{"error": …}`, `{"message": …}`, or FastAPI's `{"detail": …}` and
-        /// `{"detail": [{"msg": …}]}`.
+        /// `{"detail": [{"loc": ["body", "model"], "msg": "Field required"}]}`.
+        /// A plain `error` beside a message is only the status: "Bad Request".
         private static func message(in json: Any) -> String? {
             if let text = json as? String { return text.isEmpty ? nil : text }
             if let list = json as? [Any] { return list.lazy.compactMap(message(in:)).first }
             guard let object = json as? [String: Any] else { return nil }
-            return ["error", "message", "detail", "msg"].lazy.compactMap { object[$0].flatMap(message(in:)) }.first
+            if let text = object["msg"] as? String, !text.isEmpty,
+               let field = (object["loc"] as? [Any])?.compactMap({ $0 as? String }).last, field != "body" {
+                return "\(field): \(text)"
+            }
+            let keys = ["message", "detail", "msg"]
+            return (object["error"] is String ? keys + ["error"] : ["error"] + keys)
+                .lazy.compactMap { object[$0].flatMap(message(in:)) }.first
         }
     }
 
