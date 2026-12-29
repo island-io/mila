@@ -310,6 +310,21 @@ final class FolderSorterTests: XCTestCase {
         XCTAssertFalse(sorter.isActive)
     }
 
+    /// The only folder is removed while the sort is going on.
+    func test_a_sort_with_no_folders_left_knows_all_it_looked_at() async {
+        store.createFolder("Design")
+        folders = ["Design"]
+        for number in 1...25 { add("Dentist \(number)") }
+        before = { [unowned self] call in
+            if !isAboutFolders(call) { store.deleteFolder("Design") }
+            return nil
+        }
+        await sort(.unfiled)
+        XCTAssertEqual(sorter.outcome?.misfits.count, 25)
+        XCTAssertTrue(sorter.foundNoFolderForTheRest)
+        XCTAssertNil(sorter.status, "it isn't running anymore")
+    }
+
     /// Folders the AI makes up while filing are not used.
     func test_only_the_chosen_folders_are_used() async {
         let id = add("Karaoke night"), design = add("Design talk", in: "Work")

@@ -477,7 +477,7 @@ final class FolderSorter: ObservableObject {
         let recordings = Array(remaining(job).prefix(size))
         let folders = available(job)
         guard !folders.isEmpty else {
-            self.job?.misfits = Set(remaining(job).map(\.id))
+            self.job?.misfits?.formUnion(remaining(job).map(\.id))
             return try finish()
         }
         guard !recordings.isEmpty else { return try endOfList() }

@@ -2397,7 +2397,7 @@ final class RecordingStore: ObservableObject {
         }
         // Names older versions took from an AI's answer as they came:
         // `**Suggested title:** "Launch plan"`.
-        for i in decoded.indices where decoded[i].title.contains("**") && !decoded[i].isNamedByUser {
+        for i in decoded.indices where !decoded[i].isNamedByUser && RecordingOrganizer.isUncleanedAnswer(decoded[i].title) {
             let name = RecordingOrganizer.recordingName(from: decoded[i].title)
             guard !name.isEmpty else { continue }
             decoded[i].title = name

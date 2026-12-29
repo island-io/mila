@@ -684,12 +684,20 @@ final class RecordingOrganizer: ObservableObject {
         return String(text.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`“”*_. ")).prefix(120))
     }
 
+    nonisolated private static let nameLabel = #"^(?:here(?:['’]s| is) )?(?:an? |the )?(?:(?:suggested|recommended|proposed|meeting|recording) )*(?:title|name)(?: options?)?\s*:|^i['’]d suggest\s*:|^(?:הצע(?:ת |ה ל))?כותרת(?: מוצעת)?\s*:"#
+
     /// A name for a recording, without the label a chatty answer puts ahead of
     /// it. Empty when the line only introduces a list of names.
     nonisolated static func recordingName(from raw: String) -> String {
-        let name = title(from: title(from: raw).replacingOccurrences(
-            of: #"^(?:here(?:['’]s| is) )?(?:an? |the )?(?:(?:suggested|proposed|meeting|recording) )*(?:title|name)\s*:"#, with: "", options: [.regularExpression, .caseInsensitive]))
+        let name = title(from: title(from: raw.replacingOccurrences(of: "**", with: "")).replacingOccurrences(
+            of: nameLabel, with: "", options: [.regularExpression, .caseInsensitive]))
         return name.hasSuffix(":") ? "" : name
+    }
+
+    /// A name an older version took from an AI's answer as it came: all of it
+    /// bold, or with a bold label or a label ahead of it.
+    nonisolated static func isUncleanedAnswer(_ name: String) -> Bool {
+        name.range(of: #"^(?:\*\*.*\*\*|\*\*[^*:]{1,30}(?::\*\*|\*\*:).*|[^*:]{1,30}:\s*\*\*.*)$"#, options: .regularExpression) != nil
     }
 
     /// The existing folder this name means, ignoring case, spaces,

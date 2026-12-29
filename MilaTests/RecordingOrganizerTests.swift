@@ -507,8 +507,13 @@ final class RecordingOrganizerTests: XCTestCase {
 
     func test_a_label_is_not_part_of_the_name() {
         for raw in ["**Suggested title:** \"Launch plan\"", "Suggested title: Launch plan", "Title: **Launch plan**",
-                    "Here's a title: **\"Launch plan\"**", "**Suggested title: \"Launch plan\"**"] {
+                    "Here's a title: **\"Launch plan\"**", "**Suggested title: \"Launch plan\"**", "**Title**: Launch plan", "Title: **Launch** plan",
+                    "**הצעת כותרת:** Launch plan", "הצעה לכותרת: **Launch plan**", "I'd suggest: **Launch plan**"] {
             XCTAssertEqual(RecordingOrganizer.recordingName(from: raw), "Launch plan", raw)
+            if raw.contains("**") { XCTAssertTrue(RecordingOrganizer.isUncleanedAnswer(raw), raw) }
+        }
+        for name in ["**Q3** review", "Review **Q3**", "Title: Launch plan", "2 ** 8"] {
+            XCTAssertFalse(RecordingOrganizer.isUncleanedAnswer(name), "may be what the user typed: \(name)")
         }
         for name in ["Launch: the plan", "Naming the new product", "Domain name: what we pay"] {
             XCTAssertEqual(RecordingOrganizer.recordingName(from: name), name)
