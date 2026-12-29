@@ -159,7 +159,7 @@ final class RecordingOrganizer: ObservableObject {
         suggestName = { [weak saveDialog] in saveDialog?.suggest($1, for: $0) }
         writeSummary = { [weak summarizer] in summarizer?.regenerate($0) }
         summarizer.nameAndFolderRules = { [weak self] in self?.summaryRules(for: $0) }
-        summarizer.onNameAndFolder = { [weak self] in self?.received($1, for: $0) }
+        summarizer.onNameAndFolder = { [weak self] in self?.received($1, for: $0, folders: $2) }
     }
 
     // MARK: - When to run
@@ -255,9 +255,10 @@ final class RecordingOrganizer: ObservableObject {
 
     // MARK: - With the summary
 
-    /// What to ask for in the call that writes this recording's summary, and
-    /// whether a name is part of it. Nil when there is nothing to ask.
-    func summaryRules(for recording: Recording) -> (text: String, asksName: Bool)? {
+    /// What to ask for in the call that writes this recording's summary,
+    /// whether a name is part of it, and the folders there are now. Nil when
+    /// there is nothing to ask.
+    func summaryRules(for recording: Recording) -> (text: String, asksName: Bool, folders: [String])? {
         guard let pending = recording.pendingOrganizing, !pending.isGivenUp,
               !(pending.isRedo == true && recording.isRetranscriptionInFlight) else { return nil }
         let name = pending.wantsName && recording.title == pending.defaultTitle
@@ -277,11 +278,14 @@ final class RecordingOrganizer: ObservableObject {
         if !pending.wantsName || recording.title != pending.defaultTitle {
             parts.append("The recording's name: \(Self.title(from: recording.title))")
         }
-        return (parts.joined(separator: "\n\n"), name)
+        return (parts.joined(separator: "\n\n"), name, store.folders)
     }
 
-    /// What the summary's call answered to `summaryRules`.
-    func received(_ answer: Answer, for id: UUID) {
+    /// What the summary's call answered to `summaryRules`, and the folders it
+    /// could choose from.
+    func received(_ answer: Answer, for id: UUID, folders: [String]) {
+        var answer = answer
+        answer.choices = folders
         guard let recording = store.recordings.first(where: { $0.id == id }), let pending = recording.pendingOrganizing,
               // About the old transcript.
               !(pending.isRedo == true && recording.isRetranscriptionInFlight) else { return }
@@ -405,7 +409,8 @@ final class RecordingOrganizer: ObservableObject {
                 rename(current, to: answer.name)
                 store.setPendingOrganizing(for: id) { $0?.wantsName = false }
             }
-            guard needsFolder() else { return }
+            // Without clearing `wantsFolder`: asked again below.
+            guard needsFolder(), !missedAFolder(answer) else { return }
             var answer = answer
             answer.newFolder = await inEnglish(answer)
             // In Recently Deleted by now: it still wants one after Undo.
@@ -429,7 +434,7 @@ final class RecordingOrganizer: ObservableObject {
         if failures[id] != nil { failures[id] = nil }
         defer { if naming == id { naming = nil } }
         do {
-            var hadNoName = answer != nil
+            var hadNoName = answer != nil && needsName()
             for attempt in 1...2 where hasText && !isOver() && (needsName() || needsFolder()) {
                 if needsName(), naming != id { naming = id }
                 let call = Call(
@@ -501,6 +506,15 @@ final class RecordingOrganizer: ObservableObject {
                   current.title == title else { return }
             store.rename(current, to: old)
         }
+    }
+
+    /// Summaries are written side by side. This one wants a new folder, and
+    /// since it was asked for another was made that may be the same thing.
+    private func missedAFolder(_ answer: Answer) -> Bool {
+        guard let choices = answer.choices, !answer.newFolder.isEmpty,
+              Self.match(answer.folder, in: store.folders) == nil,
+              Self.match(answer.newFolder, in: store.folders) == nil else { return false }
+        return !Set(store.folders).isSubset(of: choices)
     }
 
     private func file(_ id: UUID, _ answer: Answer) {
@@ -626,6 +640,8 @@ final class RecordingOrganizer: ObservableObject {
         var name = ""
         var folder = ""
         var newFolder = ""
+        /// The folders there were when a summary's call was made.
+        var choices: [String]?
 
         static let format = #"{"name": "", "folder": "", "new_folder": ""}"#
         /// Ahead of it in a summary's answer.

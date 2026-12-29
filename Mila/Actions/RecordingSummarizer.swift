@@ -98,10 +98,10 @@ final class RecordingSummarizer: ObservableObject {
 
     /// What to ask for besides the summary: a name and a folder for the
     /// recording (`RecordingOrganizer.summaryRules`).
-    var nameAndFolderRules: (Recording) -> (text: String, asksName: Bool)? = { _ in nil }
-    /// The answer to that, just before `onSummaryFinished`. Not called when
-    /// there was none.
-    var onNameAndFolder: (UUID, RecordingOrganizer.Answer) -> Void = { _, _ in }
+    var nameAndFolderRules: (Recording) -> (text: String, asksName: Bool, folders: [String])? = { _ in nil }
+    /// The answer to that, with the folders from the rules, just before
+    /// `onSummaryFinished`. Not called when there was none.
+    var onNameAndFolder: (UUID, RecordingOrganizer.Answer, [String]) -> Void = { _, _, _ in }
 
     private var inFlight: [UUID: InFlightRun] = [:]
 
@@ -180,6 +180,7 @@ final class RecordingSummarizer: ObservableObject {
         struct Extra: Equatable {
             let rules: String
             let asksName: Bool
+            let folders: [String]
             static func == (_: Extra, _: Extra) -> Bool { true }
         }
     }
@@ -794,7 +795,7 @@ final class RecordingSummarizer: ObservableObject {
                     case .proceed: break
                     }
                     self.failures[id] = "The AI sent an answer Mila couldn't read."
-                    if let nameAndFolder { self.onNameAndFolder(id, nameAndFolder) }
+                    if let nameAndFolder { self.onNameAndFolder(id, nameAndFolder, sent.extra.folders) }
                     // No summary came back — let a pending export fall back to
                     // the transcript rather than waiting forever. Skip the
                     // signal entirely if the recording went away mid-flight.
@@ -822,7 +823,7 @@ final class RecordingSummarizer: ObservableObject {
                 case .rerun: followUp = true; return
                 case .proceed(let owned): run = owned
                 }
-                if let nameAndFolder { self.onNameAndFolder(id, nameAndFolder) }
+                if let nameAndFolder { self.onNameAndFolder(id, nameAndFolder, sent.extra.folders) }
                 let existing = (current.summary ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 // `run.force` includes a `regenerate` folded into this run.
@@ -970,7 +971,7 @@ final class RecordingSummarizer: ObservableObject {
                              openAIBaseURL: llmSettings.openAIBaseURL,
                              aboutMe: llmSettings.aboutMe,
                              contextFilePath: llmSettings.summaryContextFile,
-                             extra: .init(rules: rules?.text ?? "", asksName: asksName))
+                             extra: .init(rules: rules?.text ?? "", asksName: asksName, folders: rules?.folders ?? []))
     }
 
     /// The recording as `{{TITLE}}` sees it. While the AI is choosing the

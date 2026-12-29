@@ -219,7 +219,9 @@ final class NameWithSummaryTests: XCTestCase {
         }
         await summarize(recording)
         XCTAssertEqual(summaries.count, 1)
-        XCTAssertTrue(separate.isEmpty)
+        XCTAssertEqual(separate.count, 1, "only for the folder, because of the new one")
+        XCTAssertFalse(separate[0].prompt.contains("name: 2 to 6 words"))
+        separate = []
         XCTAssertTrue(summaries[0].hasPrefix("Write a haiku about (the name you choose for this recording below)."))
         XCTAssertEqual(row(recording).summary, "A haiku.")
         XCTAssertEqual(row(recording).title, "Hiring")
@@ -231,6 +233,7 @@ final class NameWithSummaryTests: XCTestCase {
         XCTAssertTrue(summaries[1].contains("a haiku about Weekly sync."))
         XCTAssertEqual(row(meeting).title, "Weekly sync")
         XCTAssertEqual(summaries.count, 2)
+        XCTAssertTrue(separate.isEmpty)
     }
 
     // MARK: Garbled answers
@@ -312,6 +315,48 @@ final class NameWithSummaryTests: XCTestCase {
     }
 
     // MARK: Folders
+
+    /// Neither summary could know about the folder the other one led to.
+    func test_two_summaries_at_once_share_a_folder() async {
+        let (first, second) = (add(), add())
+        let gate = TestGate()
+        writeSummary = { [unowned self] in
+            let isFirst = summaries.count == 1
+            await gate.wait()
+            return Self.summary(with: isFirst ? #"{"name": "Dana", "folder": "", "new_folder": "Interviews"}"#
+                                              : #"{"name": "Yossi", "folder": "", "new_folder": "Candidate Interviews"}"#)
+        }
+        nameIt = { #"{"name": "", "folder": "Interviews", "new_folder": ""}"# }
+        summarizer.summarizeIfNeeded(first)
+        await until { summaries.count == 1 }
+        summarizer.summarizeIfNeeded(second)
+        await until { summaries.count == 2 }
+        gate.open()
+        await finish(first)
+        await finish(second)
+        XCTAssertEqual([first, second].map { row($0).folder }, ["Interviews", "Interviews"])
+        XCTAssertEqual(store.folders, ["Interviews"])
+        XCTAssertEqual(Set([first, second].map { row($0).title }), ["Dana", "Yossi"])
+        XCTAssertEqual(separate.count, 1)
+        XCTAssertTrue(separate[0].prompt.contains("- Interviews: "))
+        XCTAssertFalse(separate[0].prompt.contains("name: 2 to 6 words"), "only the folder")
+        XCTAssertEqual(separate[0].transcript, "", "the summary is enough")
+        XCTAssertNil(row(second).pendingOrganizing)
+    }
+
+    /// Asking for the summary again meanwhile doesn't hide that.
+    func test_a_folder_made_meanwhile_is_seen_after_a_second_request() async {
+        let recording = add()
+        writeSummary = { [unowned self] in
+            store.createFolder("Launches")
+            summarizer.regenerate(row(recording))
+            return Self.summary(with: Self.both)
+        }
+        nameIt = { #"{"folder": "Launches"}"# }
+        await summarize(recording)
+        XCTAssertEqual(row(recording).folder, "Launches")
+        XCTAssertEqual([summaries.count, separate.count], [1, 1])
+    }
 
     func test_undoing_a_delete_during_the_folders_translation_still_files_it() async {
         writeSummary = { Self.summary(with: #"{"name": "Launch plan", "folder": "", "new_folder": "שיווק"}"#) }
