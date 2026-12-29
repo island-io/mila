@@ -27,7 +27,16 @@ struct RecordingDetailView: View {
     @State private var shareSelection: SharedSpeakersExportSelection?
 
     @State private var player: AVPlayer?
-    @State private var currentTime: Double = 0
+    /// Not observed here: it changes 30 times a second, and each change would
+    /// draw the whole page again. Only `PlaybackBar` follows it. Not private,
+    /// so a test can move it without playing anything.
+    @State var clock = PlaybackClock()
+    /// The line being played, and whether playback is somewhere between the
+    /// start and the end. Both change only when the answer does.
+    @State private var activeLineID: TranscriptSegment.ID?
+    @State private var isUnderway = false
+    @State private var isAudioMissing = false
+    @State var reading = TranscriptReading()
     @State private var timeObserver: Any?
     /// Persisted so a chosen speed carries across recordings and app launches
     /// (the menu in `playbackBar`). Stored as a plain `Double`; the menu reads
@@ -99,27 +108,7 @@ struct RecordingDetailView: View {
                 || recording.visibleTranscriptionFailureReason != nil)
     }
 
-    private var isRTL: Bool {
-        RecordingLanguage.isRTL(code: recording.transcriptLanguage) || recording.fullText.isPredominantlyRTL
-    }
-
-    /// Every raw speaker id the transcript uses, in first-appearance order.
-    private var distinctSpeakerIDs: [String] {
-        var seen = Set<String>()
-        return recording.segments.compactMap(\.speaker).filter { seen.insert($0).inserted }
-    }
-
-    /// How many lines each raw speaker id carries. Drives whether "Split this
-    /// line" is offered at all: `RecordingStore.splitSegmentSpeaker` no-ops on
-    /// a speaker's only line (splitting it would just rename the id and
-    /// strand the old one), so offering it there is an enabled menu item that
-    /// does nothing.
-    private var lineCountsBySpeaker: [String: Int] {
-        recording.segments.reduce(into: [:]) { counts, seg in
-            guard let raw = seg.speaker else { return }
-            counts[raw, default: 0] += 1
-        }
-    }
+    private var isRTL: Bool { reading.facts(about: recording).isRTL }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -143,6 +132,19 @@ struct RecordingDetailView: View {
         // between recordings rebuilds this view and `onAppear` configures
         // the player for the new one.
         .onAppear { configurePlayer() }
+        .onReceive(clock.$time) { follow($0) }
+        .onChange(of: recording.segments) { follow(clock.time) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            checkAudioFile()
+        }
+        // It comes back with its drive, or once a cloud folder has it again.
+        .task(id: isAudioMissing) {
+            while isAudioMissing, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                let path = store.audioURL(for: recording).path
+                if await Task.detached(operation: { FileManager.default.fileExists(atPath: path) }).value { checkAudioFile() }
+            }
+        }
         .onDisappear {
             // The page can change by itself while a title is being typed,
             // and then the field never loses focus.
@@ -176,7 +178,7 @@ struct RecordingDetailView: View {
         // the player at the trimmed file only then.
         .onChange(of: store.audioRevisions[recording.id] ?? 0) { _, _ in
             configurePlayer()
-            currentTime = 0
+            clock.time = 0
         }
         // Drop selected ids that no longer name a line: after a delete
         // (count changes) or a re-transcription (new ids; status settles).
@@ -738,24 +740,19 @@ struct RecordingDetailView: View {
                             // pyannote found only 1 speaker still shows
                             // "Speaker A" so the user gets feedback that the
                             // detection ran (vs. silently failing to detect).
-                            let hasSpeakers = recording.segments.contains { $0.speaker != nil }
+                            let facts = reading.facts(about: recording)
+                            let hasSpeakers = !facts.speakers.isEmpty
                             // Only color speaker labels once there's more than
                             // one distinct speaker to tell apart — a single-
                             // speaker recording keeps the plain tint color.
-                            let hasMultipleSpeakers = recording.segments.hasMultipleSpeakers
-                            // Distinct raw ids in transcript order — the targets
-                            // offered for "move this line" and "merge into".
-                            // Hoisted out of the row so it is computed once, not
-                            // once per segment.
-                            let distinctSpeakers = distinctSpeakerIDs
-                            let lineCounts = lineCountsBySpeaker
+                            let hasMultipleSpeakers = facts.speakers.count > 1
                             let isPreparing = isPreparingTranscript
                             // One active id per render drives BOTH the highlight and
                             // the scroll target, so they can never disagree.
-                            let activeID = activeSegmentID
+                            let activeID = activeLineID
                             // Hoisted for the same reason: the row menus below
-                            // are built on every render (≈30 Hz during
-                            // playback), so each one may only do O(1) work.
+                            // are built on every render, so each one may only
+                            // do O(1) work.
                             let rowMenu = RowMenuContext(
                                 canTrim: canEditTranscript,
                                 canSplit: canSplit,
@@ -765,24 +762,24 @@ struct RecordingDetailView: View {
                                 selectionCount: selection.ids.count)
                             ForEach(recording.segments) { seg in
                                 SegmentRow(segment: seg,
-                                           isActive: seg.id == activeID && currentTime > 0,
+                                           isActive: seg.id == activeID,
                                            isSelected: selection.contains(seg.id),
                                            showSpeaker: hasSpeakers,
                                            useSpeakerColor: hasMultipleSpeakers,
                                            language: recording.transcriptLanguage,
-                                           isRTL: isRTL,
+                                           isRTL: facts.isRTL,
                                            speakerNames: recording.speakerNames,
-                                           allSpeakers: distinctSpeakers,
+                                           allSpeakers: facts.speakers,
                                            onTap: { rowClicked(seg) },
                                            onAssignName: { raw, name in
                                                store.setSpeakerName(name, forSpeaker: raw,
                                                                     recordingID: recording.id)
                                            },
                                            // Only when the speaker has another
-                                           // line to keep — see `lineCountsBySpeaker`.
+                                           // line to keep — see `TranscriptReading`.
                                            // None of these three while a pass that
                                            // would undo them is still running.
-                                           onSplit: !isPreparing && (seg.speaker.map { lineCounts[$0] ?? 0 } ?? 0) > 1
+                                           onSplit: !isPreparing && (seg.speaker.map { facts.lineCounts[$0] ?? 0 } ?? 0) > 1
                                                ? {
                                                    store.splitSegmentSpeaker(segmentID: seg.id,
                                                                              recordingID: recording.id)
@@ -862,10 +859,7 @@ struct RecordingDetailView: View {
                         // the transcript each time.
                         follow.activeRowFrame = rect
                     }
-                    // Keyed on the segment ID, NOT on currentTime: the periodic
-                    // time observer ticks 30x/sec, so keying on time would start
-                    // 30 scroll animations a second.
-                    .onChange(of: activeSegmentID) { _, id in
+                    .onChange(of: activeLineID) { _, id in
                         guard isFollowing, let id else { return }
                         scrollToActive(proxy, id: id)
                     }
@@ -987,9 +981,9 @@ struct RecordingDetailView: View {
     /// trashed one would bring what the user deleted back. The store refuses
     /// it too.
     ///
-    /// Format only, no file check: this is read on every render (≈30 Hz
-    /// during playback), and a stat per render on a network-mounted library
-    /// would stall the main thread. `requestSplit` checks the file is there.
+    /// Format only, no file check: this is read on every render, and a stat
+    /// per render on a network-mounted library would stall the main thread.
+    /// `requestSplit` checks the file is there.
     private var canSplit: Bool {
         canEditTranscript && !recording.isTrashed
             && AudioTrimmer.supports(store.audioURL(for: recording))
@@ -1181,26 +1175,8 @@ struct RecordingDetailView: View {
     @ViewBuilder
     private var playbackBar: some View {
         if let player {
-            VStack(spacing: 0) {
-                Theme.line.frame(height: 1)
-                HStack(spacing: 12) {
-                    PlayPauseButton(player: player, reopenFile: continuePlayingFromNewFile)
-                    Text(formatDuration(currentTime))
-                        .frame(minWidth: 38, alignment: .trailing)
-                    Slider(value: Binding(get: { currentTime },
-                                          set: { seek(to: $0) }),
-                           in: 0...max(recording.duration, 0.1))
-                        .controlSize(.small)
-                        .tint(Theme.accent)
-                        .accessibilityLabel(Text("Position"))
-                    Text(formatDuration(recording.duration))
-                    speedMenu
-                }
-                .font(Theme.small.monospacedDigit())
-                .foregroundStyle(Theme.muted)
-                .padding(.horizontal, 20)
-                .frame(height: 56)
-            }
+            PlaybackBar(clock: clock, player: player, duration: recording.duration, isAudioMissing: isAudioMissing,
+                        seek: seek, reopenFile: continuePlayingFromNewFile, checkFile: checkAudioFile) { speedMenu }
         }
     }
 
@@ -1252,8 +1228,17 @@ struct RecordingDetailView: View {
         segments.first { time >= $0.start && time < $0.end }?.id
     }
 
-    private var activeSegmentID: TranscriptSegment.ID? {
-        Self.activeSegmentID(segments: recording.segments, at: currentTime)
+    /// Between the start and the end: after the last word there is nothing
+    /// left to follow.
+    static func isUnderway(at time: Double, end: Double?) -> Bool {
+        time > 0 && (end.map { $0 - time > 0.1 } ?? true)
+    }
+
+    private func follow(_ time: Double) {
+        let id = time > 0 ? Self.activeSegmentID(segments: recording.segments, at: time) : nil
+        if activeLineID != id { activeLineID = id }
+        let underway = Self.isUnderway(at: time, end: player?.currentItem?.length)
+        if isUnderway != underway { isUnderway = underway }
     }
 
     private func scrollToActive(_ proxy: ScrollViewProxy, id: TranscriptSegment.ID) {
@@ -1293,14 +1278,15 @@ struct RecordingDetailView: View {
     }
 
     /// Floating "Follow playback" affordance, shown only while following is off
-    /// AND playback has actually moved. Without the `currentTime` gate, scrolling
-    /// a transcript you never played would pop a button with nothing to follow.
+    /// AND playback is under way. Without that gate, scrolling a transcript you
+    /// never played, or played to the end, would pop a button with nothing to
+    /// follow.
     @ViewBuilder
     private func followPill(_ proxy: ScrollViewProxy) -> some View {
-        if !isFollowing, currentTime > 0 {
+        if !isFollowing, isUnderway {
             Button {
                 isFollowing = true
-                if let id = activeSegmentID { scrollToActive(proxy, id: id) }
+                if let id = activeLineID { scrollToActive(proxy, id: id) }
             } label: {
                 Text("Follow along")
             }
@@ -1321,6 +1307,14 @@ struct RecordingDetailView: View {
         p.defaultRate = Float(PlaybackSpeed.nearest(to: playbackSpeed).rawValue)
         observeTime(of: p)
         player = p
+        checkAudioFile()
+    }
+
+    /// Asked when something could have changed and never while drawing: on a
+    /// network drive the answer can take a while.
+    private func checkAudioFile() {
+        let isMissing = !FileManager.default.fileExists(atPath: store.audioURL(for: recording).path)
+        if isAudioMissing != isMissing { isAudioMissing = isMissing }
     }
 
     /// The player itself stays, and with it the speed, playing or paused, and
@@ -1330,12 +1324,13 @@ struct RecordingDetailView: View {
         let item = makePlayerItem()
         // Before the swap, so nothing plays from the start. `AVPlayer` stops
         // at the end of the file if this is past it.
-        item.seek(to: CMTime(seconds: currentTime, preferredTimescale: 600),
+        item.seek(to: CMTime(seconds: clock.time, preferredTimescale: 600),
                   toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
         // Observed anew: the old observer would report 0:00 during the swap.
         stopObservingTime()
         player.replaceCurrentItem(with: item)
         observeTime(of: player)
+        checkAudioFile()
     }
 
     private func makePlayerItem() -> AVPlayerItem {
@@ -1349,8 +1344,8 @@ struct RecordingDetailView: View {
 
     private func observeTime(of player: AVPlayer) {
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30),
-                                                      queue: .main) { time in
-            currentTime = time.seconds.isFinite ? time.seconds : 0
+                                                      queue: .main) { [clock] time in
+            MainActor.assumeIsolated { clock.time = time.seconds.isFinite ? time.seconds : 0 }
         }
     }
 
@@ -1370,7 +1365,7 @@ struct RecordingDetailView: View {
     private func seek(to seconds: Double) {
         let time = CMTime(seconds: seconds, preferredTimescale: 600)
         player?.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
-        currentTime = seconds
+        clock.time = seconds
     }
 
     private func copyTranscript() {
@@ -1412,10 +1407,64 @@ struct RecordingDetailView: View {
     }
 }
 
+/// Where playback is. An object of its own, so that only the views that show
+/// it are drawn again 30 times a second.
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published var time: Double = 0
+}
+
+private extension AVPlayerItem {
+    /// Nil until the file has been read.
+    var length: Double? { duration.isNumeric ? duration.seconds : nil }
+}
+
+/// The player at the bottom of the page.
+private struct PlaybackBar<SpeedMenu: View>: View {
+    @ObservedObject var clock: PlaybackClock
+    let player: AVPlayer
+    let duration: Double
+    let isAudioMissing: Bool
+    let seek: (Double) -> Void
+    let reopenFile: () -> Void
+    let checkFile: () -> Void
+    @ViewBuilder let speedMenu: SpeedMenu
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Theme.line.frame(height: 1)
+            HStack(spacing: 12) {
+                PlayPauseButton(player: player, reopenFile: reopenFile, checkFile: checkFile)
+                    .disabled(isAudioMissing)
+                if isAudioMissing {
+                    Text("The audio file is missing")
+                        .font(Theme.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("detail.playback.missing")
+                } else {
+                    Text(formatDuration(clock.time))
+                        .frame(minWidth: 38, alignment: .trailing)
+                    Slider(value: Binding(get: { clock.time }, set: { seek($0) }), in: 0...max(duration, 0.1))
+                        .controlSize(.small)
+                        .tint(Theme.accent)
+                        .accessibilityLabel(Text("Position"))
+                    Text(formatDuration(duration))
+                    speedMenu
+                }
+            }
+            .font(Theme.small.monospacedDigit())
+            .foregroundStyle(Theme.muted)
+            .padding(.horizontal, 20)
+            .frame(height: 56)
+        }
+    }
+}
+
 private struct PlayPauseButton: View {
     let player: AVPlayer
     /// Gives the player a new item for the recording's file.
     let reopenFile: () -> Void
+    let checkFile: () -> Void
     /// Stable local state. The previous design wrapped the player in a
     /// `PlayerBridge` ObservableObject and used `@ObservedObject`,
     /// which RE-INSTANTIATED the bridge (and a fresh KVO observer)
@@ -1435,6 +1484,7 @@ private struct PlayPauseButton: View {
             if player.timeControlStatus == .playing {
                 player.pause()
             } else {
+                checkFile()
                 // An item whose file couldn't be read, such as on a drive
                 // that was unplugged, stays failed when the file is back.
                 if player.currentItem?.status == .failed { reopenFile() }
@@ -1442,8 +1492,7 @@ private struct PlayPauseButton: View {
                 // a bare play() there is a no-op — the button looked dead
                 // after a memo played to the end until the user dragged the
                 // slider back. Rewind first in that case.
-                if let item = player.currentItem, item.duration.isNumeric,
-                   item.duration.seconds - player.currentTime().seconds <= 0.1 {
+                if let length = player.currentItem?.length, length - player.currentTime().seconds <= 0.1 {
                     player.seek(to: .zero)
                 }
                 player.play()

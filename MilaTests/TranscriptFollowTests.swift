@@ -7,6 +7,15 @@ import TranscriptionCore
 /// integration and isn't unit-testable, but this decision is.
 final class TranscriptFollowTests: XCTestCase {
 
+    /// "Follow along" stayed when there was nothing left to follow.
+    @MainActor
+    func test_there_is_something_to_follow_only_between_start_and_end() {
+        XCTAssertFalse(RecordingDetailView.isUnderway(at: 0, end: 60))
+        XCTAssertTrue(RecordingDetailView.isUnderway(at: 30, end: 60))
+        XCTAssertTrue(RecordingDetailView.isUnderway(at: 30, end: nil))
+        XCTAssertFalse(RecordingDetailView.isUnderway(at: 60, end: 60))
+    }
+
     /// 0–2s, 2–4s, then a deliberate gap, then 6–8s.
     private func makeSegments() -> [TranscriptSegment] {
         [
