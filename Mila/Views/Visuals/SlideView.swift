@@ -12,7 +12,8 @@ struct SlideView: View {
             if let slide {
                 let content = SlideContent(layout: SlideLayout(slide, in: space.size), changed: changed)
                 if content.layout.scrolls(in: space.size) {
-                    ScrollView(.vertical) { content.body }
+                    // Another slide starts at its top; a change to this one stays put.
+                    ScrollView(.vertical) { content.body }.id(slide.id)
                 } else {
                     content.body
                 }

@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Mila
 
@@ -234,6 +235,35 @@ final class VisualsTests: XCTestCase {
         let few = SlideLayout(Slide(id: "f", kind: .list, title: "L", items: Array(list.items.prefix(2))),
                               in: CGSize(width: 700, height: 242))
         XCTAssertGreaterThan(few.smallestFont * few.scale, 16)
+    }
+
+    /// The next slide opened scrolled down, also in Present.
+    func test_another_slide_starts_at_its_top_and_a_changed_one_stays_put() async throws {
+        func slide(_ id: String, _ count: Int) -> Slide {
+            Slide(id: id, kind: .list, title: id, items: (0..<count).map { .init(id: "\($0)", text: "Point number \($0)") })
+        }
+        let host = NSHostingView(rootView: SlideView(slide: slide("a", 40)))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 240), styleMask: [], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        func scrollView(in view: NSView) -> NSScrollView? {
+            view as? NSScrollView ?? view.subviews.lazy.compactMap(scrollView).first
+        }
+        func offset(after change: () -> Void = {}) async throws -> CGFloat {
+            change()
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(nanoseconds: 200_000_000)
+            return try XCTUnwrap(scrollView(in: host)).documentVisibleRect.minY
+        }
+        let top = try await offset()
+        let clip = try XCTUnwrap(scrollView(in: host)).contentView
+        clip.scroll(to: NSPoint(x: 0, y: 150))
+        let scrolled = try await offset()
+        XCTAssertEqual(scrolled, 150, accuracy: 1)
+        let changed = try await offset { host.rootView = SlideView(slide: slide("a", 41)) }
+        XCTAssertEqual(changed, 150, accuracy: 1)
+        let other = try await offset { host.rootView = SlideView(slide: slide("b", 40)) }
+        XCTAssertEqual(other, top, accuracy: 1)
     }
 
     func test_a_question_stays_inside_its_diamond() throws {
