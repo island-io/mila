@@ -1377,9 +1377,14 @@ struct RecordingDetailView: View {
 
     /// Asked when something could have changed and never while drawing: on a
     /// network drive the answer can take a while.
-    private func checkAudioFile() {
+    @discardableResult
+    private func checkAudioFile() -> Bool {
         let isMissing = !FileManager.default.fileExists(atPath: store.audioURL(for: recording).path)
         if isAudioMissing != isMissing { isAudioMissing = isMissing }
+        // A file that is already open plays on after it is gone, and the
+        // button to stop it is off then.
+        if isMissing { player?.pause() }
+        return !isMissing
     }
 
     /// The player itself stays, and with it the speed, playing or paused, and
@@ -1492,7 +1497,7 @@ private struct PlaybackBar<SpeedMenu: View>: View {
     let isAudioMissing: Bool
     let seek: (Double) -> Void
     let reopenFile: () -> Void
-    let checkFile: () -> Void
+    let checkFile: () -> Bool
     @ViewBuilder let speedMenu: SpeedMenu
 
     var body: some View {
@@ -1529,7 +1534,8 @@ private struct PlayPauseButton: View {
     let player: AVPlayer
     /// Gives the player a new item for the recording's file.
     let reopenFile: () -> Void
-    let checkFile: () -> Void
+    /// Whether it is there.
+    let checkFile: () -> Bool
     /// Stable local state. The previous design wrapped the player in a
     /// `PlayerBridge` ObservableObject and used `@ObservedObject`,
     /// which RE-INSTANTIATED the bridge (and a fresh KVO observer)
@@ -1549,7 +1555,7 @@ private struct PlayPauseButton: View {
             if player.timeControlStatus == .playing {
                 player.pause()
             } else {
-                checkFile()
+                guard checkFile() else { return }
                 // An item whose file couldn't be read, such as on a drive
                 // that was unplugged, stays failed when the file is back.
                 if player.currentItem?.status == .failed { reopenFile() }

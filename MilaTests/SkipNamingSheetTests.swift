@@ -868,6 +868,27 @@ final class SkipNamingSheetTests: XCTestCase {
         XCTAssertEqual(page.player.rate, 1.5)
     }
 
+    /// The open file plays on after it is gone, and Pause is off then.
+    func test_the_sound_stops_when_the_file_turns_out_to_be_missing() async throws {
+        let recording = try silentRecording()
+        let url = store.audioURL(for: recording)
+        let elsewhere = tempRoot.appendingPathComponent("moved.wav")
+        let page = try playerPage(speed: 1, showing: recording)
+        try await page.play(from: 30)
+        try FileManager.default.moveItem(at: url, to: elsewhere)
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        try await waitFor { page.has("detail.playback.missing") }
+        XCTAssertTrue(page.playing.isEmpty)
+
+        // The same when Play is what finds it out.
+        try FileManager.default.moveItem(at: elsewhere, to: url)
+        try await waitFor { page.isEnabled("Play") }
+        try FileManager.default.moveItem(at: url, to: elsewhere)
+        try await page.press("Play")
+        try await waitFor { page.has("detail.playback.missing") }
+        XCTAssertTrue(page.playing.isEmpty)
+    }
+
     func test_play_goes_on_after_a_pause_with_the_same_file() async throws {
         let page = try playerPage(speed: 1)
         try await page.play(from: 30)
