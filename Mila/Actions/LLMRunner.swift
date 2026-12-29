@@ -1116,6 +1116,7 @@ enum LLMRunner {
         let common = """
             feature=\(feature.rawValue) tool=\(tool.rawValue) \
             exit=\(outcome.exitCode) duration=\(durationTag(duration))s \
+            first-output=\(outcome.firstOutput.map { durationTag($0) + "s" } ?? "none") \
             stdout=\(outcome.stdout.utf8.count)B stderr=\(outcome.stderr.utf8.count)B
             """
         if outcome.cancelled {
@@ -1209,13 +1210,16 @@ enum LLMRunner {
         let exitCode: Int32
         let timedOut: Bool
         let cancelled: Bool
+        /// Seconds from the launch to the first byte of stdout. Tells a slow
+        /// start from a slow answer. nil when nothing came.
+        var firstOutput: TimeInterval?
     }
 
-    private static func executeProcess(executable: URL,
-                                       arguments: [String],
-                                       timeout: TimeInterval,
-                                       handle: ProcessHandle,
-                                       environment: [String: String] = [:]) throws -> ProcessOutcome {
+    static func executeProcess(executable: URL,
+                               arguments: [String],
+                               timeout: TimeInterval,
+                               handle: ProcessHandle,
+                               environment: [String: String] = [:]) throws -> ProcessOutcome {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
@@ -1277,6 +1281,7 @@ enum LLMRunner {
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
 
+        let launched = DispatchTime.now()
         do {
             try process.run()
         } catch {
@@ -1306,6 +1311,7 @@ enum LLMRunner {
         // arrived so far without racing a still-blocked reader.
         let outBox = OSAllocatedUnfairLock(initialState: Data())
         let errBox = OSAllocatedUnfairLock(initialState: Data())
+        let firstOutput = OSAllocatedUnfairLock<TimeInterval?>(initialState: nil)
         let group = DispatchGroup()
         for (pipe, box) in [(stdoutPipe, outBox), (stderrPipe, errBox)] {
             group.enter()
@@ -1317,9 +1323,15 @@ enum LLMRunner {
             let stream = pipe === stdoutPipe ? "stdout" : "stderr"
             BlockingWork.onDedicatedThread(named: "io.island.mila.llm.drain.\(stream)") {
                 let handle = pipe.fileHandleForReading
+                var isFirst = stream == "stdout"
                 while true {
                     let chunk = handle.availableData   // blocks until data or EOF
                     if chunk.isEmpty { break }
+                    if isFirst {
+                        isFirst = false
+                        let nanoseconds = DispatchTime.now().uptimeNanoseconds - launched.uptimeNanoseconds
+                        firstOutput.withLock { $0 = Double(nanoseconds) / 1_000_000_000 }
+                    }
                     box.withLock { $0.append(chunk) }
                 }
                 group.leave()
@@ -1470,7 +1482,8 @@ enum LLMRunner {
                               // is running.
                               exitCode: (timedOut || cancelled) ? -1 : process.terminationStatus,
                               timedOut: timedOut,
-                              cancelled: cancelled)
+                              cancelled: cancelled,
+                              firstOutput: firstOutput.withLock { $0 })
     }
 
     /// The process group `pid` leads, or nil when it does not lead one.

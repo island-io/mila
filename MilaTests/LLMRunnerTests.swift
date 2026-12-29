@@ -6,6 +6,25 @@ import XCTest
 /// depending on the user having a real LLM CLI installed.
 final class LLMRunnerTests: XCTestCase {
 
+    /// Tells a slow start from a slow answer in the log.
+    func test_the_time_until_the_first_output_is_measured() async throws {
+        let slow = makeScript("#!/bin/sh\nsleep 0.4\necho hello\nsleep 0.4\n")
+        let silent = makeScript("#!/bin/sh\necho oops >&2\n")
+        defer { [slow, silent].forEach { try? FileManager.default.removeItem(at: $0) } }
+        func run(_ script: URL) async throws -> LLMRunner.ProcessOutcome {
+            try await BlockingWork.run(named: "LLMRunnerTests") {
+                Result { try LLMRunner.executeProcess(executable: script, arguments: [], timeout: 30, handle: ProcessHandle()) }
+            }.get()
+        }
+        let start = Date()
+        let measured = try await run(slow).firstOutput
+        let first = try XCTUnwrap(measured)
+        XCTAssertGreaterThanOrEqual(first, 0.4)
+        XCTAssertLessThan(first, Date().timeIntervalSince(start) - 0.3, "not the end of the run")
+        let none = try await run(silent).firstOutput
+        XCTAssertNil(none)
+    }
+
     func test_runner_throws_when_tool_disabled() async {
         do {
             _ = try await LLMRunner.run(tool: .none,
