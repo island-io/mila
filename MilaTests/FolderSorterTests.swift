@@ -469,6 +469,8 @@ final class FolderSorterTests: XCTestCase {
         XCTAssertFalse(sorter.isActive)
         XCTAssertEqual(calls.count, 2)
         XCTAssertNotNil(sorter.outcome)
+        XCTAssertEqual(toasts.toasts.map(\.text).last, "Mila couldn't start sorting. Check that your disk isn't full.",
+                       "Home and setup don't show the state")
         sorter.undo()
         XCTAssertNil(folder(first))
         XCTAssertEqual(sorter.state, .idle)

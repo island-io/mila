@@ -177,6 +177,8 @@ final class FolderSorter: ObservableObject {
         guard save() else {
             // The last sort can still be undone.
             job = previous
+            // Only Settings shows the state of a sort that isn't there.
+            toasts.show("Mila couldn't start sorting. Check that your disk isn't full.", icon: .folder)
             return show(.failed(NotSaved.message))
         }
         endOffer()

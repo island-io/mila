@@ -49,6 +49,8 @@ struct SetupView: View {
                     .transition(.opacity)
                 }
             }
+            // Setup covers the ones in the rest of the window.
+            .overlay(alignment: .bottomTrailing) { ToastStack().padding(20) }
             footer
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: step)
@@ -227,7 +229,7 @@ struct SetupView: View {
                     Button("Sort \(count) recordings") {
                         guard !guide.isDoubleClick() else { return }
                         sorter.start(.unfiled)
-                        guide.next()
+                        if sorter.isActive { guide.next() }
                     }
                     .buttonStyle(.milaPrimary)
                     .accessibilityIdentifier("setup.folders.sort")

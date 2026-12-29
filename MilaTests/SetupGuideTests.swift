@@ -375,7 +375,7 @@ final class SetupGuideTests: XCTestCase {
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: Shown(connector: connector)
                 .environmentObject(guide).environmentObject(llm).environmentObject(connections).environmentObject(sorter())
-                .environmentObject(AfterMeetingSettings(defaults: defaults))
+                .environmentObject(AfterMeetingSettings(defaults: defaults)).environmentObject(ToastCenter())
                 .environmentObject(ClaudeSetupSettings(defaults: defaults, tokenStore: NoToken(), appSupportRoot: root,
                                                        systemCLILookup: { nil }))
                 .defaultAppStorage(defaults))
