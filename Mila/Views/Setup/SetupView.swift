@@ -168,7 +168,8 @@ struct SetupView: View {
             }
         } else if let outcome = sorter.outcome {
             SettingsRow(icon: .folder, title: outcome.text,
-                        detail: sorter.canUndo ? "You can undo it in Settings under General" : nil)
+                        detail: sorter.canUndo ? [outcome.rest, "You can undo it in Settings under General."].compactMap { $0 }.joined(separator: " ")
+                            : outcome.rest)
         }
     }
 

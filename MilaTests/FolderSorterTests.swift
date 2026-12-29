@@ -206,7 +206,57 @@ final class FolderSorterTests: XCTestCase {
         XCTAssertFalse(store.folders.contains("Karaoke"))
     }
 
+    /// The ones that fit nowhere get folders of their own, and the end says
+    /// why some still have none.
+    func test_those_that_fit_nowhere_get_a_second_look() async throws {
+        let design = add("Design talk")
+        let garden = (1...5).map { add("Garden \($0)", summary: "The tomatoes need water") }
+        let odd = add("Dentist")
+        add("Broken", text: "", status: .failed)
+        before = { [unowned self] call in
+            guard isAboutFolders(call), calls.filter(isAboutFolders).count == 2 else { return nil }
+            XCTAssertEqual(sorter.status, "1 of 7 done. Looking for folders for the rest.")
+            XCTAssertTrue(call.transcript.contains("The tomatoes need water"))
+            XCTAssertFalse(call.transcript.contains("Design talk"))
+            return json(["folders": ["Garden", "Design"]])
+        }
+        await sort(.unfiled)
+        XCTAssertEqual(folder(design), "Design")
+        XCTAssertEqual(Set(garden.map(folder)), ["Garden"])
+        XCTAssertNil(folder(odd))
+        XCTAssertEqual(calls.count, 4, "folders and filing, twice")
+        XCTAssertEqual(sorter.outcome?.text, "Sorted 6 of 7 recordings into 2 folders")
+        XCTAssertEqual(sorter.outcome?.rest, "1 didn't fit a folder, and 1 has no transcript to sort by.")
+        try undo()
+        XCTAssertTrue(store.recordings.allSatisfy { $0.folder == nil })
+        XCTAssertEqual(store.folders, [])
+    }
+
+    func test_a_second_look_that_finds_nothing_or_fails_ends_the_sort() async {
+        let design = add("Design talk")
+        for number in 1...5 { add("Garden \(number)") }
+        for answer in [#"{"folders": []}"#, "Sorry, I can't."] {
+            before = { [unowned self] call in
+                isAboutFolders(call) && call.prompt.contains("fit in none") ? answer : nil
+            }
+            await sort(.unfiled)
+            XCTAssertEqual(sorter.state, .idle)
+            XCTAssertEqual(folder(design), "Design")
+            XCTAssertEqual(sorter.outcome?.rest, "5 didn't fit a folder.")
+            sorter.undo()
+        }
+    }
+
     // MARK: - What the AI is told
+
+    /// "Recording · 8 Nov 2026 at 13:29" doesn't say which folder it needs.
+    func test_a_name_that_is_only_a_time_comes_with_what_it_is_about() async {
+        add("Recording · 8 Nov 2026 at 13:29", summary: "Budget for the garden")
+        add("Design talk", summary: "Colors")
+        await sort(.unfiled)
+        XCTAssertTrue(calls[0].transcript.contains("at 13:29: Budget for the garden"))
+        XCTAssertFalse(calls[0].transcript.contains("Colors"))
+    }
 
     func test_new_folders_are_english_and_old_ones_are_used_as_they_are() async {
         store.createFolder("משפחה")
@@ -300,6 +350,14 @@ final class FolderSorterTests: XCTestCase {
         try undo()
         XCTAssertTrue(store.recordings.allSatisfy { $0.folder == nil })
         XCTAssertEqual(store.folders, [])
+    }
+
+    /// "Stop" comes up where "Sort" was.
+    func test_the_second_click_of_a_double_click_does_not_stop_it() {
+        add("Design talk")
+        sorter.start(.unfiled)
+        XCTAssertTrue(sorter.isDoubleClick())
+        XCTAssertFalse(sorter.isDoubleClick(at: Date().addingTimeInterval(5)))
     }
 
     func test_stop_before_anything_moved_says_nothing() async {

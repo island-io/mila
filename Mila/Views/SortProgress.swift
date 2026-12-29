@@ -26,7 +26,7 @@ struct SortProgress: View {
                     }
                 }
             } else if let outcome = sorter.outcome {
-                SettingsRow(icon: .folder, title: outcome.text) {
+                SettingsRow(icon: .folder, title: outcome.text, detail: outcome.rest) {
                     if sorter.canUndo {
                         Button("Undo") { sorter.undo() }
                             .buttonStyle(.milaNormal)
@@ -69,7 +69,7 @@ struct StopSortingButton: View {
                     .buttonStyle(.milaNormal)
                     .accessibilityIdentifier("folders.progress.tryAgain")
             }
-            Button("Stop") { sorter.stop() }
+            Button("Stop") { if !sorter.isDoubleClick() { sorter.stop() } }
                 .buttonStyle(.milaNormal)
                 .accessibilityLabel("Stop sorting")
                 .accessibilityIdentifier("folders.progress.stop")

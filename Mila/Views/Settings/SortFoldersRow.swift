@@ -58,7 +58,7 @@ struct SortFoldersRow: View {
             if case .running(1..., _) = sorter.state { return status + ". You can close this window." }
             return status
         }
-        if let outcome = sorter.outcome { return outcome.text + "." }
+        if let outcome = sorter.outcome { return [outcome.text + ".", outcome.rest].compactMap { $0 }.joined(separator: " ") }
         if !llm.isConfigured { return "Your AI picks the folders. Connect one first." }
         return all == 0 ? "You have no recordings to sort yet" : "Your AI picks the folders. For recordings you already have."
     }
