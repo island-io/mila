@@ -138,6 +138,28 @@ final class FolderSorterTests: XCTestCase {
         XCTAssertEqual(reopened.recordings.first { $0.id == one }?.folder, "Work")
     }
 
+    /// Moved from Work to Design, deleted there, and then Design was emptied.
+    func test_undo_puts_a_deleted_one_back_where_it_was_first() async throws {
+        let deleted = add("Design draft", in: "Work")
+        let inDesign = (0..<20).map { add("Hiring \($0)", in: "Design") }
+        // Newest first: the one in Work goes last, so sort it on its own.
+        let moved = add("Design first", in: "Work")
+        before = { [unowned self] call in
+            if calls.count == 3 {
+                store.delete(row(moved))
+                store.delete(row(deleted))
+            }
+            return nil
+        }
+        await sort(.everything)
+        XCTAssertFalse(store.folders.contains("Design"))
+        XCTAssertNil(folder(moved))
+        try undo()
+        XCTAssertEqual(folder(moved), "Work")
+        XCTAssertEqual(folder(deleted), "Work")
+        XCTAssertTrue(inDesign.allSatisfy { folder($0) == "Design" })
+    }
+
     func test_deleted_ones_and_ones_without_text_are_skipped() async {
         let good = add("Design talk")
         let onlySummary = add("Design notes", text: "", summary: "About design.")
@@ -381,6 +403,75 @@ final class FolderSorterTests: XCTestCase {
         XCTAssertEqual(sorter.state, .idle)
         XCTAssertNil(folder(odd))
         XCTAssertEqual(store.recordings.filter { $0.folder == "Design" }.count, 21, "all but its half batch")
+    }
+
+    /// A folder in the file's place, so Mila can't write it.
+    private func breakSaving() throws {
+        try? FileManager.default.removeItem(at: jobFile)
+        try FileManager.default.createDirectory(at: jobFile.appendingPathComponent("x"), withIntermediateDirectories: true)
+    }
+
+    private var jobFile: URL { root.appendingPathComponent("folder-sort.json") }
+
+    private func assertFailed(line: UInt = #line) {
+        guard case .failed(let message) = sorter.state else { return XCTFail("\(sorter.state)", line: line) }
+        XCTAssertTrue(message.contains("save"), line: line)
+    }
+
+    func test_nothing_moves_when_the_way_back_cannot_be_saved() async throws {
+        let ids = (0..<25).map { add("Design \($0)", in: "Work") }
+        before = { [unowned self] _ in if calls.count == 3 { try breakSaving() }; return nil }
+        await sort(.everything)
+        assertFailed()
+        XCTAssertEqual(calls.count, 3, "asking again doesn't help")
+        XCTAssertEqual(ids.filter { folder($0) == "Design" }.count, 20)
+        XCTAssertEqual(sorter.progress?.done, 20)
+
+        try FileManager.default.removeItem(at: jobFile)
+        sorter.tryAgain()
+        await sorter.settle()
+        XCTAssertTrue(ids.allSatisfy { folder($0) == "Design" })
+        try undo()
+        XCTAssertTrue(ids.allSatisfy { folder($0) == "Work" })
+    }
+
+    func test_the_end_is_saved_before_empty_folders_go() async throws {
+        let id = add("Design talk", in: "Work"), deleted = add("Old", in: "Work")
+        store.delete(row(deleted))
+        for number in 0..<20 { add("Design \(number)", in: "Work") }
+        before = { [unowned self] _ in if calls.count == 3 { throw CancellationError() }; return nil }
+        sorter.retryDelay = .seconds(60)
+        sorter.start(.everything)
+        await until { calls.count == 3 }
+        // Now only deleted ones are left in Work.
+        store.delete(row(id))
+        try breakSaving()
+        sorter.stop()
+        assertFailed()
+        XCTAssertEqual(folder(deleted), "Work")
+        XCTAssertTrue(store.folders.contains("Work"))
+        XCTAssertEqual(folder(id), "Work")
+        try FileManager.default.removeItem(at: jobFile)
+        sorter.stop()
+        XCTAssertEqual(sorter.state, .idle)
+        XCTAssertTrue(sorter.canUndo)
+        XCTAssertFalse(store.folders.contains("Work"))
+    }
+
+    /// The Undo of the last sort isn't lost to one that can't begin.
+    func test_a_sort_that_cannot_be_saved_does_not_begin() async throws {
+        let first = add("Design talk")
+        await sort(.unfiled)
+        add("Hiring call")
+        try breakSaving()
+        await sort(.unfiled)
+        assertFailed()
+        XCTAssertFalse(sorter.isActive)
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertNotNil(sorter.outcome)
+        sorter.undo()
+        XCTAssertNil(folder(first))
+        XCTAssertEqual(sorter.state, .idle)
     }
 
     // MARK: - Quitting

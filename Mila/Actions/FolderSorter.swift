@@ -169,14 +169,19 @@ final class FolderSorter: ObservableObject {
         guard !isActive, llm.isConfigured else { return }
         let chosen = candidates(scope)
         guard !chosen.isEmpty else { return }
-        endOffer()
+        let previous = job
         let before = chosen.compactMap { recording in recording.folder.map { (recording.id, $0) } }
         job = Job(scope: scope, total: chosen.count, left: chosen.map(\.id),
                   before: Dictionary(before, uniquingKeysWith: { $1 }),
                   lessons: history.corrections(in: store.recordings))
+        guard save() else {
+            // The last sort can still be undone.
+            job = previous
+            return show(.failed(NotSaved.message))
+        }
+        endOffer()
         outcome = nil
         show(.running(done: 0, total: chosen.count))
-        save()
         sorterLog.log("started \(scope.rawValue, privacy: .public) with \(chosen.count, privacy: .public)")
         goOn()
     }
@@ -198,7 +203,7 @@ final class FolderSorter: ObservableObject {
         if job.filed.isEmpty {
             forget()
         } else {
-            finish()
+            do { try finish() } catch { show(.failed(NotSaved.message)) }
         }
     }
 
@@ -208,10 +213,11 @@ final class FolderSorter: ObservableObject {
         guard let job, job.isOver else { return }
         var back: [(id: UUID, folder: String?)] = []
         for recording in store.recordings {
-            if let folder = job.filed[recording.id] {
-                guard recording.folder == folder else { continue }
+            // First: one that was filed can have been deleted after that.
+            if job.cleared.contains(recording.id) {
+                guard recording.folder == nil else { continue }
             } else {
-                guard job.cleared.contains(recording.id), recording.folder == nil else { continue }
+                guard let folder = job.filed[recording.id], recording.folder == folder else { continue }
             }
             let before = job.before[recording.id]
             back.append((recording.id, before.map { name in
@@ -293,6 +299,8 @@ final class FolderSorter: ObservableObject {
                 failures = 0
             } catch {
                 guard isCurrent(id) else { return }
+                // Asking the AI again doesn't help.
+                if error is NotSaved { return show(.failed(NotSaved.message)) }
                 sorterLog.error("failed: \(LLMRunnerError.logMessage(for: error), privacy: .public)")
                 llm.noteFailure(error)
                 if LLMSettings.isUsageLimit(error) { return }
@@ -301,7 +309,8 @@ final class FolderSorter: ObservableObject {
                 if error is Unreadable, job.folders != nil, failures == 2, skipped < 2 {
                     let unread = remaining(job).prefix(Self.batch(after: 1)).map(\.id)
                     self.job?.left.removeAll { unread.contains($0) }
-                    save()
+                    // Nothing moved, so it can wait for the next one.
+                    _ = save()
                     skipped += 1
                     failures = 0
                     continue
@@ -320,13 +329,19 @@ final class FolderSorter: ObservableObject {
 
     private struct Unreadable: Error {}
 
+    /// Without the saved job nothing can be put back after a relaunch, so
+    /// nothing is moved.
+    private struct NotSaved: Error {
+        static let message = "Mila couldn't save where your recordings were, so it moved nothing more. Check that your disk isn't full."
+    }
+
     // MARK: - The two steps
 
     /// Picks the folders from all the names at once. Filing one batch after
     /// another without this makes a folder for nearly every meeting.
     private func pickFolders(_ job: Job) async throws {
         let recordings = remaining(job)
-        guard !recordings.isEmpty else { return finish() }
+        guard !recordings.isEmpty else { return try finish() }
         let step = max(1, (recordings.count + Self.maxNames - 1) / Self.maxNames)
         let names = stride(from: 0, to: recordings.count, by: step).map { index in
             let recording = recordings[index]
@@ -360,16 +375,17 @@ final class FolderSorter: ObservableObject {
         picked = Array(picked.prefix(Self.maxFolders))
         self.job?.folders = picked
         self.job?.new = picked.filter { !store.folders.contains($0) }
-        save()
+        guard save() else { throw NotSaved() }
     }
 
     private func sortNext(_ job: Job, _ size: Int) async throws {
         let recordings = Array(remaining(job).prefix(size))
         let folders = available(job)
-        guard !recordings.isEmpty, !folders.isEmpty else { return finish() }
+        guard !recordings.isEmpty, !folders.isEmpty else { return try finish() }
         let list = recordings.enumerated().map { Self.describe($1, number: $0 + 1) }.joined(separator: "\n\n")
         let raw = try await call(filingPrompt(job, folders), list).answer(from: runLLM, llm: llm)
-        guard isCurrent(job.id), var now = self.job else { return }
+        guard isCurrent(job.id), let previous = self.job else { return }
+        var now = previous
         llm.noteSuccess()
         guard let answers = Self.object(raw),
               recordings.indices.filter({ answers["\($0 + 1)"] != nil }).count * 2 >= recordings.count else { throw Unreadable() }
@@ -392,10 +408,13 @@ final class FolderSorter: ObservableObject {
         self.job = now
         // Before the recordings: a crash in between then leaves a few of them
         // unsorted, not moved without a way back.
-        save()
+        guard save() else {
+            self.job = previous
+            throw NotSaved()
+        }
         store.refile(chosen.filter { $0.value != now.before[$0.key] }.map { ($0.key, $0.value) })
         history.moved(chosen)
-        if now.left.isEmpty { finish() } else { show(Self.running(now)) }
+        if now.left.isEmpty { try finish() } else { show(Self.running(now)) }
     }
 
     /// The folders to choose from now. One the user removed meanwhile is not
@@ -408,13 +427,14 @@ final class FolderSorter: ObservableObject {
         return new + old.filter { !new.contains($0) }
     }
 
-    private func finish() {
-        guard var job else { return }
+    private func finish() throws {
+        guard let previous = job else { return }
+        var job = previous
         var cleared: [(id: UUID, folder: String?)] = []
         let emptied = emptiedFolders(job)
         for recording in store.recordings where recording.isTrashed {
             guard let folder = recording.folder, emptied.contains(folder) else { continue }
-            job.before[recording.id] = folder
+            if job.filed[recording.id] == nil { job.before[recording.id] = folder }
             job.cleared.insert(recording.id)
             cleared.append((recording.id, nil))
         }
@@ -429,7 +449,10 @@ final class FolderSorter: ObservableObject {
             return
         }
         self.job = job
-        save()
+        guard save() else {
+            self.job = previous
+            throw NotSaved()
+        }
         store.refile(cleared, removing: emptied)
         self.outcome = outcome
         show(.idle)
@@ -468,13 +491,14 @@ final class FolderSorter: ObservableObject {
         try? FileManager.default.removeItem(at: file)
     }
 
-    private func save() {
-        guard let job else { return }
+    private func save() -> Bool {
         do {
             try JSONEncoder().encode(job).write(to: file, options: .atomic)
+            return true
         } catch {
             let error = error as NSError
             sorterLog.error("not saved: \(error.domain, privacy: .public) \(error.code, privacy: .public)")
+            return false
         }
     }
 
