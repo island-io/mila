@@ -107,9 +107,9 @@ final class CalendarEventsTests: XCTestCase {
         }
     }
 
-    /// Cut to its first half hour, a recording still ends where it was cut and
-    /// not where it was stopped.
-    func test_a_shortened_recording_keeps_its_time() async {
+    /// A recording that was cut looks like one that was paused. With a little
+    /// missing that doesn't matter. With more, any meeting would be a guess.
+    func test_a_shortened_recording() async {
         let claude = FakeClaude()
         clock = date("2026-12-29T12:00:00Z")
         let calendar = await service(claude)
@@ -117,10 +117,59 @@ final class CalendarEventsTests: XCTestCase {
             Fixture.event("a", "First", start: "2026-12-29T10:00:00Z", end: "2026-12-29T10:30:00Z"),
             Fixture.event("b", "Second", start: "2026-12-29T11:30:00Z", end: "2026-12-29T12:00:00Z")])
         await calendar.refreshIfNeeded()
-        let recording = Recording(title: "R", createdAt: clock, duration: 1800, source: .meeting,
-                                  audioFileName: "Recording 2026-12-29T10-00-00Z-0A1B2C.wav", status: .completed)
-        let found = await calendar.invite(for: recording)
-        XCTAssertEqual(found?.title, "First")
+        for (stop, title) in [("2026-12-29T10:40:00Z", "First"), ("2026-12-29T12:00:00Z", nil)] as [(String, String?)] {
+            let recording = Recording(title: "R", createdAt: date(stop), duration: 1800, source: .meeting,
+                                      audioFileName: "Recording 2026-12-29T10-00-00Z-0A1B2C.wav", status: .completed)
+            let found = await calendar.invite(for: recording)
+            XCTAssertEqual(found?.title, title, stop)
+        }
+    }
+
+    /// Started for one meeting, paused, and gone on in another. The pause isn't
+    /// in the length, but it is between start and stop.
+    func test_a_paused_recording_only_gets_the_event_it_was_surely_in() async {
+        let claude = FakeClaude()
+        clock = date("2026-12-29T12:00:00Z")
+        let calendar = await service(claude)
+        let nine = Fixture.event("a", "Nine", start: "2026-12-29T09:00:00Z", end: "2026-12-29T10:00:00Z")
+        let eleven = Fixture.event("b", "Eleven", start: "2026-12-29T11:00:00Z", end: "2026-12-29T12:00:00Z")
+        for (events, stop, minutes, title) in [
+            ([nine], "2026-12-29T12:00:00Z", 65, nil),
+            ([nine, eleven], "2026-12-29T12:00:00Z", 65, nil),
+            // A break of five minutes.
+            ([nine, eleven], "2026-12-29T10:00:00Z", 55, "Nine"),
+            // Half of it can have been in either one.
+            ([nine, eleven], "2026-12-29T12:00:00Z", 135, nil),
+        ] as [([[String: Any]], String, Double, String?)] {
+            claude.answers[Fixture.eventList] = Fixture.answer(events)
+            calendar.forget()
+            await calendar.refreshIfNeeded()
+            let recording = Recording(title: "R", createdAt: date(stop), duration: minutes * 60, source: .meeting,
+                                      audioFileName: "Recording 2026-12-29T09-00-00Z-0A1B2C.wav", status: .completed)
+            let found = await calendar.invite(for: recording)
+            XCTAssertEqual(found?.title, title, "\(events.count) events, \(minutes) minutes")
+            XCTAssertEqual(calendar.cachedInvite(for: recording)?.title, title, "\(events.count) events, \(minutes) minutes")
+        }
+    }
+
+    /// "Join and transcribe" says which meeting it is, but not after a long
+    /// pause.
+    func test_a_joined_meeting_and_a_pause() async {
+        let claude = FakeClaude()
+        clock = date("2026-12-29T09:00:00Z")
+        let calendar = await service(claude)
+        claude.answers[Fixture.eventList] = Fixture.answer([
+            Fixture.event("a", "Nine", start: "2026-12-29T09:00:00Z", end: "2026-12-29T10:00:00Z")])
+        await calendar.refreshIfNeeded()
+        calendar.willRecord(calendar.today()[0])
+        clock = date("2026-12-29T12:00:00Z")
+        for (stop, minutes, title) in [("2026-12-29T09:20:00Z", 15, "Nine"), ("2026-12-29T12:00:00Z", 65, nil)]
+            as [(String, Double, String?)] {
+            let recording = Recording(title: "R", createdAt: date(stop), duration: minutes * 60, source: .meeting,
+                                      audioFileName: "Recording 2026-12-29T09-00-00Z-0A1B2C.wav", status: .completed)
+            let found = await calendar.invite(for: recording)
+            XCTAssertEqual(found?.title, title, stop)
+        }
     }
 
     // MARK: Times

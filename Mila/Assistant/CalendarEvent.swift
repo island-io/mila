@@ -160,15 +160,21 @@ extension CalendarEvent {
     /// one of the two, and for more than a moment of the event. A two-minute
     /// note to yourself during a meeting is not that meeting.
     /// `atLeast` caps how long "more than a moment" is.
-    static func match(_ events: [CalendarEvent], start: Date, end: Date, atLeast: TimeInterval = 180) -> Match {
-        let length = max(end.timeIntervalSince(start), 1)
-        let fits = events.filter { !$0.isAllDay && !$0.isDeclined }.compactMap { event -> (CalendarEvent, Double)? in
+    ///
+    /// `missing` is how much of the time between start and end was not
+    /// recorded. Nobody knows which part, so an event only counts when it fits
+    /// even if all of that was during it.
+    static func match(_ events: [CalendarEvent], start: Date, end: Date, missing: TimeInterval = 0,
+                      atLeast: TimeInterval = 180) -> Match {
+        let length = max(end.timeIntervalSince(start) - missing, 1)
+        let fits = events.filter { !$0.isAllDay && !$0.isDeclined }.compactMap { event -> (CalendarEvent, Double, Bool)? in
             let overlap = min(end, event.end).timeIntervalSince(max(start, event.start))
             let eventLength = event.end.timeIntervalSince(event.start)
             let enough = max(min(length, eventLength) / 2, min(eventLength / 4, atLeast))
-            return overlap > 0 && overlap >= enough ? (event, overlap) : nil
+            return overlap > 0 && overlap >= enough ? (event, overlap, overlap - missing >= enough) : nil
         }.sorted { $0.1 > $1.1 }
         guard let best = fits.first else { return .none }
-        return fits.count > 1 && fits[1].1 >= best.1 / 2 ? .several : .one(best.0)
+        if fits.count > 1, fits[1].1 >= (best.1 - missing) / 2 { return .several }
+        return best.2 ? .one(best.0) : .none
     }
 }

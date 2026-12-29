@@ -35,8 +35,7 @@ struct SaveRecordingDialog: View {
     /// How long it is, and the meeting it was in the calendar.
     private var detail: String {
         let length = LengthText.length(recording.duration)
-        let start = recording.createdAt.addingTimeInterval(-recording.duration)
-        guard case .one(let event) = calendar.cachedMatch(start: start, end: recording.createdAt) else { return length }
+        guard case .one(let event) = calendar.cachedMatch(for: recording) else { return length }
         return "\(length) · \(event.title)"
     }
 

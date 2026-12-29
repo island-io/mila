@@ -77,74 +77,60 @@ final class CalendarEvents: ObservableObject {
     /// "Join and transcribe": the recording that starts now is of this meeting.
     func willRecord(_ event: CalendarEvent) { joined = (event, now()) }
 
-    private func joinedEvent(start: Date) -> CalendarEvent? {
-        guard let joined, abs(joined.at.timeIntervalSince(start)) < 120 else { return nil }
+    private func joinedEvent(_ time: RecordedTime) -> CalendarEvent? {
+        guard let joined, abs(joined.at.timeIntervalSince(time.start)) < 120,
+              // After a long pause it can be another meeting's.
+              time.missing <= time.recorded / 2 else { return nil }
         return joined.event
     }
 
-    /// From the last look at the calendar, without waiting. For a name while
-    /// recording has only just started, leave `end` out.
-    func cachedMatch(start: Date, end: Date? = nil) -> CalendarEvent.Match {
+    /// The meeting a recording that has only just started is probably of. From
+    /// the last look at the calendar, without waiting.
+    func cachedMatch(start: Date) -> CalendarEvent.Match {
+        cachedMatch(RecordedTime(start: start, end: start.addingTimeInterval(1800), recorded: 1800))
+    }
+
+    /// The meeting a finished recording is of, in the same way.
+    func cachedMatch(for recording: Recording) -> CalendarEvent.Match {
+        RecordedTime(recording).map(cachedMatch) ?? .none
+    }
+
+    private func cachedMatch(_ time: RecordedTime) -> CalendarEvent.Match {
         guard connections.isConnected(.calendar) else { return .none }
-        if let event = joinedEvent(start: start) { return .one(event) }
-        return CalendarEvent.match(events, start: start, end: end ?? start.addingTimeInterval(1800))
+        if let event = joinedEvent(time) { return .one(event) }
+        return CalendarEvent.match(events, start: time.start, end: time.end, missing: time.missing)
     }
 
     /// The meeting a finished recording is of. May look at the calendar.
     func invite(for recording: Recording) async -> MeetingInvite? {
-        guard connections.isConnected(.calendar), let time = Self.timeRecorded(recording),
-              case .one(let event)? = try? await match(start: time.start, end: time.end) else { return nil }
+        guard case .one(let event)? = try? await match(for: recording) else { return nil }
         return MeetingInvite(event)
     }
 
     /// The same without waiting, from the last look at the calendar.
     func cachedInvite(for recording: Recording) -> MeetingInvite? {
-        guard let time = Self.timeRecorded(recording) else { return nil }
-        return cachedInvite(start: time.start, end: time.end)
-    }
-
-    func cachedInvite(start: Date, end: Date) -> MeetingInvite? {
-        guard case .one(let event) = cachedMatch(start: start, end: end) else { return nil }
+        guard case .one(let event) = cachedMatch(for: recording) else { return nil }
         return MeetingInvite(event)
     }
 
-    /// When Mila made this recording. Nil for one it didn't make: a shared one
-    /// was someone else's meeting, and an imported file is dated by its import.
-    ///
-    /// Nothing on the recording says that it was imported, but the name of its
-    /// audio holds the time Mila began to write it. While recording, that is
-    /// as long ago as the recording is long. Copying a file is much quicker.
-    private static func timeRecorded(_ recording: Recording) -> DateInterval? {
-        let name = (recording.audioFileName as NSString).deletingPathExtension
-        // "… 2026-12-29T10-05-00Z-0A1B2C", see `RecordingStore.freshAudioURL`.
-        guard recording.source != .voiceMemo, !recording.isShared,
-              RecordingStore.isMintedAudioFileName(recording.audioFileName),
-              let start = try? Date(String(name.suffix(27).prefix(20)), strategy: stamp),
-              recording.createdAt.timeIntervalSince(start) >= recording.duration / 2 else { return nil }
-        // Not up to `createdAt`: the end can have been cut off since.
-        return DateInterval(start: start, duration: max(0, recording.duration))
-    }
-
-    private static let stamp = Date.VerbatimFormatStyle(
-        format: "\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits)T\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased))-\(minute: .twoDigits)-\(second: .twoDigits)Z",
-        locale: Locale(identifier: "en_US_POSIX"), timeZone: .gmt, calendar: Calendar(identifier: .gregorian)).parseStrategy
-
     /// The event for a recording. Looks again when today's list doesn't
     /// cover it, or when `fresh` (before emailing the guests).
-    func match(start: Date, end: Date, fresh: Bool = false) async throws -> CalendarEvent.Match {
+    func match(for recording: Recording, fresh: Bool = false) async throws -> CalendarEvent.Match {
         guard connections.isConnected(.calendar) else { throw AssistantError.noServer }
+        guard let time = RecordedTime(recording) else { return .none }
         if !fresh {
             await refreshIfNeeded()
-            if joinedEvent(start: start) != nil || (covered?.contains(start) == true && covered?.contains(end) == true) { return cachedMatch(start: start, end: end) }
+            if joinedEvent(time) != nil || (covered?.contains(time.start) == true && covered?.contains(time.end) == true) { return cachedMatch(time) }
         }
-        let around = DateInterval(start: start.addingTimeInterval(-3600), end: end.addingTimeInterval(3600))
+        let around = DateInterval(start: time.start.addingTimeInterval(-3600), end: time.end.addingTimeInterval(3600))
         let found = try await fetch(around)
         // Its guests as they are now, not as they were when it was joined.
-        if let event = joinedEvent(start: start), let current = found.first(where: { $0.id == event.id }) {
+        if let event = joinedEvent(time), let current = found.first(where: { $0.id == event.id }) {
             return .one(current)
         }
         // A wrong name is easy to fix, an email to the wrong people is not.
-        return CalendarEvent.match(found, start: start, end: end, atLeast: fresh ? 600 : 180)
+        return CalendarEvent.match(found, start: time.start, end: time.end, missing: time.missing,
+                                   atLeast: fresh ? 600 : 180)
     }
 
     /// The user's own address, as their meetings show it.
@@ -219,5 +205,36 @@ final class CalendarEvents: ObservableObject {
                     "fields": ["organizer", "conferenceData", "hangoutLink", "description", "eventType"]]
         }
         return ["startTime": start, "endTime": end, "timeZone": zone.identifier, "pageSize": 250]
+    }
+}
+
+/// When Mila made a recording: from Record to Stop. The one answer for its
+/// name, its invitation and who gets the email.
+struct RecordedTime: Equatable {
+    let start: Date
+    let end: Date
+    /// How much of it there is.
+    let recorded: TimeInterval
+
+    /// What was paused, or cut off since. Nothing says which of the two, or
+    /// when it was.
+    var missing: TimeInterval { max(0, end.timeIntervalSince(start) - recorded) }
+}
+
+extension RecordedTime {
+    /// Nil for one Mila didn't make: a shared one was someone else's meeting,
+    /// and an imported file is dated by its import.
+    ///
+    /// Nothing on the recording says that it was imported, but the name of its
+    /// audio holds the time Mila began to write it. While recording, that is
+    /// at least as long ago as the recording is long. Copying a file is much
+    /// quicker.
+    init?(_ recording: Recording) {
+        guard recording.source != .voiceMemo, !recording.isShared,
+              let start = RecordingStore.mintedDate(ofAudioFileName: recording.audioFileName),
+              recording.createdAt >= start,
+              recording.createdAt.timeIntervalSince(start) >= recording.duration / 2 else { return nil }
+        // Mila saves a recording when it stops.
+        self.init(start: start, end: recording.createdAt, recorded: max(0, recording.duration))
     }
 }

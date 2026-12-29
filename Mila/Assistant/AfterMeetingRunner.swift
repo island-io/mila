@@ -342,11 +342,9 @@ final class AfterMeetingRunner: ObservableObject {
     }
 
     private func guests(of recording: Recording) async throws -> [String] {
-        // Mila saves a recording when it ends.
-        let end = recording.createdAt
         let match: CalendarEvent.Match
         do {
-            match = try await calendar.match(start: end.addingTimeInterval(-recording.duration), end: end, fresh: true)
+            match = try await calendar.match(for: recording, fresh: true)
         } catch {
             throw Stop(state: .failed, text: "Mila couldn't read your calendar, so the email wasn't sent.")
         }

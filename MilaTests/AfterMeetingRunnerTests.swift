@@ -47,9 +47,10 @@ final class AfterMeetingRunnerTests: XCTestCase {
     private var attempts: URL { root.appendingPathComponent("attempts") }
 
     private func record(summary: String? = "**Refunds** move to Friday.\n- One\n- Two", prepare: Bool = true,
-                        source: RecordingSource = .meeting) -> UUID {
-        let recording = Recording(title: "Refund process", createdAt: Fixture.date("2026-12-29T10:31:00Z"), duration: 30 * 60,
-                                  source: source, audioFileName: "a.wav", status: .completed, language: "en",
+                        source: RecordingSource = .meeting, minutes: Double = 30,
+                        audio: String = "Recording 2026-12-29T10-01-00Z-0A1B2C.wav") -> UUID {
+        let recording = Recording(title: "Refund process", createdAt: Fixture.date("2026-12-29T10:31:00Z"), duration: minutes * 60,
+                                  source: source, audioFileName: audio, status: .completed, language: "en",
                                   summary: summary, actionItems: [actionItem("Dana: update the page")])
         store.add(recording)
         if prepare { runner.prepare(recording.id) }
@@ -111,6 +112,20 @@ final class AfterMeetingRunnerTests: XCTestCase {
         await runner.run(id)
         XCTAssertEqual(item(id, .gmail)?.state, .failed)
         XCTAssertTrue(claude.received(Fixture.mailSend).isEmpty)
+    }
+
+    /// Paused before the meeting in the calendar began, or during it.
+    func test_nobody_is_emailed_about_a_recording_that_may_be_of_another_meeting() async {
+        settings.gmailOn = true
+        settings.emailsEveryone = true
+        // From 8:01 to 10:31. Half an hour of that was recorded.
+        let id = record(audio: "Recording 2026-12-29T08-01-00Z-0A1B2C.wav")
+        await runner.run(id)
+        XCTAssertEqual(item(id, .gmail)?.state, .skipped)
+        XCTAssertTrue(claude.received(Fixture.mailSend).isEmpty)
+        // From 10:01 to 10:31, with a break of five minutes.
+        await runner.run(record(minutes: 25))
+        XCTAssertEqual(claude.received(Fixture.mailSend).count, 1)
     }
 
     func test_hostile_meeting_text_changes_nothing() async {

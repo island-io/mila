@@ -1446,7 +1446,7 @@ final class QuickActionsController: ObservableObject {
         // post-record sheet renders the transcript only once the row leaves
         // `.pending`/`.running`, and the live MCP sidecar carries its own copy
         // of the map.
-        let recording = Recording(
+        var saved = Recording(
             title: finalTitle,
             duration: duration,
             source: source,
@@ -1461,9 +1461,10 @@ final class QuickActionsController: ObservableObject {
             pendingOrganizing: pendingOrganizing(defaultTitle: title, nameIsTheUsers: titleWasUserProvided,
                                                  folder: chosenFolder),
             visuals: drawing,
-            isNamedByUser: titleWasUserProvided,
-            meetingInvite: calendar?.cachedInvite(start: Date().addingTimeInterval(-duration), end: Date())
+            isNamedByUser: titleWasUserProvided
         )
+        saved.meetingInvite = calendar?.cachedInvite(for: saved)
+        let recording = saved
         summarizer?.setMeetingNotes(meetingNotes, for: recording.id)
         // From here, not from the end of the drain: the user can delete the
         // recording or change the storage folder while the drain runs.
