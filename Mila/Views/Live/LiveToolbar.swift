@@ -77,6 +77,7 @@ struct RecordingDot: NSViewRepresentable {
 private struct LiveNameField: View {
     @EnvironmentObject private var actions: QuickActionsController
     @EnvironmentObject private var calendar: CalendarEvents
+    @EnvironmentObject private var room: ToolbarRoom
     @FocusState private var isFocused: Bool
     @State private var isEditing = false
     @State private var hovering = false
@@ -100,12 +101,12 @@ private struct LiveNameField: View {
                     .onExitCommand { isEditing = false }
                     .onChange(of: isFocused) { _, focused in if !focused { isEditing = false } }
                     .onAppear { isFocused = true }
-                    .frame(width: 260)
+                    .frame(width: room.liveNameWidth)
             } else {
                 Button { isEditing = true } label: {
                     Text(name.isEmpty ? placeholder : name)
                         .lineLimit(1)
-                        .frame(maxWidth: 260, alignment: .leading)
+                        .frame(maxWidth: room.liveNameWidth, alignment: .leading)
                         .fixedSize()
                         .frame(height: 28)
                         .contentShape(Rectangle())
@@ -128,12 +129,13 @@ private struct LiveNameField: View {
 /// The trailing side of the toolbar while the live page is open.
 struct LiveToolbarActions: View {
     @EnvironmentObject private var actions: QuickActionsController
+    @EnvironmentObject private var room: ToolbarRoom
 
     var body: some View {
         HStack(spacing: 8) {
             LiveMoreMenu()
-            LiveVisualsButton()
-            RecordingPauseButton()
+            LiveVisualsButton(compact: room.hasShortLiveActions)
+            RecordingPauseButton(compact: room.hasShortLiveActions)
             Button("Stop") { Task { await actions.stopRecording() } }
                 .buttonStyle(.milaPrimary)
                 .keyboardShortcut(.return, modifiers: .command)
@@ -229,7 +231,7 @@ private struct LiveNotesEditor: View {
 struct RecordingPauseButton: View {
     @EnvironmentObject private var actions: QuickActionsController
     @EnvironmentObject private var session: RecordingSession
-    /// Just the icon, for the toolbar's recording chip.
+    /// Just the icon, for the toolbar's recording chip and a narrow window.
     var compact = false
     /// As tall as Home's big Stop button beside it.
     var prominent = false

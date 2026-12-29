@@ -47,20 +47,24 @@ struct LiveVisualsControls: View {
 /// The toolbar's button for drawings: draws, then shows the drawing, then
 /// presents it.
 struct LiveVisualsButton: View {
+    /// Just the icon, in a narrow window.
+    var compact = false
     @EnvironmentObject private var hub: VisualsHub
     @EnvironmentObject private var llmSettings: LLMSettings
 
     var body: some View {
-        if hub.canDraw { Content(hub: hub, visuals: hub.live) }
+        if hub.canDraw { Content(hub: hub, visuals: hub.live, compact: compact) }
     }
 
     private struct Content: View {
         let hub: VisualsHub
         @ObservedObject var visuals: VisualsController
+        let compact: Bool
         @EnvironmentObject private var transcriber: LiveTranscriber
         @EnvironmentObject private var actions: QuickActionsController
 
         var body: some View {
+            let title = visuals.isOpen ? "Present" : visuals.hasSlides ? "Show drawing" : "Visualize"
             Button {
                 if visuals.isOpen {
                     hub.present(visuals)
@@ -71,13 +75,14 @@ struct LiveVisualsButton: View {
             } label: {
                 HStack(spacing: 7) {
                     (visuals.isOpen ? MilaIcon.screen : .flow).view(size: 16)
-                    Text(visuals.isOpen ? "Present" : visuals.hasSlides ? "Show drawing" : "Visualize")
+                    if !compact { Text(title) }
                 }
             }
             .buttonStyle(.milaNormal)
             // Until the previous recording lets go, the transcript is its.
             .disabled(actions.isAwaitingLivePipeline
                       || (visuals.isOpen ? !visuals.hasSlides : transcriber.segments.isEmpty && !visuals.hasSlides))
+            .accessibilityLabel(title)
             .help(visuals.isOpen ? "Show only the drawing, in its own window" : "Draw this conversation")
             .accessibilityIdentifier("liveAI.visualize")
         }

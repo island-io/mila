@@ -38,16 +38,27 @@ struct LiveRecordingView: View {
         // Read through the hub, observed here.
         @EnvironmentObject private var llmSettings: LLMSettings
         @State private var showsTranscript = true
+        /// In a window too narrow for both, the drawing shows until the user
+        /// asks for the transcript.
+        @State private var showsTranscriptAlone = false
 
         var body: some View {
             if visuals.isOpen, hub.canDraw {
-                HStack(spacing: 0) {
-                    LiveCanvas(visuals: visuals, showsTranscript: $showsTranscript)
-                    if showsTranscript {
-                        Theme.line.frame(width: 1)
-                        LiveTranscriptPane { showsTranscript = false }.frame(width: 317)
+                GeometryReader { space in
+                    let bothFit = space.size.width >= 720
+                    let transcript = bothFit ? $showsTranscript : $showsTranscriptAlone
+                    HStack(spacing: 0) {
+                        if bothFit || !transcript.wrappedValue {
+                            LiveCanvas(visuals: visuals, showsTranscript: transcript)
+                        }
+                        if transcript.wrappedValue {
+                            if bothFit { Theme.line.frame(width: 1) }
+                            LiveTranscriptPane { transcript.wrappedValue = false }
+                                .frame(width: bothFit ? 317 : nil)
+                        }
                     }
                 }
+                .onDisappear { showsTranscriptAlone = false }
             } else {
                 LiveTranscriptPane()
             }

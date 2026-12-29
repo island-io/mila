@@ -1,0 +1,126 @@
+import SwiftUI
+
+/// The smallest the main window can be. With the sidebar it still fits half of
+/// a laptop's screen; without it, less.
+enum MainWindowSize {
+    static func minWidth(showsSidebar: Bool) -> CGFloat { showsSidebar ? 840 : 620 }
+    static let minHeight: CGFloat = 640
+
+    /// Until the window appears, `columns` is still `.automatic`.
+    static func showsSidebar(_ columns: NavigationSplitViewVisibility, hiddenByUser: Bool, isSetup: Bool) -> Bool {
+        if isSetup { return false }
+        return columns == .automatic ? !hiddenByUser : columns != .detailOnly
+    }
+
+    /// Where a window that grew past the right edge of `screen` belongs. Nil
+    /// when it can stay, also because it was partly outside before.
+    static func leftEdge(of window: NSRect, before: NSRect, on screen: NSRect) -> CGFloat? {
+        guard before.maxX <= screen.maxX, window.maxX > screen.maxX else { return nil }
+        return max(screen.minX, screen.maxX - window.width)
+    }
+}
+
+extension View {
+    /// The window's own limit follows this, also while it is open.
+    func mainWindowMinimum(showsSidebar: Bool) -> some View {
+        frame(minWidth: MainWindowSize.minWidth(showsSidebar: showsSidebar), minHeight: MainWindowSize.minHeight)
+            .background(WidenedWindowStaysOnScreen(showsSidebar: showsSidebar))
+    }
+}
+
+/// Opening the sidebar can widen a narrow window, and macOS widens it to the
+/// right: half of it could be off the screen when it was on the right half.
+struct WidenedWindowStaysOnScreen: NSViewRepresentable {
+    let showsSidebar: Bool
+
+    func makeNSView(context: Context) -> Keeper { Keeper() }
+    func updateNSView(_ view: Keeper, context: Context) { view.showsSidebar = showsSidebar }
+
+    final class Keeper: NSView {
+        private var before = NSRect.zero
+        private var openedAt = Date.distantPast
+        var showsSidebar = true {
+            didSet {
+                guard showsSidebar, !oldValue, let window else { return }
+                before = window.frame
+                openedAt = Date()
+            }
+        }
+
+        override func viewWillMove(toWindow new: NSWindow?) {
+            super.viewWillMove(toWindow: new)
+            NotificationCenter.default.removeObserver(self)
+            guard let new else { return }
+            NotificationCenter.default.addObserver(self, selector: #selector(resized),
+                                                   name: NSWindow.didResizeNotification, object: new)
+        }
+
+        @objc private func resized() {
+            guard let window, let screen = window.screen?.visibleFrame, !window.inLiveResize,
+                  Date().timeIntervalSince(openedAt) < 1,
+                  let x = MainWindowSize.leftEdge(of: window.frame, before: before, on: screen) else { return }
+            window.setFrameOrigin(NSPoint(x: x, y: window.frame.minY))
+        }
+    }
+}
+
+/// How much room the toolbar's items have beside the sidebar or the window's
+/// own buttons. macOS never shrinks an item: it moves those that don't fit
+/// behind a ">>" button, Stop included. So the names get shorter first, and
+/// then some buttons show only their icon.
+///
+/// Only the items observe it. The page would be laid out again on every step
+/// of a resize.
+@MainActor
+final class ToolbarRoom: ObservableObject {
+    @Published private(set) var width = wide
+
+    /// With this much every item has its full size.
+    nonisolated static let wide: CGFloat = 744
+
+    /// The page's left and right edge in the window. Without a sidebar the
+    /// window's buttons and the sidebar's button come first.
+    nonisolated static func room(from left: CGFloat, to right: CGFloat) -> CGFloat {
+        min(wide, right - max(left + 12, 133))
+    }
+
+    func set(_ new: CGFloat) { if new != width { width = new } }
+
+    // The numbers are what the other items take together, with an hour on the
+    // clock and every warning showing.
+
+    /// An open recording's folder and name.
+    func breadcrumbWidth(isRecording: Bool) -> CGFloat {
+        width >= Self.wide ? 420 : min(420, max(60, width - (isRecording ? 375 : 324)))
+    }
+
+    /// The name on the live page.
+    var liveNameWidth: CGFloat { min(260, max(60, width - (hasShortLiveActions ? 325 : 483))) }
+    var hasShortLiveActions: Bool { width < 620 }
+    /// Beside the recording chip.
+    var hasShortMicrophone: Bool { width < Self.wide }
+}
+
+/// macOS measures a toolbar item once and keeps that size, so after a resize
+/// the items would stay cut off in a wide window, or behind ">>" in a narrow
+/// one. This has them measured again when their room changes.
+struct ToolbarItemsMeasurer: NSViewRepresentable {
+    @EnvironmentObject private var room: ToolbarRoom
+
+    final class Coordinator { var width: CGFloat? }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        guard context.coordinator.width != room.width else { return }
+        context.coordinator.width = room.width
+        // After the items themselves got the new width.
+        DispatchQueue.main.async {
+            for case let item? in view.window?.toolbar?.items.map(\.view) ?? [] {
+                item.invalidateIntrinsicContentSize()
+                item.layoutSubtreeIfNeeded()
+            }
+        }
+    }
+}

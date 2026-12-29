@@ -52,6 +52,8 @@ struct ContentView: View {
 
     /// The live page hid the sidebar, so leaving that page shows it again.
     @State private var sidebarHiddenForLive = false
+    /// `@State`, so that this view doesn't observe it.
+    @State private var toolbarRoom = ToolbarRoom()
 
     private var recordingNavigation: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -69,6 +71,10 @@ struct ContentView: View {
                 // needs more height when narrow must not stretch the window's
                 // content past its edges.
                 .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                .onGeometryChange(for: CGFloat.self) { page in
+                    let frame = page.frame(in: .global)
+                    return ToolbarRoom.room(from: frame.minX, to: frame.maxX)
+                } action: { toolbarRoom.set($0) }
                 // Read here, inside the detail column, so the value goes
                 // back to false once no recording is open.
                 .onPreferenceChange(TranscriptLinesSelectedKey.self) { selected in
@@ -129,7 +135,9 @@ struct ContentView: View {
                 } else if actions.isRecording {
                     // Swapping microphones mid-call is a real need. Before a
                     // recording, Home's source menu has the choice.
-                    FlatToolbarItem { InputDevicePickerToolbarItem().atToolbarEdge() }
+                    FlatToolbarItem {
+                        InputDevicePickerToolbarItem(isBesideChip: (selection ?? .home) != .home).atToolbarEdge()
+                    }
                 } else if !isShowingIdleHome {
                     // Only before a recording: the language picks the model
                     // the NEXT one uses, and changing it halfway wouldn't
@@ -148,9 +156,11 @@ struct ContentView: View {
 
     /// Setup has the window to itself, but never hides a recording that a
     /// shortcut or a meeting started.
+    private var setupStep: SetupGuide.Step? { actions.isRecording ? nil : setup.step }
+
     @ViewBuilder
     private var setupOrNavigation: some View {
-        if let step = setup.step, !actions.isRecording {
+        if let step = setupStep {
             SetupView(step: step)
                 .withoutToolbarTitle()
         } else {
@@ -160,7 +170,11 @@ struct ContentView: View {
 
     private var navigationWithAlerts: some View {
         setupOrNavigation
+        .mainWindowMinimum(showsSidebar: MainWindowSize.showsSidebar(
+            columnVisibility, hiddenByUser: sidebarHiddenByUser, isSetup: setupStep != nil))
+        .background(ToolbarItemsMeasurer())
         .environmentObject(multiSelection)
+        .environmentObject(toolbarRoom)
         .background(RecordingListKeyMonitor(handler: handleListKey))
         // A meeting is about what is being said: the live page has the window
         // to itself, and the sidebar comes back after Stop.
@@ -694,6 +708,8 @@ private struct Breadcrumb: View {
     let recording: Recording
     let open: (SidebarSelection) -> Void
 
+    @EnvironmentObject private var room: ToolbarRoom
+    @EnvironmentObject private var actions: QuickActionsController
     @State private var hovering = false
 
     private var place: (name: String, selection: SidebarSelection) {
@@ -703,21 +719,25 @@ private struct Breadcrumb: View {
     }
 
     var body: some View {
+        let width = room.breadcrumbWidth(isRecording: actions.isRecording)
         HStack(spacing: 6) {
             Button(place.name) { open(place.selection) }
                 .buttonStyle(.plain)
                 .foregroundStyle(hovering ? Theme.ink : Theme.muted)
                 .onHover { hovering = $0 }
                 .layoutPriority(1)
-            MilaIcon.right.view(size: 13).foregroundStyle(Theme.muted)
-            Text(recording.title)
-                .fontWeight(.medium)
-                .foregroundStyle(Theme.ink)
-                .truncationMode(.tail)
+            // Less would be "Folder > …". The page starts with the name.
+            if width >= 240 {
+                MilaIcon.right.view(size: 13).foregroundStyle(Theme.muted)
+                Text(recording.title)
+                    .fontWeight(.medium)
+                    .foregroundStyle(Theme.ink)
+                    .truncationMode(.tail)
+            }
         }
         .font(Theme.text)
         .lineLimit(1)
-        .frame(maxWidth: 420, alignment: .leading)
+        .frame(maxWidth: width, alignment: .leading)
         .padding(.horizontal, 8)
     }
 }
@@ -778,6 +798,8 @@ private struct SidebarToggleItem: ToolbarContent {
 
 /// Swaps the microphone during a recording, without opening Settings.
 private struct InputDevicePickerToolbarItem: View {
+    let isBesideChip: Bool
+    @EnvironmentObject private var room: ToolbarRoom
     @EnvironmentObject private var settings: AudioInputSettings
     @ObservedObject private var microphones = InputDeviceList.shared
 
@@ -785,11 +807,12 @@ private struct InputDevicePickerToolbarItem: View {
         Menu {
             InputDeviceMenuItems()
         } label: {
-            MenuLabel(icon: .mic, text: displayName)
+            MenuLabel(icon: .mic, text: isBesideChip && room.hasShortMicrophone ? nil : displayName)
         }
         .milaMenu(.milaPlain)
         .fixedSize()
         .help("Microphone used for new recordings and dictation")
+        .accessibilityLabel("Microphone, \(displayName)")
         .onAppear { microphones.refresh() }
     }
 

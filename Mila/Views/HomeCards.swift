@@ -70,28 +70,18 @@ struct HomeCard<Actions: View>: View {
     @ViewBuilder var actions: Actions
 
     var body: some View {
-        HStack(spacing: 12) {
-            SettingsIcon(icon: icon)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(Theme.text.weight(.semibold))
-                    .foregroundStyle(Theme.ink)
-                Text(detail)
-                    .font(Theme.text)
-                    .foregroundStyle(Theme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let progress {
-                    ProgressView(value: progress).progressViewStyle(.linear).tint(Theme.accent).padding(.top, 4)
-                }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                SettingsIcon(icon: icon)
+                texts.frame(minWidth: 260, idealWidth: 260, maxWidth: .infinity, alignment: .leading)
+                buttons
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 4) {
-                actions
-                if let onHide {
-                    Button(action: onHide) { MilaIcon.close.view(size: 14) }
-                        .buttonStyle(.milaIcon)
-                        .help("Hide")
-                        .accessibilityLabel("Hide")
+            // The buttons go below when they would leave the text a sliver.
+            HStack(alignment: .top, spacing: 12) {
+                SettingsIcon(icon: icon)
+                VStack(alignment: .leading, spacing: 10) {
+                    texts.frame(maxWidth: .infinity, alignment: .leading)
+                    buttons.frame(maxWidth: .infinity, alignment: .trailing)
                 }
             }
         }
@@ -99,5 +89,32 @@ struct HomeCard<Actions: View>: View {
         .padding(.vertical, 13)
         .groupedList()
         .accessibilityElement(children: .contain)
+    }
+
+    private var texts: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(Theme.text.weight(.semibold))
+                .foregroundStyle(Theme.ink)
+            Text(detail)
+                .font(Theme.text)
+                .foregroundStyle(Theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            if let progress {
+                ProgressView(value: progress).progressViewStyle(.linear).tint(Theme.accent).padding(.top, 4)
+            }
+        }
+    }
+
+    private var buttons: some View {
+        HStack(spacing: 4) {
+            actions
+            if let onHide {
+                Button(action: onHide) { MilaIcon.close.view(size: 14) }
+                    .buttonStyle(.milaIcon)
+                    .help("Hide")
+                    .accessibilityLabel("Hide")
+            }
+        }
     }
 }

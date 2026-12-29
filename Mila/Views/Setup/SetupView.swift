@@ -176,7 +176,18 @@ struct SetupView: View {
     // MARK: Footer
 
     private var footer: some View {
-        ZStack {
+        // The dots are in the middle, and move over when the buttons need the
+        // room.
+        HStack(spacing: 10) {
+            HStack {
+                if step != .welcome {
+                    Button("Back") { guide.back() }
+                        .buttonStyle(.milaPlain)
+                        .accessibilityIdentifier("setup.back")
+                }
+            }
+            .fixedSize()
+            .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 6) {
                 ForEach(guide.steps.indices, id: \.self) { index in
                     Capsule()
@@ -187,12 +198,6 @@ struct SetupView: View {
             .accessibilityElement()
             .accessibilityLabel(Text("Step \(position + 1) of \(guide.steps.count)"))
             HStack(spacing: 10) {
-                if step != .welcome {
-                    Button("Back") { guide.back() }
-                        .buttonStyle(.milaPlain)
-                        .accessibilityIdentifier("setup.back")
-                }
-                Spacer()
                 if step == .welcome, guide.isUpgrade {
                     Button("Skip for now") { guide.finish() }
                         .buttonStyle(.milaPlain)
@@ -247,6 +252,8 @@ struct SetupView: View {
                         .accessibilityIdentifier("setup.next")
                 }
             }
+            .fixedSize()
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(.horizontal, 24)
         .frame(height: 64)

@@ -79,27 +79,49 @@ struct HomeView: View {
 
     // MARK: Record
 
+    /// The menus go below the button when the window is too narrow.
     private var recordRow: some View {
-        HStack(spacing: 8) {
-            RecordButton(isBig: true)
-                .accessibilityIdentifier("home.record.hero")
-            if actions.isRecording {
-                RecordingPauseButton(prominent: true)
-                RecordingClock().padding(.leading, 6)
-            } else {
-                // Frozen from the accepted click onwards, not just from
-                // `.recording`: the language and source were chosen at the
-                // click, and changing them mid-bring-up would show a choice
-                // other than the one actually coming up.
-                Group {
-                    RecordingLanguageMenu()
-                    RecordingSourceMenu(microphone: $recordMicrophone, appAudio: $withSystemAudio)
-                }
-                .disabled(actions.isStartingRecording)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                recordButtons
+                if !actions.isRecording { recordMenus }
+                Spacer(minLength: 12)
+                importButton
             }
-            Spacer(minLength: 12)
-            importButton
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    recordButtons
+                    Spacer(minLength: 12)
+                    importButton
+                }
+                if !actions.isRecording {
+                    // Their icons in line with the page's text.
+                    HStack(spacing: 8) { recordMenus }.padding(.leading, -12)
+                }
+            }
         }
+    }
+
+    @ViewBuilder
+    private var recordButtons: some View {
+        RecordButton(isBig: true)
+            .accessibilityIdentifier("home.record.hero")
+        if actions.isRecording {
+            RecordingPauseButton(prominent: true)
+            RecordingClock().padding(.leading, 6)
+        }
+    }
+
+    private var recordMenus: some View {
+        // Frozen from the accepted click onwards, not just from
+        // `.recording`: the language and source were chosen at the
+        // click, and changing them mid-bring-up would show a choice
+        // other than the one actually coming up.
+        Group {
+            RecordingLanguageMenu()
+            RecordingSourceMenu(microphone: $recordMicrophone, appAudio: $withSystemAudio)
+        }
+        .disabled(actions.isStartingRecording)
     }
 
     /// Says why the button can't be pressed. Nothing to explain otherwise.

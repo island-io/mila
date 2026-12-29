@@ -1172,7 +1172,6 @@ struct MilaApp: App {
                 .environmentObject(visuals)
                 .environmentObject(liveSpeakerDiarizer)
                 .environmentObject(updater)
-                .frame(minWidth: 1000, minHeight: 640)
                 .task { ensureDefaultModelsInstalled() }
                 .task { prewarmDefaultModel() }
                 // Observe the combined decision once: six separate modifiers

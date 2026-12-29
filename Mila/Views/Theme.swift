@@ -181,12 +181,13 @@ extension ButtonStyle where Self == MilaButtonStyle {
 /// system's own arrow.
 struct MenuLabel: View {
     let icon: MilaIcon
-    let text: String
+    /// Nil where there is only room for the icon.
+    let text: String?
 
     var body: some View {
         HStack(spacing: 7) {
             icon.view(size: 16)
-            Text(text)
+            if let text { Text(text) }
             MilaIcon.chevronDown.view(size: 13)
         }
     }

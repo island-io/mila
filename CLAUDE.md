@@ -92,6 +92,11 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 - Every recording row in a list is a `RecordingRow`: ⋯ and then delete under the pointer, and the same as VoiceOver actions. The ⋯ opens `RecordingMenu`, a `PopoverMenu` drawn by Mila. Rows have no right-click menu, and with several rows checked only the bar below the list acts.
 - `MilaAppDelegate.applyChrome` runs on every window of the app, and the menu bar item is one of them. Whatever it sets must skip windows without a title bar (`isChromeExempt`).
 
+### The main window's width
+
+- The window goes down to 620 points without the sidebar and 840 with it (`MainWindowSize`). Look at a new page or card at both.
+- macOS never shrinks a toolbar item: what doesn't fit goes behind ">>", Stop included. A toolbar item that is new or gets wider must be counted in `ToolbarRoom`, where names get shorter and buttons lose their text first.
+
 ### Languages
 
 - `RecordingLanguage` is every language in whisper's own table, not two cases. A menu shows `RecordingLanguageSettings.choices` and ends with `MoreLanguagesButton`; never list `RecordingLanguage.all` outside `AddLanguageSheet`. Hebrew has its own model, everything else uses the general one, and the Hebrew model never stands in for a language other than English.
