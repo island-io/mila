@@ -603,10 +603,11 @@ final class RecordingStore: ObservableObject {
     func upsertImported(_ recording: Recording) -> UpsertOutcome {
         let before = recordings
         if let idx = recordings.firstIndex(where: { $0.id == recording.id }) {
-            // A shared file holds neither, so only this Mac has them. What
-            // wasn't sent yet is dropped: it would send the other text.
+            // A shared file holds none of these, so only this Mac has them.
+            // What wasn't sent yet is dropped: it would send the other text.
             var replacement = recording
             replacement.visuals = recordings[idx].visuals
+            replacement.meetingInvite = recordings[idx].meetingInvite
             replacement.afterMeeting = recordings[idx].afterMeeting.filter { $0.state != .waiting }
             recordings[idx] = replacement
         } else {
@@ -852,6 +853,15 @@ final class RecordingStore: ObservableObject {
         guard pending != recordings[idx].pendingOrganizing else { return }
         recordings[idx].pendingOrganizing = pending
         persist()
+    }
+
+    /// Notes which meeting this is a recording of. Returns the live row.
+    @discardableResult
+    func setMeetingInvite(_ invite: MeetingInvite, recordingID: UUID) -> Recording? {
+        guard let idx = recordings.firstIndex(where: { $0.id == recordingID }) else { return nil }
+        recordings[idx].meetingInvite = invite
+        persist()
+        return recordings[idx]
     }
 
     /// The only way to change what was sent for a recording. Written before

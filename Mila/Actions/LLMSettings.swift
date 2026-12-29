@@ -382,7 +382,7 @@ final class LLMSettings: ObservableObject {
 
     /// What a call is for. Names and folders are easy, so they get a
     /// cheaper model.
-    enum Job { case summary, short }
+    enum Job { case summary, short, sorting }
 
     /// The model to ask for, or nil for the tool's own choice.
     func model(for job: Job, liveAI: LiveAISettings) -> String? {
@@ -391,7 +391,11 @@ final class LLMSettings: ObservableObject {
         if !modelName.isEmpty { return modelName }
         guard tool == .claude, !extraArgsTokens.contains(where: { $0 == "--model" || $0.hasPrefix("--model=") })
         else { return nil }
-        return job == .summary ? "sonnet" : "haiku"
+        switch job {
+        case .summary: return "sonnet"
+        case .short: return "haiku"
+        case .sorting: return "claude-haiku-5-5"
+        }
     }
 
     /// Models used to be chosen in Live AI. Moves that choice here, where

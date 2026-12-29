@@ -49,6 +49,25 @@ final class SplitConversationTests: XCTestCase {
                    timestampSeconds: seconds, source: .llmInferred, addedAt: Date())
     }
 
+    // MARK: - The calendar event
+
+    /// 8 seconds that ended now, cut in the middle.
+    func test_each_part_keeps_the_meeting_only_if_it_was_then() throws {
+        let segments = fourLines()
+        var call = recording(segments: segments)
+        func parts(from: Double, to: Double) throws -> [Bool] {
+            let start = call.createdAt.addingTimeInterval(-8)
+            call.meetingInvite = MeetingInvite(CalendarEvent(id: "1", title: "Weekly", start: start.addingTimeInterval(from),
+                                                             end: start.addingTimeInterval(to)))
+            let kept = try XCTUnwrap(call.keepingConversation(before: segments[2].id, cut: 4))
+            let moved = try XCTUnwrap(call.splittingOff(from: segments[2].id, newStart: 4, audioFileName: "b.wav", duration: 4))
+            return [kept.meetingInvite != nil, moved.meetingInvite != nil]
+        }
+        XCTAssertEqual(try parts(from: 0, to: 3), [true, false])
+        XCTAssertEqual(try parts(from: 5, to: 8), [false, true])
+        XCTAssertEqual(try parts(from: 0, to: 8), [true, true])
+    }
+
     // MARK: - Pure rules
 
     func test_split_point_is_the_end_here_cut_on_the_previous_line() throws {

@@ -93,6 +93,9 @@ final class RecordingSummarizer: ObservableObject {
     /// recording. It asks for the summary itself when it is done.
     var isAwaitingSpeakers: (UUID) -> Bool = { _ in false }
 
+    /// The calendar event of a recording, if Mila knows it without waiting.
+    var cachedInvite: (Recording) -> MeetingInvite? = { _ in nil }
+
     private var inFlight: [UUID: InFlightRun] = [:]
 
     /// One in-flight summary call, with the snapshot it was built from.
@@ -156,6 +159,9 @@ final class RecordingSummarizer: ObservableObject {
         let extraArgs: [String]
         let promptLanguageName: String
         let prompt: String
+        /// What the calendar says. Not part of `completion`'s check: an event
+        /// that turns up while the call is out isn't worth a second call.
+        let meeting: String
         let transcript: String
         let openAIBaseURL: String
         let aboutMe: String
@@ -591,10 +597,17 @@ final class RecordingSummarizer: ObservableObject {
         // ever cancel a call started now: it would hold a slot for the
         // whole `cliTimeout` for output with nowhere to go (#334). No
         // signal either, as for any deleted row.
-        guard let recording = liveRecording(recording.id) else {
+        guard var live = liveRecording(recording.id) else {
             summarizerLog.log("skipped \(self.shortID(recording.id), privacy: .public): recording is gone")
             return
         }
+        // The calendar was still being read when a short recording stopped.
+        // Only for one Mila just made: others can have a date of their own.
+        if live.meetingInvite == nil, let pending = live.pendingOrganizing, pending.isRedo != true,
+           let invite = cachedInvite(live), let noted = store.setMeetingInvite(invite, recordingID: live.id) {
+            live = noted
+        }
+        let recording = live
         let id = recording.id
         // Dedup: a second request while one is in flight never starts a
         // second overlapping call, so a re-enqueue can't double-bill. It is
@@ -718,7 +731,8 @@ final class RecordingSummarizer: ObservableObject {
                     // A keyword, never the path or the file's text.
                     summarizerLog.log("\(self?.shortID(id) ?? "?", privacy: .public): context file not used (\(context.logName, privacy: .public)) — summarizing without it")
                 }
-                let prompt = SummaryPromptContext.prompt(callInputs.prompt, withContext: SummaryPromptContext.background(
+                let request = callInputs.meeting.isEmpty ? callInputs.prompt : callInputs.meeting + "\n\n" + callInputs.prompt
+                let prompt = SummaryPromptContext.prompt(request, withContext: SummaryPromptContext.background(
                     aboutMe: callInputs.aboutMe, file: context?.text))
                 let raw = try await runLLM(
                     callInputs.tool,
@@ -922,6 +936,7 @@ final class RecordingSummarizer: ObservableObject {
                              extraArgs: llmSettings.extraArgsTokens,
                              promptLanguageName: promptLanguageName,
                              prompt: prompt,
+                             meeting: recording.meetingInvite?.facts() ?? "",
                              transcript: Self.promptTranscript(for: recording),
                              openAIBaseURL: llmSettings.openAIBaseURL,
                              aboutMe: llmSettings.aboutMe,

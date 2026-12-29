@@ -2690,6 +2690,67 @@ final class RecordingSummarizerTests: XCTestCase {
     /// Rebuild `summarizer` with a deterministic `runLLM` stub so the
     /// end-to-end tests don't depend on a real subprocess. Call after
     /// configuring `llm` / `liveAI` for the test.
+    // MARK: - The calendar
+
+    private func invite(_ title: String) -> MeetingInvite {
+        MeetingInvite(CalendarEvent(id: "1", title: title, start: Date(), end: Date()))
+    }
+
+    private func addMeeting(_ invite: MeetingInvite? = nil, isNew: Bool = true) -> Recording {
+        let recording = Recording(
+            title: "Recording", duration: 60, source: .meeting, audioFileName: "\(UUID()).wav", status: .completed,
+            fullText: "hello there", pendingOrganizing: isNew ? PendingOrganizing(
+                defaultTitle: "Recording", wantsName: true, wantsFolder: true) : nil, meetingInvite: invite)
+        store.add(recording)
+        return recording
+    }
+
+    private func summarize(_ recording: Recording) async {
+        summarizer.summarizeIfNeeded(recording)
+        await until { store.recordings.first { $0.id == recording.id }?.summary != nil }
+    }
+
+    func test_the_summary_gets_what_the_calendar_says() async throws {
+        llm.tool = .claude
+        var prompts: [String] = []
+        useStubRunner { _, prompt, _, _, _, _, _, _, _, _, _ in prompts.append(prompt); return "S" }
+        await summarize(addMeeting(invite("Weekly sync")))
+        await summarize(addMeeting())
+        XCTAssertEqual(prompts.count, 2)
+        XCTAssertTrue(prompts[0].contains("Title: Weekly sync"))
+        XCTAssertFalse(prompts[1].contains("calendar_event"))
+    }
+
+    func test_an_event_that_became_known_after_stop_is_noted() async {
+        llm.tool = .claude
+        useStubRunner { _, prompt, _, _, _, _, _, _, _, _, _ in prompt.contains("Title: Weekly sync") ? "with" : "without" }
+        summarizer.cachedInvite = { [unowned self] _ in invite("Weekly sync") }
+        let new = addMeeting()
+        await summarize(new)
+        XCTAssertEqual(store.recordings.first { $0.id == new.id }?.summary, "with")
+        XCTAssertNotNil(store.recordings.first { $0.id == new.id }?.meetingInvite)
+        // Imported by hand, or from before this: its date may be another one.
+        let old = addMeeting(isNew: false)
+        await summarize(old)
+        XCTAssertEqual(store.recordings.first { $0.id == old.id }?.summary, "without")
+    }
+
+    /// The organizer looks at the calendar at about the same time.
+    func test_an_event_that_turns_up_during_the_call_starts_no_second_one() async {
+        llm.tool = .claude
+        let recording = addMeeting()
+        var runs = 0
+        useStubRunner { [unowned self] _, _, _, _, _, _, _, _, _, _, _ in
+            runs += 1
+            store.setMeetingInvite(invite("Weekly sync"), recordingID: recording.id)
+            return "S"
+        }
+        await summarize(recording)
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(runs, 1)
+        XCTAssertEqual(store.recordings.first?.summary, "S")
+    }
+
     private func useStubRunner(_ run: @escaping RecordingSummarizer.RunLLM) {
         summarizer = RecordingSummarizer(store: store,
                                          llmSettings: llm,

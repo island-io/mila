@@ -88,7 +88,8 @@ final class StoredRecordingDriftTests: XCTestCase {
             visuals: VisualBoard(versions: [.init(slides: [Slide(id: "s1", kind: .text, title: "T", text: "t")], note: "n")]),
             afterMeeting: [AfterMeetingItem(kind: .slack, state: .sent, detail: "Sent to you on Slack",
                                             date: created, attempt: UUID())],
-            isNamedByUser: true
+            isNamedByUser: true,
+            meetingInvite: MeetingInvite(CalendarEvent(id: "e", title: "Weekly", start: created, end: created))
         )
     }
 
@@ -127,6 +128,9 @@ final class StoredRecordingDriftTests: XCTestCase {
         // What Mila sent by itself after the meeting: the app's own record,
         // kept so nothing goes out twice. Not something the meeting said.
         "afterMeeting",
+        // What the calendar said, for the AI's prompts. It holds the names of
+        // people who may not have been there, so it is no part of a transcript.
+        "meetingInvite",
         // Whether the user typed the name: only decides if processing the
         // recording again may replace it.
         "isNamedByUser",

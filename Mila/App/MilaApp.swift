@@ -625,7 +625,8 @@ struct MilaApp: App {
         let organizer = RecordingOrganizer(store: store, llm: llm, liveAI: liveAI, toasts: toasts)
         organizer.isWaitingForUser = { [weak coordinator] in coordinator?.isOpen(for: $0) ?? false }
         organizer.writeSummary = { [weak summarizer] in summarizer?.regenerate($0) }
-        organizer.eventTitle = { [weak calendarEvents] in await calendarEvents?.title(for: $0) }
+        organizer.findInvite = { [weak calendarEvents] in await calendarEvents?.invite(for: $0) }
+        summarizer.cachedInvite = { [weak calendarEvents] in calendarEvents?.cachedInvite(for: $0) }
         coordinator.onSaved = { [weak organizer, weak afterMeetingRunner] id in
             afterMeetingRunner?.userSaved(id)
             organizer?.userSaved()

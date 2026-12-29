@@ -26,6 +26,8 @@ enum LLMFeature: String {
     /// Recording title suggestion (rename sheet's "Suggest", and the
     /// hands-off auto-title in `PostRecordingCoordinator`).
     case name
+    /// Sorting recordings into folders (`FolderSorter`).
+    case folders
     /// The automatic post-transcription summary (`RecordingSummarizer`).
     case summary
     /// What happens after a meeting, and checking the tools it uses.

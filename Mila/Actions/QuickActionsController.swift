@@ -51,6 +51,13 @@ final class QuickActionsController: ObservableObject {
         /// during a recording (or a start) leaves `activeJob` alone. See
         /// `transcribeFile`.
         case importingFile(URL)
+
+        var isRecording: Bool {
+            switch self {
+            case .recordingMic, .recording, .recordingApp: return true
+            default: return false
+            }
+        }
     }
 
     /// Upper bound on the number of distinct speakers the LIVE diarizer
@@ -1454,7 +1461,8 @@ final class QuickActionsController: ObservableObject {
             pendingOrganizing: pendingOrganizing(defaultTitle: title, nameIsTheUsers: titleWasUserProvided,
                                                  folder: chosenFolder),
             visuals: drawing,
-            isNamedByUser: titleWasUserProvided
+            isNamedByUser: titleWasUserProvided,
+            meetingInvite: calendar?.cachedInvite(start: Date().addingTimeInterval(-duration), end: Date())
         )
         summarizer?.setMeetingNotes(meetingNotes, for: recording.id)
         // From here, not from the end of the drain: the user can delete the
@@ -2558,14 +2566,7 @@ final class QuickActionsController: ObservableObject {
 
     // MARK: - Helpers
 
-    var isRecording: Bool {
-        switch activeJob {
-        case .recordingMic, .recording, .recordingApp:
-            return true
-        default:
-            return false
-        }
-    }
+    var isRecording: Bool { activeJob.isRecording }
 
     /// True from the moment a record-start path accepts the click until
     /// capture is up (→ `isRecording`) or the start fails (→ neither). The

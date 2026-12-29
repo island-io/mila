@@ -197,6 +197,11 @@ extension Recording {
         copy.afterMeeting = []
         copy.pendingOrganizing = nil
         copy.visuals = visuals?.talksOnly(from: newStart)
+        // Two conversations: each keeps the meeting only if it was then.
+        if let invite = meetingInvite,
+           !invite.overlaps(createdAt.addingTimeInterval(newStart - self.duration), .distantFuture) {
+            copy.meetingInvite = nil
+        }
         if let items = actionItems {
             copy.actionItems = items
                 .filter { $0.timestampSeconds > newStart }
@@ -237,6 +242,10 @@ extension Recording {
     func keepingConversation(before segmentID: TranscriptSegment.ID, cut: Double) -> Recording? {
         guard let index = segments.firstIndex(where: { $0.id == segmentID }), index > 0,
               var copy = endingConversation(at: segments[index - 1].id) else { return nil }
+        if let invite = meetingInvite,
+           !invite.overlaps(.distantPast, createdAt.addingTimeInterval(cut - duration)) {
+            copy.meetingInvite = nil
+        }
         if let spans = untranscribedSpans {
             let kept = spans.compactMap { span -> UntranscribedSpan? in
                 guard span.start < cut else { return nil }

@@ -272,6 +272,13 @@ enum SummaryPromptContext {
         """
     }
 
+    /// Someone else's text as one line of at most `limit` characters.
+    static func oneLine(_ text: String, limit: Int) -> String {
+        let line = text.components(separatedBy: .whitespacesAndNewlines.union(.controlCharacters))
+            .filter { !$0.isEmpty }.joined(separator: " ")
+        return line.count > limit ? line.prefix(limit) + "…" : line
+    }
+
     private static func singleLine(_ text: String) -> String {
         text.components(separatedBy: .newlines)
             .joined(separator: " ")

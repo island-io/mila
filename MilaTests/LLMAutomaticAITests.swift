@@ -177,25 +177,25 @@ final class LLMAutomaticAITests: XCTestCase {
     func test_the_model_follows_the_tool_and_the_job() {
         let llm = settings()
         let live = LiveAISettings(defaults: defaults)
-        func models() -> [String?] { [llm.model(for: .summary, liveAI: live), llm.model(for: .short, liveAI: live)] }
+        func models() -> [String?] { [LLMSettings.Job.summary, .short, .sorting].map { llm.model(for: $0, liveAI: live) } }
 
         llm.tool = .claude
-        XCTAssertEqual(models(), ["sonnet", "haiku"])
+        XCTAssertEqual(models(), ["sonnet", "haiku", "claude-haiku-5-5"])
         // Live AI's default is a Claude model, which other tools don't know.
         for tool in [LLMTool.cursor, .gemini, .agy] {
             llm.tool = tool
-            XCTAssertEqual(models(), [nil, nil], "\(tool)")
+            XCTAssertEqual(models(), [nil, nil, nil], "\(tool)")
         }
         llm.tool = .claude
         llm.extraArgs = "--model opus"
-        XCTAssertEqual(models(), [nil, nil], "the user's own argument decides")
+        XCTAssertEqual(models(), [nil, nil, nil], "the user's own argument decides")
         llm.extraArgs = ""
         llm.modelName = "opus"
-        XCTAssertEqual(models(), ["opus", "opus"], "picked in Settings")
+        XCTAssertEqual(models(), ["opus", "opus", "opus"], "picked in Settings")
         llm.tool = .openaiCompatible
-        XCTAssertEqual(models(), [nil, nil], "a server never gets another tool's model")
+        XCTAssertEqual(models(), [nil, nil, nil], "a server never gets another tool's model")
         llm.openAIModelName = "gpt-4o-mini"
-        XCTAssertEqual(models(), ["gpt-4o-mini", "gpt-4o-mini"])
+        XCTAssertEqual(models(), ["gpt-4o-mini", "gpt-4o-mini", "gpt-4o-mini"])
     }
 
     func test_another_ai_starts_without_the_old_ones_program_and_model() {

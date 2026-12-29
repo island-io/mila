@@ -62,6 +62,11 @@ final class RecordingOrganizerTests: XCTestCase {
         respond = { json }
     }
 
+    private func invite(_ title: String) -> MeetingInvite {
+        MeetingInvite(CalendarEvent(id: "1", title: title, start: Date(), end: Date(),
+                                    people: [.init(email: "dana@example.com", name: "Dana")]))
+    }
+
     /// A recording as Stop saves it. Nil `pending`: made before an AI was connected.
     @discardableResult
     private func add(_ title: String? = nil, wantsName: Bool = true, folder: String? = nil,
@@ -292,16 +297,16 @@ final class RecordingOrganizerTests: XCTestCase {
         XCTAssertEqual(row(id).pendingOrganizing?.wantsName, true)
 
         // The same while it is still waiting for the calendar.
-        organizer.eventTitle = { [unowned self] _ in
+        organizer.findInvite = { [unowned self] _ in
             XCTAssertNotNil(store.prepareForReprocessing(id: id, withAI: true))
             finish(id)
-            return "Old event"
+            return invite("Old event")
         }
         _ = await organizer.nameBeforeSummary(id)
         XCTAssertEqual(row(id).title, temporary)
         XCTAssertEqual(calls.count, 1)
 
-        organizer.eventTitle = { _ in nil }
+        organizer.findInvite = { _ in nil }
         answer(name: "Budget review")
         await organize(id)
         XCTAssertEqual(row(id).title, "Budget review")
@@ -329,11 +334,39 @@ final class RecordingOrganizerTests: XCTestCase {
     }
 
     func test_a_calendar_event_gives_the_name() async {
-        organizer.eventTitle = { _ in "Weekly sync" }
+        organizer.findInvite = { [unowned self] _ in invite("Weekly sync") }
         answer(name: "Something else")
         let id = add()
         await organize(id)
         XCTAssertEqual(row(id).title, "Weekly sync")
+    }
+
+    /// Noted, so a summary next week still gets it without another look.
+    func test_what_the_calendar_says_is_sent_and_kept() async {
+        var looks = 0
+        organizer.findInvite = { [unowned self] _ in looks += 1; return invite("Weekly sync") }
+        let id = add()
+        await organize(id)
+        XCTAssertTrue(calls[0].prompt.contains("Title: Weekly sync"))
+        XCTAssertTrue(calls[0].prompt.contains("Invited: Dana"))
+        store.waitForPendingWrites()
+        XCTAssertEqual(RecordingStore(rootDirectory: root).recordings.first?.meetingInvite?.title, "Weekly sync")
+
+        store.setPendingOrganizing(for: id) { $0 = PendingOrganizing(defaultTitle: "", wantsName: false, wantsFolder: true) }
+        await organize(id)
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertTrue(calls[1].prompt.contains("Title: Weekly sync"))
+        XCTAssertEqual(looks, 1, "it is known already")
+    }
+
+    /// An imported file has the date of its import, so a look weeks later may
+    /// find another meeting.
+    func test_a_reprocess_does_not_note_an_event_it_looked_up() async {
+        organizer.findInvite = { [unowned self] _ in invite("Weekly sync") }
+        let id = reprocessed()
+        finish(id)
+        await organize(id)
+        XCTAssertNil(row(id).meetingInvite)
     }
 
     func test_a_name_can_be_in_hebrew() async {
@@ -376,6 +409,54 @@ final class RecordingOrganizerTests: XCTestCase {
         }
         XCTAssertEqual(store.folders, ["1:1", "Customers"], "no second folder for the same thing")
         XCTAssertEqual(toasts.toasts.first?.text, "Filed in Customers")
+    }
+
+    // MARK: English folder names
+
+    func test_a_new_folder_is_named_in_english_whatever_the_meeting_is_in() async {
+        respond = { [unowned self] in
+            calls.count == 1 ? #"{"name": "שיחה על עיצוב", "new_folder": "עיצוב"}"# : #"{"new_folder": "Design"}"#
+        }
+        let id = add(text: "שלום לכולם, היום נדבר על העיצוב")
+        await organize(id)
+        XCTAssertTrue(calls[0].prompt.contains("always in English"))
+        XCTAssertEqual(row(id).title, "שיחה על עיצוב", "names stay in the meeting's language")
+        XCTAssertEqual(row(id).folder, "Design")
+        XCTAssertEqual(store.folders, ["Design"])
+        XCTAssertEqual(calls.map(\.transcript).last, "עיצוב")
+        XCTAssertEqual(calls.count, 2)
+    }
+
+    func test_a_name_that_stays_in_another_language_makes_no_folder() async {
+        for second in [#"{"new_folder": "Дизайн"}"#, "no idea"] {
+            calls = []
+            respond = { [unowned self] in calls.count == 1 ? #"{"name": "A call", "new_folder": "עיצוב"}"# : second }
+            let id = add()
+            await organize(id)
+            XCTAssertEqual(row(id).title, "A call")
+            XCTAssertNil(row(id).folder)
+            XCTAssertEqual(store.folders, [])
+            XCTAssertNil(row(id).pendingOrganizing, "nothing is still owed")
+            XCTAssertEqual(calls.count, 2, "asked once more, not again and again")
+        }
+    }
+
+    func test_a_folder_the_user_named_in_another_language_is_used_as_it_is() async {
+        store.createFolder("עיצוב")
+        for answered in [("עיצוב", ""), ("", "עיצוב")] {
+            calls = []
+            answer(name: "A call", folder: answered.0, newFolder: answered.1)
+            let id = add()
+            await organize(id)
+            XCTAssertEqual(row(id).folder, "עיצוב")
+            XCTAssertEqual(calls.count, 1)
+        }
+        XCTAssertEqual(store.folders, ["עיצוב"])
+    }
+
+    func test_which_names_are_in_latin_letters() {
+        for name in ["Design", "1:1", "Café", "Q3 / 2026", ""] { XCTAssertTrue(RecordingOrganizer.isInLatinLetters(name), name) }
+        for name in ["עיצוב", "Дизайн", "設計", "Design עיצוב", "تصميم"] { XCTAssertFalse(RecordingOrganizer.isInLatinLetters(name), name) }
     }
 
     func test_a_folder_from_the_user_is_never_replaced() async {

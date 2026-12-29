@@ -17,6 +17,8 @@ struct CalendarEvent: Equatable, Identifiable, Sendable {
     /// Everyone invited, the user included. Rooms are left out.
     var people: [Person] = []
     var isOrganizer = false
+    /// Nil when it is a shared calendar rather than a person.
+    var organizer: Person?
     var joinLink: URL?
     /// All day, or time the user blocked for themselves: not a meeting.
     var isAllDay = false
@@ -78,9 +80,16 @@ extension CalendarEvent {
             if !people.contains(where: { $0.email == address }) {
                 people.append(Person(email: address, name: name, isMe: isMe))
             }
+            if guest["organizer"] as? Bool == true { self.organizer = people.first { $0.email == address } }
         }
         if organizer?["self"] as? Bool == true {
             isOrganizer = true
+        }
+        if self.organizer == nil, let email = organizer?["email"] as? String,
+           !email.hasSuffix("calendar.google.com"), let address = EmailAddress.clean(email) {
+            self.organizer = people.first { $0.email == address }
+                ?? Person(email: address, name: (organizer?["displayName"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                          isMe: organizer?["self"] as? Bool ?? false)
         }
         joinLink = JoinLink.find(in: json)
     }

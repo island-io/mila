@@ -90,12 +90,29 @@ final class CalendarEvents: ObservableObject {
         return CalendarEvent.match(events, start: start, end: end ?? start.addingTimeInterval(1800))
     }
 
-    /// What a finished recording is called in the calendar.
-    func title(for recording: Recording) async -> String? {
+    /// The meeting a finished recording is of. May look at the calendar.
+    func invite(for recording: Recording) async -> MeetingInvite? {
         let start = recording.createdAt.addingTimeInterval(-recording.duration)
-        guard connections.isConnected(.calendar),
+        guard connections.isConnected(.calendar), Self.wasRecordedHere(recording),
               case .one(let event)? = try? await match(start: start, end: recording.createdAt) else { return nil }
-        return event.title
+        return MeetingInvite(event)
+    }
+
+    /// The same without waiting, from the last look at the calendar.
+    func cachedInvite(for recording: Recording) -> MeetingInvite? {
+        guard Self.wasRecordedHere(recording) else { return nil }
+        return cachedInvite(start: recording.createdAt.addingTimeInterval(-recording.duration), end: recording.createdAt)
+    }
+
+    func cachedInvite(start: Date, end: Date) -> MeetingInvite? {
+        guard case .one(let event) = cachedMatch(start: start, end: end) else { return nil }
+        return MeetingInvite(event)
+    }
+
+    /// A Voice Memo is dated by its start, and a shared recording was
+    /// someone else's meeting.
+    private static func wasRecordedHere(_ recording: Recording) -> Bool {
+        recording.source != .voiceMemo && !recording.isShared
     }
 
     /// The event for a recording. Looks again when today's list doesn't

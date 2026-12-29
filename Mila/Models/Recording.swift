@@ -422,6 +422,11 @@ struct Recording: Identifiable, Codable, Hashable {
     /// the recording can't make something go out twice.
     var afterMeeting: [AfterMeetingItem] = []
 
+    /// The calendar event this is a recording of. Holds the names and
+    /// addresses of everyone invited, so it stays in the app: neither mirrored
+    /// in MilaKit nor shared.
+    var meetingInvite: MeetingInvite?
+
     /// Sentinel stored in `voiceMemoFolderUUID` for memos imported from the
     /// Voice Memos "Unfiled" bucket, which has no real folder UUID. Keeps
     /// "imported from Unfiled" distinguishable from a legacy import whose
@@ -460,7 +465,8 @@ struct Recording: Identifiable, Codable, Hashable {
          pendingOrganizing: PendingOrganizing? = nil,
          visuals: VisualBoard? = nil,
          afterMeeting: [AfterMeetingItem] = [],
-         isNamedByUser: Bool = false) {
+         isNamedByUser: Bool = false,
+         meetingInvite: MeetingInvite? = nil) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
@@ -493,6 +499,7 @@ struct Recording: Identifiable, Codable, Hashable {
         self.visuals = visuals
         self.afterMeeting = afterMeeting
         self.isNamedByUser = isNamedByUser
+        self.meetingInvite = meetingInvite
     }
 
     var isTrashed: Bool { deletedAt != nil }
@@ -538,7 +545,7 @@ struct Recording: Identifiable, Codable, Hashable {
              speakerNames, summaryLanguage, sharedBy, sharedAt, transcriptionDeferredAt,
              retranscriptionPriorState, speakerNameSuggestions,
              untranscribedSpans, transcriptionFailureReason, pendingOrganizing, visuals, afterMeeting,
-             isNamedByUser
+             isNamedByUser, meetingInvite
         // `fullText` deliberately excluded — lives in a sidecar .txt file.
         // Legacy records that had it inline are decoded via the custom init.
         case fullText
@@ -596,6 +603,8 @@ struct Recording: Identifiable, Codable, Hashable {
         // second send: a recording without a list is never sent.
         self.afterMeeting = (try? c.decodeIfPresent([AfterMeetingItem].self, forKey: .afterMeeting)) ?? []
         self.isNamedByUser = (try? c.decodeIfPresent(Bool.self, forKey: .isNamedByUser)) ?? false
+        // `try?` for the same all-or-nothing reason.
+        self.meetingInvite = (try? c.decodeIfPresent(MeetingInvite.self, forKey: .meetingInvite)) ?? nil
         // Legacy records still have fullText inline; new records leave it
         // empty here and RecordingStore loads it from the sidecar .txt.
         self.fullText = try c.decodeIfPresent(String.self, forKey: .fullText) ?? ""
@@ -651,6 +660,7 @@ struct Recording: Identifiable, Codable, Hashable {
             try c.encode(afterMeeting, forKey: .afterMeeting)
         }
         if isNamedByUser { try c.encode(true, forKey: .isNamedByUser) }
+        try c.encodeIfPresent(meetingInvite, forKey: .meetingInvite)
         // fullText intentionally omitted — sidecar .txt is the source of truth.
     }
 
