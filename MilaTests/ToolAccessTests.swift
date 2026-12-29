@@ -11,7 +11,25 @@ final class ToolAccessTests: XCTestCase {
     // MARK: No tools
 
     func test_claude_gets_no_tools_and_no_servers() throws {
-        XCTAssertEqual(try args(.claude), ["-p", "P", "--tools", "", "--strict-mcp-config"])
+        let args = try args(.claude)
+        XCTAssertEqual(Array(args.prefix(5)), ["-p", "P", "--tools", "", "--strict-mcp-config"])
+        for args in [args, try self.args(.claude, older: true)] {
+            // Connectors from claude.ai, whatever the user allowed for them.
+            let settings = args[try XCTUnwrap(args.firstIndex(of: "--settings"), "no settings") + 1]
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(settings.utf8)) as? [String: Any])
+            XCTAssertEqual(json["disableClaudeAiConnectors"] as? Bool, true)
+            XCTAssertEqual((json["permissions"] as? [String: [String]])?["ask"], ["mcp__*"])
+        }
+    }
+
+    func test_antigravity_asks_before_every_tool_and_nobody_answers() throws {
+        let args = try args(.agy, extra: ["--settings", "{}", "--dangerously-skip-permissions", "--mode", "auto"])
+        XCTAssertEqual(Array(args.prefix(3)), ["-p", "P", "--settings"])
+        XCTAssertEqual(args.count, 4, "what the user set can't hand tools back")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data((args.last ?? "").utf8)) as? [String: Any])
+        XCTAssertEqual(json["toolPermission"] as? String, "strict")
+        XCTAssertEqual((json["permissions"] as? [String: [String]])?["deny"],
+                       ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"])
     }
 
     func test_older_claude_is_limited_with_older_flags() throws {
@@ -32,20 +50,49 @@ final class ToolAccessTests: XCTestCase {
         XCTAssertEqual(try args(.gemini), ["-p", "P", "--skip-trust", "-e", "none"])
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let env = try GeminiLimits.environment(folder: folder, adminFileExists: false)
+        let env = try GeminiLimits.environment(folder: folder, adminFile: folder.appendingPathComponent("none").path)
         let file = try Data(contentsOf: URL(fileURLWithPath: try XCTUnwrap(env["GEMINI_CLI_SYSTEM_SETTINGS_PATH"])))
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: file) as? [String: [String: Any]])
         XCTAssertEqual(json["tools"]?["core"] as? [String], ["mila-none"])
         XCTAssertEqual(json["mcp"]?["allowed"] as? [String], ["mila-none"])
-        XCTAssertEqual(try GeminiLimits.environment(folder: folder, adminFileExists: true), [:],
-                       "a company's own file stays in charge")
+    }
+
+    func test_gemini_keeps_a_companys_settings_but_not_its_tools() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let company = folder.appendingPathComponent("company.json")
+        try Data("""
+            { // Set by IT
+              "security": {"auth": {"enforcedType": "vertex-ai"}},
+              "tools": {"core": ["run_shell_command"], "allowed": ["read_file"], "exclude": ["their_tool"], "sandbox": "docker"},
+              "mcp": {"allowed": ["crm"], "excluded": ["old"]},
+              "mcpServers": {"crm": {"command": "crm", "env": {"KEY": "FAKE"}}}
+            }
+            """.utf8).write(to: company)
+        let env = try GeminiLimits.environment(folder: folder, adminFile: company.path)
+        let path = try XCTUnwrap(env["GEMINI_CLI_SYSTEM_SETTINGS_PATH"], "the run would have every tool")
+        let text = try String(contentsOfFile: path, encoding: .utf8)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: [String: Any]])
+        XCTAssertEqual((json["security"]?["auth"] as? [String: String])?["enforcedType"], "vertex-ai")
+        XCTAssertEqual(json["tools"]?["sandbox"] as? String, "docker")
+        XCTAssertEqual(json["tools"]?["core"] as? [String], ["mila-none"])
+        XCTAssertEqual(json["tools"]?["allowed"] as? [String], [])
+        let excluded = try XCTUnwrap(json["tools"]?["exclude"] as? [String])
+        XCTAssertTrue(excluded.contains("their_tool") && excluded.contains("run_shell_command"))
+        XCTAssertEqual(json["mcp"]?["allowed"] as? [String], ["mila-none"])
+        XCTAssertFalse(text.contains("FAKE"), "their servers' keys aren't copied")
+
+        try Data("not settings".utf8).write(to: company)
+        XCTAssertThrowsError(try GeminiLimits.environment(folder: folder, adminFile: company.path),
+                             "never without limits")
     }
 
     func test_the_users_extra_args_cannot_hand_tools_back() throws {
         let extra = ["--model", "x", "--allowedTools", "Bash", "Read", "--mcp-config=/a.json", "--permission-mode",
                      "bypassPermissions", "--dangerously-skip-permissions", "--verbose"]
         XCTAssertEqual(try args(.claude, extra: extra),
-                       ["-p", "P", "--model", "x", "--verbose", "--tools", "", "--strict-mcp-config"])
+                       ["-p", "P", "--model", "x", "--verbose"] + (try args(.claude)).dropFirst(2))
         XCTAssertEqual(ToolAccess.withoutToolFlags(["--mcp-config", "a", "b"]), [])
         XCTAssertEqual(ToolAccess.withoutToolFlags(["-f", "keep"]), ["keep"])
     }
@@ -78,7 +125,7 @@ final class ToolAccessTests: XCTestCase {
         let program = try script(#"for a in "$@"; do printf '[%s]' "$a"; done"#)
         let out = try await LLMRunner.run(tool: .claude, prompt: "P", transcript: "",
                                           executablePathOverride: program.path, timeout: 30)
-        XCTAssertEqual(out, "[-p][P][--tools][][--strict-mcp-config]")
+        XCTAssertTrue(out.hasPrefix("[-p][P][--tools][][--strict-mcp-config]"), out)
     }
 
     func test_unknown_flag_falls_back_to_older_limits() async throws {

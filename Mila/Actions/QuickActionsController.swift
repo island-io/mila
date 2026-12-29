@@ -802,6 +802,15 @@ final class QuickActionsController: ObservableObject {
         activeJob == .none && !isStoppingRecording && !modelPreparationBlocksRecordStart
     }
 
+    /// "Join and record" on a meeting in Home. `open` runs only when the
+    /// recording will really start, so nobody joins thinking it is recorded.
+    func joinAndRecord(open: () -> Void) async {
+        // The same gates as `startRecording`, which returns without a word.
+        guard canStartMeetingRecording, !storageCapReached() else { return }
+        open()
+        await toggleRecord(microphone: true, appAudio: true)
+    }
+
     /// Record a detected meeting: the microphone plus system audio. Unlike
     /// `toggleRecord` this never stops a recording that is already running.
     ///

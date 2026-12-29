@@ -56,6 +56,26 @@ final class QuickActionsControllerTests: XCTestCase {
         try await super.tearDown()
     }
 
+    // MARK: - Join and record
+
+    func test_a_meeting_opens_only_when_the_recording_can_start() async {
+        // Quit with the library full: "Storage limit reached".
+        let storage = RecordingStorageSettings(defaults: languageDefaults)
+        storage.limitBytes = 0
+        controller.storageSettings = storage
+        var opened = 0
+        await controller.joinAndRecord { opened += 1 }
+        XCTAssertEqual(opened, 0)
+        XCTAssertFalse(controller.isRecording)
+        XCTAssertTrue(service.lastError?.contains("Storage limit") == true)
+
+        // A recording that is already running is neither stopped nor doubled.
+        await controller.startFakeRecordingForTesting(outputURL: store.freshAudioURL(suggestedName: "Join"))
+        await controller.joinAndRecord { opened += 1 }
+        XCTAssertEqual(opened, 0)
+        XCTAssertTrue(controller.isRecording)
+    }
+
     // MARK: - Pause / resume
 
     /// Pause and resume drive the session state through the controller.

@@ -199,6 +199,19 @@ final class AfterMeetingRunnerTests: XCTestCase {
         XCTAssertEqual(claude.received(Fixture.slackSend).count, 1)
     }
 
+    func test_the_wait_starts_when_the_save_dialog_is_closed() async {
+        settings.slackOn = true
+        let id = record()
+        // The meeting ended by itself on Friday, and the user is back on Monday.
+        clock.addTimeInterval(3 * 24 * 3600)
+        runner.userSaved(id)
+        await runner.run(id)
+        XCTAssertEqual(item(id, .slack)?.state, .sent)
+        runner.userSaved(id)
+        await runner.run(id)
+        XCTAssertEqual(claude.received(Fixture.slackSend).count, 1)
+    }
+
     // MARK: Once
 
     func test_a_call_nobody_confirmed_is_not_repeated() async {

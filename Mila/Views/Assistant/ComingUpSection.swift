@@ -4,7 +4,7 @@ import SwiftUI
 struct ComingUpSection: View {
     /// Opens the meeting and starts recording.
     let join: (CalendarEvent) -> Void
-    var isRecording = false
+    var canRecord = true
 
     @EnvironmentObject private var llm: LLMSettings
     @EnvironmentObject private var connections: ToolConnections
@@ -41,7 +41,7 @@ struct ComingUpSection: View {
                             Button(event.joinLink == nil ? "Record" : "Join and record") { join(event) }
                                 .buttonStyle(.milaNormal)
                                 .fixedSize()
-                                .disabled(isRecording)
+                                .disabled(!canRecord)
                                 .accessibilityIdentifier("home.comingUp.join")
                         }
                         if event.id != next.last?.id { Theme.line.frame(height: 1) }

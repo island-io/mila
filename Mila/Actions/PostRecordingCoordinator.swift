@@ -16,7 +16,7 @@ final class PostRecordingCoordinator: ObservableObject {
     private(set) var typedName = ""
 
     /// Called when a recording has been saved, by the dialog or without it.
-    var onSaved: (() -> Void)?
+    var onSaved: ((UUID) -> Void)?
 
     private let store: RecordingStore
     private let transcription: TranscriptionService
@@ -71,7 +71,7 @@ final class PostRecordingCoordinator: ObservableObject {
             store.setPendingOrganizing(for: recording.id) { $0?.wantsName = true }
         }
         pending = nil
-        onSaved?()
+        onSaved?(recording.id)
     }
 
     /// Deletes the recording and everything made from it, and stops the work

@@ -56,7 +56,7 @@ struct HomeView: View {
                     }
                 }
                 HomeSetupCard()
-                ComingUpSection(join: joinAndRecord, isRecording: actions.isRecording || actions.isStartingRecording)
+                ComingUpSection(join: joinAndRecord, canRecord: actions.canStartMeetingRecording)
                 RecentRecordings(selection: $selection)
                 dictationHint
             }
@@ -69,11 +69,12 @@ struct HomeView: View {
     }
 
     private func joinAndRecord(_ event: CalendarEvent) {
-        // `toggleRecord` would stop a recording that is already running.
-        guard !actions.isRecording, !actions.isStartingRecording else { return }
-        calendarEvents.willRecord(event)
-        if let link = event.joinLink { NSWorkspace.shared.open(link) }
-        Task { await actions.toggleRecord(microphone: true, appAudio: true) }
+        Task {
+            await actions.joinAndRecord {
+                calendarEvents.willRecord(event)
+                if let link = event.joinLink { NSWorkspace.shared.open(link) }
+            }
+        }
     }
 
     // MARK: Record

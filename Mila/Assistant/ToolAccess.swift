@@ -40,7 +40,7 @@ enum ToolAccess: Equatable {
             switch tool {
             case .claude:
                 added += olderProgram ? ["--disallowedTools", Self.claudeBuiltIns] : ["--tools", ""]
-                added.append("--strict-mcp-config")
+                added += ["--strict-mcp-config", "--settings", Self.claudeNoServers]
             case .cursor:
                 // `-f` approves everything. "ask" is its read-only mode.
                 start.removeAll { $0 == "-f" && $0 != prompt }
@@ -48,12 +48,25 @@ enum ToolAccess: Equatable {
             case .gemini:
                 added += ["-e", "none"]
                 environment = try GeminiLimits.environment(folder: folder)
-            case .agy, .none, .openaiCompatible:
+            case .agy:
+                added += ["--settings", Self.antigravityNoTools]
+            case .none, .openaiCompatible:
                 break
             }
             return Launch(arguments: start + added, addedCount: added.count, environment: environment)
         }
     }
+
+    /// In case a connector from claude.ai gets past `--strict-mcp-config`: a
+    /// question nobody answers is a no, also for tools the user allowed.
+    private static let claudeNoServers = #"{"disableClaudeAiConnectors":true,"permissions":{"ask":["mcp__*"]}}"#
+
+    /// Antigravity has no flag for "no tools". "strict" asks before every one,
+    /// and in a run without a person the answer is no. The rules say it again
+    /// for the tools that have one. From its documentation; not tried on a Mac
+    /// that has it.
+    private static let antigravityNoTools = #"{"toolPermission":"strict","permissions":{"deny":["command(*)","# +
+        #""read_file(*)","write_file(*)","read_url(*)","execute_url(*)","mcp(*)"]}}"#
 
     /// `--tools` is newer than `--disallowedTools`.
     private static let claudeBuiltIns = "Bash,BashOutput,KillShell,Read,Edit,MultiEdit,Write,NotebookEdit,NotebookRead,"
@@ -95,22 +108,51 @@ enum ToolAccess: Equatable {
 /// Gemini has no flag that turns its own tools off, but it reads a settings
 /// file that outranks the user's.
 enum GeminiLimits {
+    /// Where a company puts its own. Mila's copy keeps everything in it except
+    /// what would give a run tools.
     static let adminFile = "/Library/Application Support/GeminiCli/settings.json"
 
-    static let settings = """
-        {"tools":{"core":["mila-none"],"allowed":[],"exclude":["delegate_to_agent","activate_skill",\
-        "save_memory","run_shell_command","web_fetch","google_web_search","read_file","list_directory"]},\
-        "mcp":{"allowed":["mila-none"]}}
-        """
+    struct UnreadableCompanySettings: LocalizedError {
+        var errorDescription: String? {
+            "Mila can't read your company's Gemini settings, so it can't keep Gemini away from its tools."
+        }
+    }
+
+    private static let builtIns = ["delegate_to_agent", "activate_skill", "save_memory", "run_shell_command",
+                                   "web_fetch", "google_web_search", "read_file", "list_directory"]
+
+    static func settings(company: [String: Any] = [:]) -> [String: Any] {
+        var all = company
+        var tools = all["tools"] as? [String: Any] ?? [:]
+        tools["core"] = ["mila-none"]
+        tools["allowed"] = [String]()
+        tools["exclude"] = (tools["exclude"] as? [String] ?? []) + builtIns
+        tools["discoveryCommand"] = ""
+        all["tools"] = tools
+        var servers = all["mcp"] as? [String: Any] ?? [:]
+        servers["allowed"] = ["mila-none"]
+        all["mcp"] = servers
+        // None of them starts, and they can hold keys.
+        all["mcpServers"] = nil
+        return all
+    }
 
     static func environment(folder: URL = AssistantFolder.url,
-                            adminFileExists: Bool = FileManager.default.fileExists(atPath: adminFile))
-        throws -> [String: String] {
-        // A company's own file stays in charge.
-        guard !adminFileExists else { return [:] }
+                            adminFile: String = ProcessInfo.processInfo.environment["GEMINI_CLI_SYSTEM_SETTINGS_PATH"]
+                                ?? GeminiLimits.adminFile) throws -> [String: String] {
+        var company: [String: Any] = [:]
+        if FileManager.default.fileExists(atPath: adminFile) {
+            // Gemini allows comments in it.
+            guard let data = FileManager.default.contents(atPath: adminFile),
+                  let object = try? JSONSerialization.jsonObject(with: data, options: .json5Allowed) as? [String: Any]
+            else { throw UnreadableCompanySettings() }
+            company = object
+        }
         let file = folder.appendingPathComponent("gemini-no-tools.json")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try Data(settings.utf8).write(to: file, options: .atomic)
+        try JSONSerialization.data(withJSONObject: settings(company: company), options: .sortedKeys)
+            .write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         return ["GEMINI_CLI_SYSTEM_SETTINGS_PATH": file.path]
     }
 }

@@ -926,12 +926,27 @@ final class MeetingPromptLanguageMenuTests: XCTestCase {
         return value as? String ?? (value as? NSAttributedString)?.string ?? ""
     }
 
+    /// The name VoiceOver reads. SwiftUI puts a menu's in the title or in the
+    /// label, depending on the macOS version.
+    private func name(of element: NSObject) -> String {
+        let title = string("accessibilityTitle", of: element)
+        return title.isEmpty ? string("accessibilityLabel", of: element) : title
+    }
+
+    /// What the card tells VoiceOver, for a failure on a Mac that isn't at hand.
+    private func description(of panel: NSPanel) -> String {
+        (panel.contentView?.accessibilityChildren() ?? []).compactMap { $0 as? NSObject }.map { element in
+            ["Identifier", "Role", "Title", "Label", "Value"]
+                .map { "\($0)=\(string("accessibility\($0)", of: element))" }.joined(separator: " ")
+        }.joined(separator: "\n")
+    }
+
     func test_every_start_prompt_has_the_menu_and_voiceover_can_read_it() throws {
         for (automatic, failed) in [(false, false), (true, false), (false, true)] {
             let (_, panel) = makePanel(automatic: automatic, startFailed: failed)
             let menu = try XCTUnwrap(menu(in: panel), "automatic: \(automatic), failed: \(failed)")
             XCTAssertEqual(string("accessibilityRole", of: menu), "AXMenuButton")
-            XCTAssertEqual(string("accessibilityTitle", of: menu), "Recording language")
+            XCTAssertEqual(name(of: menu), "Recording language", description(of: panel))
             XCTAssertEqual(string("accessibilityValue", of: menu), "Hebrew")
             XCTAssertEqual(menu.value(forKey: "accessibilityEnabled") as? Bool, true)
         }
@@ -951,8 +966,8 @@ final class MeetingPromptLanguageMenuTests: XCTestCase {
         let (_, panel) = makePanel()
         let titles = (panel.contentView?.accessibilityChildren() ?? []).compactMap { $0 as? NSObject }
             .filter { string("accessibilityIdentifier", of: $0) == "meetingPrompt.chevron" }
-            .map { string("accessibilityTitle", of: $0) }
-        XCTAssertEqual(titles, ["More options"])
+            .map { name(of: $0) }
+        XCTAssertEqual(titles, ["More options"], description(of: panel))
     }
 
     func test_the_stop_prompt_has_no_menu() {
@@ -1000,13 +1015,14 @@ final class MeetingPromptLanguageMenuTests: XCTestCase {
             RunLoop.main.add(fallback, forMode: .common)
         }
         defer { NotificationCenter.default.removeObserver(opened) }
-        _ = button.perform(Selector(("accessibilityPerformPress")))
+        let pressed = (button as AnyObject).accessibilityPerformPress?()
         let deadline = Date().addingTimeInterval(10)
         while expired == nil || card.isPaused, Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         }
 
-        XCTAssertEqual(titles, ["Hebrew", "English"])
+        XCTAssertEqual(titles, ["Hebrew", "English"],
+                       "press: \(String(describing: pressed))\n\(description(of: panel))")
         XCTAssertEqual(expired, false, "a minute with the menu open doesn't use up the countdown")
         XCTAssertTrue(closedByThePrompt)
         XCTAssertFalse(card.isPaused, "it goes on once the menu is closed")

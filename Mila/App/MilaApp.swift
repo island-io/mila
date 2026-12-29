@@ -625,7 +625,10 @@ struct MilaApp: App {
         organizer.isWaitingForUser = { [weak coordinator] in coordinator?.isOpen(for: $0) ?? false }
         organizer.writeSummary = { [weak summarizer] in summarizer?.regenerate($0) }
         organizer.eventTitle = { [weak calendarEvents] in await calendarEvents?.title(for: $0) }
-        coordinator.onSaved = { [weak organizer] in organizer?.userSaved() }
+        coordinator.onSaved = { [weak organizer, weak afterMeetingRunner] id in
+            afterMeetingRunner?.userSaved(id)
+            organizer?.userSaved()
+        }
         // Speaker-name SUGGESTIONS (issue #348): "Your name" for the one voice
         // on a mic-only recording, and names the transcript states, offered
         // for one-click accept. Runs once per fresh completion, after that

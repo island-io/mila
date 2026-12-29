@@ -27,7 +27,7 @@ final class PostRecordingCoordinatorTests: XCTestCase {
             remoteSettings: RemoteTranscriptionSettings(defaults: defaults), engine: stub)
         coordinator = PostRecordingCoordinator(store: store, transcription: service)
         saves = 0
-        coordinator.onSaved = { [unowned self] in saves += 1 }
+        coordinator.onSaved = { [unowned self] _ in saves += 1 }
     }
 
     override func tearDown() async throws {

@@ -85,7 +85,7 @@ final class SkipNamingSheetTests: XCTestCase {
             })
         // As in `MilaApp.init`.
         organizer.isWaitingForUser = { [weak coordinator] in coordinator?.isOpen(for: $0) ?? false }
-        coordinator.onSaved = { [weak organizer] in organizer?.userSaved() }
+        coordinator.onSaved = { [weak organizer] _ in organizer?.userSaved() }
         summarizer.onSummaryFinished = { [weak organizer] in organizer?.summaryFinished($0) }
         service.onTranscriptionCompleted = { [weak summarizer] recording, _ in summarizer?.summarizeIfNeeded(recording) }
         controller = QuickActionsController(

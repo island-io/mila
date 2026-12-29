@@ -81,6 +81,14 @@ final class AfterMeetingRunner: ObservableObject {
         store.setAfterMeeting(items, recordingID: recordingID)
     }
 
+    /// The user closed the save dialog. It may have been open for days, and
+    /// nothing goes out before, so the wait starts now.
+    func userSaved(_ recordingID: UUID) {
+        guard var items = recording(recordingID)?.afterMeeting, items.contains(where: { $0.state == .waiting }) else { return }
+        for index in items.indices where items[index].state == .waiting { items[index].date = now() }
+        store.setAfterMeeting(items, recordingID: recordingID)
+    }
+
     static func turnedOff(_ kind: AfterMeetingItem.Kind) -> String {
         "Not \(kind == .custom ? "done" : "sent"). You turned it off for this recording."
     }
