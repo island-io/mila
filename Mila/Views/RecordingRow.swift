@@ -61,13 +61,14 @@ struct RecordingRow<Label: View>: View {
         .background(alignment: .trailing) {
             Color.clear
                 .frame(width: side, height: side)
-                .padding(.trailing, edge + side + gap)
+                // Before the padding, or the arrow points at the middle of both.
                 .popover(isPresented: $isMenuOpen, arrowEdge: .bottom) {
                     RecordingMenu(recording: recording,
                                   close: { isMenuOpen = false },
                                   newFolder: { folderName = ""; asksForFolder = true },
                                   shareWithVoices: { shareSelection = $0 })
                 }
+                .padding(.trailing, edge + side + gap)
         }
         .sheet(isPresented: $asksForFolder) {
             FolderNameSheet(title: "New Folder", confirmLabel: "Create", name: $folderName,
