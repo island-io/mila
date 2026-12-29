@@ -311,6 +311,26 @@ final class NameWithSummaryTests: XCTestCase {
         }
     }
 
+    // MARK: Folders
+
+    func test_undoing_a_delete_during_the_folders_translation_still_files_it() async {
+        writeSummary = { Self.summary(with: #"{"name": "Launch plan", "folder": "", "new_folder": "שיווק"}"#) }
+        let recording = add()
+        nameIt = { [unowned self] in
+            if separate.count == 1 { store.softDelete(row(recording)) }
+            return #"{"new_folder": "Marketing"}"#
+        }
+        await summarize(recording)
+        XCTAssertNil(row(recording).folder)
+        XCTAssertTrue(settled.isEmpty)
+        store.restore(row(recording))
+        await finish(recording)
+        XCTAssertEqual(row(recording).title, "Launch plan")
+        XCTAssertEqual(row(recording).folder, "Marketing")
+        XCTAssertNil(row(recording).pendingOrganizing)
+        XCTAssertEqual(settled, [recording.id])
+    }
+
     // MARK: The separate call
 
     func test_an_answer_without_a_name_is_followed_by_one_call_for_it() async {

@@ -408,7 +408,8 @@ final class RecordingOrganizer: ObservableObject {
             guard needsFolder() else { return }
             var answer = answer
             answer.newFolder = await inEnglish(answer)
-            guard !isOver() else { return }
+            // In Recently Deleted by now: it still wants one after Undo.
+            guard !isOver(), live(id) != nil else { return }
             if needsFolder() { file(id, answer) }
             store.setPendingOrganizing(for: id) { $0?.wantsFolder = false }
         }
