@@ -2698,6 +2698,8 @@ final class QuickActionsController: ObservableObject {
         // since #356 that flag can belong to the previous recording's drain
         // while this one records, and must not stop it being paused.
         guard isRecording, !isStoppingRecording, !isPaused else { return }
+        // Nothing more is heard. What was said to Mila so far still counts.
+        visuals?.live.finishTalking(quietly: true)
         await session.pause()
         // Until the hand-over the transcriber is the previous recording's
         // (still draining); the pause boundary of a recording whose live
@@ -2712,6 +2714,7 @@ final class QuickActionsController: ObservableObject {
     func resumeRecording() {
         guard isPaused else { return }
         session.resume()
+        visuals?.live.recordingResumed()
     }
 
     /// Toggle between paused and recording. Bound to the Pause/Resume UI

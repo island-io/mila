@@ -37,6 +37,24 @@ struct SlideTabs: View {
     }
 }
 
+/// The tabs above a slide. They can be wider than the page, and then the one
+/// of the slide on screen is scrolled to.
+struct SlideTabStrip: View {
+    @ObservedObject var visuals: VisualsController
+
+    var body: some View {
+        ScrollViewReader { tabs in
+            ScrollView(.horizontal) { HStack(spacing: 4) { SlideTabs(visuals: visuals) } }
+                .scrollIndicators(.never)
+                .onChange(of: visuals.slide?.id, initial: true) { _, shown in
+                    guard let shown else { return }
+                    // After a new drawing's tabs are there.
+                    DispatchQueue.main.async { tabs.scrollTo(shown) }
+                }
+        }
+    }
+}
+
 private struct SlideTabStyle: ButtonStyle {
     let isShown: Bool
     let isRound: Bool
@@ -271,8 +289,8 @@ struct VisualsControls: View {
                     .help("Your words change the drawing and stay out of the transcript")
                     .accessibilityIdentifier("visuals.talk")
             }
-            if place == .live, !isOff {
-                Text(newLines == 0 ? "Up to date" : "\(newLines) new line\(newLines == 1 ? "" : "s") since this drawing")
+            if place == .live, !isOff, let note = visuals.newLinesNote(newLines) {
+                Text(note)
                     .font(Theme.small)
                     .foregroundStyle(Theme.muted)
                     .lineLimit(1)

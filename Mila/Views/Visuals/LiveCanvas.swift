@@ -8,8 +8,7 @@ struct LiveCanvas: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 4) {
-                ScrollView(.horizontal) { HStack(spacing: 4) { SlideTabs(visuals: visuals) } }
-                    .scrollIndicators(.never)
+                SlideTabStrip(visuals: visuals)
                 if !showsTranscript {
                     Button("Show transcript") { showsTranscript = true }
                         .buttonStyle(.milaPlain)

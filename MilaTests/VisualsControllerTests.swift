@@ -67,6 +67,54 @@ final class VisualsControllerTests: XCTestCase {
         XCTAssertTrue(done(), what)
     }
 
+    // MARK: Paused while talking
+
+    func test_a_pause_ends_a_talk_without_a_complaint() async {
+        let visuals = make()
+        ai.answers = [answer("500"), answer("700")]
+        visuals.draw(); await visuals.settle()
+
+        talk.words = ""
+        visuals.startTalking(); await visuals.settle()
+        XCTAssertEqual(visuals.state, .listening)
+        visuals.finishTalking(quietly: true); await visuals.settle()
+        XCTAssertEqual(visuals.state, .idle)
+
+        // What was said before the pause counts.
+        talk.words = "Make it 700"
+        visuals.startTalking(); await visuals.settle()
+        visuals.finishTalking(quietly: true); await visuals.settle()
+        XCTAssertEqual(limit(visuals), "Over 700?")
+        visuals.finishTalking(quietly: true)
+        XCTAssertEqual(visuals.state, .idle, "nothing to end")
+    }
+
+    func test_the_message_about_the_pause_goes_with_the_pause() async {
+        let visuals = make()
+        ai.answers = [answer("500")]
+        visuals.draw(); await visuals.settle()
+        talk.startError = LiveTalk.pausedProblem
+        visuals.startTalking(); await visuals.settle()
+        XCTAssertEqual(visuals.state, .failed("The recording is paused. Resume it to say a change."))
+        visuals.recordingResumed()
+        XCTAssertEqual(visuals.state, .idle)
+
+        talk.startError = Down()
+        visuals.startTalking(); await visuals.settle()
+        visuals.recordingResumed()
+        guard case .failed = visuals.state else { return XCTFail("another problem stays: \(visuals.state)") }
+    }
+
+    func test_new_lines_are_counted_only_from_a_drawing_on() async {
+        let visuals = make()
+        XCTAssertNil(visuals.newLinesNote(2))
+        ai.answers = [answer("500")]
+        visuals.draw(); await visuals.settle()
+        XCTAssertEqual(visuals.newLinesNote(0), "Up to date")
+        XCTAssertEqual(visuals.newLinesNote(1), "1 new line since this drawing")
+        XCTAssertEqual(visuals.newLinesNote(2), "2 new lines since this drawing")
+    }
+
     // MARK: Deleted lines
 
     func test_a_deleted_line_takes_only_the_drawings_that_cover_it() async {

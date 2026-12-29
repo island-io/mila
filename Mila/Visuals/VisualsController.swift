@@ -91,6 +91,12 @@ final class VisualsController: ObservableObject {
         return starts.reduce(0) { $1 > covered ? $0 + 1 : $0 }
     }
 
+    /// Beside the button that draws. Nothing before the first drawing.
+    func newLinesNote(_ count: Int) -> String? {
+        guard hasSlides else { return nil }
+        return count == 0 ? "Up to date" : "\(count) new line\(count == 1 ? "" : "s") since this drawing"
+    }
+
     func select(_ id: String) { selectedSlideID = id }
 
     var canGoBack: Bool { (index ?? 0) > 0 }
@@ -194,7 +200,8 @@ final class VisualsController: ObservableObject {
         }
     }
 
-    func finishTalking() {
+    /// `quietly`: the recording was paused, so having heard nothing is no failure.
+    func finishTalking(quietly: Bool = false) {
         guard isListening else { return }
         limitTask?.cancel()
         start(.changing(heard: nil)) { [weak self, capture] run in
@@ -203,6 +210,7 @@ final class VisualsController: ObservableObject {
                 guard let self, self.run == run else { return }
                 self.board.talks = self.talks
                 guard let words = VisualsAnswer.line(words, 600) else {
+                    if quietly { return self.state = .idle }
                     return self.fail("Mila heard nothing, so nothing changed.") { $0.startTalking() }
                 }
                 await self.change(words, run: run)
@@ -219,6 +227,13 @@ final class VisualsController: ObservableObject {
         capture.cancel()
         board.talks = talks
         state = .idle
+    }
+
+    /// The paused recording goes on, so a change can be said after all.
+    func recordingResumed() {
+        guard state == .failed(LiveTalk.pausedProblem.message) else { return }
+        state = .idle
+        again = nil
     }
 
     private func change(_ words: String, run: Int) async {

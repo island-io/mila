@@ -11,6 +11,7 @@ final class LiveTalk: TalkCapture {
     private let language: () -> String
     /// The last word is still on its way when the user clicks.
     private let tail: Duration = .milliseconds(350)
+    static let pausedProblem = TalkProblem(message: "The recording is paused. Resume it to say a change.")
 
     init(transcriber: LiveTranscriber, transcription: TranscriptionService,
          isPaused: @escaping () -> Bool, language: @escaping () -> String) {
@@ -23,7 +24,7 @@ final class LiveTalk: TalkCapture {
     var talks: [TalkRange] { transcriber.talkRanges }
 
     func start() async throws {
-        guard !isPaused() else { throw TalkProblem(message: "The recording is paused. Resume it to say a change.") }
+        guard !isPaused() else { throw Self.pausedProblem }
         guard transcriber.beginTalk() else { throw TalkProblem(message: "Mila isn't listening yet. Try again in a moment.") }
     }
 
