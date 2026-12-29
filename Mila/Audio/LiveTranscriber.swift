@@ -217,7 +217,7 @@ final class LiveTranscriber: ObservableObject {
     /// a buffer that `onLiveSamples` kept filling. Deliberately left set by
     /// `stop()`: Stop reads it after the capture has stopped.
     private(set) var wasStartedSinceReset = false
-    private var language: String = "he"
+    private(set) var language: String = "he"
     /// Incremented on every `stop()` — and so on every `reset()` and
     /// `start()`, which begin with one. A `transcribeUtterance` call
     /// captures this at entry and re-checks before mutating state —
@@ -669,7 +669,7 @@ final class LiveTranscriber: ObservableObject {
     var clipboardText: String {
         TranscriptFormatter.plainText(segments: transcriptSegments,
                                       fallback: fullText,
-                                      names: shownNames)
+                                      names: transcriptSegments.shownSpeakerNames(shownNames, language: language))
     }
 
     /// VAD path: enqueue a transcribe for a complete utterance. New

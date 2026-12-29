@@ -516,7 +516,7 @@ final class ObsidianExporter: ObservableObject {
             let transcript = TranscriptFormatter.plainText(
                 segments: recording.segments,
                 fallback: recording.fullText,
-                names: recording.speakerNames
+                names: recording.shownSpeakerNames
             ).trimmingCharacters(in: .whitespacesAndNewlines)
             if !transcript.isEmpty {
                 out += "\n## Transcript\n\n\(transcript)\n"

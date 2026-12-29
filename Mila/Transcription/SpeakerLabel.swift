@@ -65,6 +65,23 @@ extension String {
     }
 }
 
+extension Sequence<TranscriptSegment> {
+    /// A name for every speaker in these lines, "Speaker C" where nobody gave
+    /// one, for text that leaves Mila: it says what the page says.
+    func shownSpeakerNames(_ names: [String: String], language: String) -> [String: String] {
+        reduce(into: names) { shown, segment in
+            guard let speaker = segment.speaker else { return }
+            shown[speaker] = speaker.displaySpeakerName(names: names, language: language)
+        }
+    }
+}
+
+extension Recording {
+    var shownSpeakerNames: [String: String] {
+        segments.shownSpeakerNames(speakerNames, language: transcriptLanguage)
+    }
+}
+
 /// Canonicalisation of raw speaker IDs, kept out of `TranscriptionService` so
 /// it is reachable from non-`@MainActor` code (`RemoteWhisperEngine`, which
 /// has to re-key the labels a server-side diarizer returns).

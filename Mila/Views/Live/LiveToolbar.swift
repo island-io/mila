@@ -202,7 +202,8 @@ private struct LiveMoreMenu: View {
         panel.nameFieldStringValue = "Recording · \(Date().formatted(date: .abbreviated, time: .shortened)).srt"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            try TranscriptExporter.writeSRT(segments: segments, to: url, names: transcriber.shownNames)
+            try TranscriptExporter.writeSRT(segments: segments, to: url, names: transcriber.shownNames,
+                                            language: transcriber.language)
         } catch {
             NSAlert(error: error).runModal()
         }

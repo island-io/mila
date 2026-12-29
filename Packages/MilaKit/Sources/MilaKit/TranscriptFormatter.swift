@@ -31,8 +31,9 @@ public enum TranscriptFormatter {
     ///
     /// This is THE SRT formatter — the app's `TranscriptExporter` (export
     /// menus and the auto-written `.srt` sidecar) and the MCP helper's
-    /// `get_transcript(format: "srt")` both call it, so the file a user
-    /// exports and the text a client fetches are byte-identical.
+    /// `get_transcript(format: "srt")` both call it. The app passes a label
+    /// ("Speaker C") for every speaker without a name, an MCP client gets the
+    /// raw ID; the rest is byte-identical.
     ///
     /// Unlike `plainText`, consecutive same-speaker segments are NOT
     /// collapsed: each cue keeps its own timing.

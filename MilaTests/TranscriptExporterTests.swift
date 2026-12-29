@@ -45,7 +45,7 @@ final class TranscriptExporterTests: XCTestCase {
         XCTAssertFalse(body.contains("3\n"))
     }
 
-    func test_srt_body_uses_assigned_names_with_raw_id_fallback() {
+    func test_srt_body_calls_speakers_what_the_page_calls_them() {
         var rec = makeRecording(segments: [
             .init(start: 0.0, end: 1.0, text: "Hi", speaker: "SPEAKER_00"),
             .init(start: 1.0, end: 2.0, text: "Hello", speaker: "SPEAKER_01")
@@ -55,8 +55,11 @@ final class TranscriptExporterTests: XCTestCase {
         let body = TranscriptExporter.srtBody(for: rec)
         XCTAssertTrue(body.contains("Daniel: Hi"),
                       "Named speaker must export under the assigned name")
-        XCTAssertTrue(body.contains("SPEAKER_01: Hello"),
-                      "Unnamed speaker keeps the raw diarizer ID")
+        let label = "SPEAKER_01".friendlySpeakerLabel(language: rec.transcriptLanguage)
+        XCTAssertTrue(body.contains("\(label): Hello"), body)
+        XCTAssertFalse(body.contains("SPEAKER_"), body)
+        // Copied text says the same.
+        XCTAssertEqual(rec.shownSpeakerNames, ["SPEAKER_00": "Daniel", "SPEAKER_01": label])
     }
 
     func test_srt_body_uses_commas_for_decimal_separator() {
@@ -94,8 +97,8 @@ final class TranscriptExporterTests: XCTestCase {
         let rec = makeRecording(segments: [seg1, seg2])
 
         let body = TranscriptExporter.srtBody(for: rec)
-        XCTAssertTrue(body.contains("SPEAKER_00: Hello"))
-        XCTAssertTrue(body.contains("SPEAKER_01: Hi"))
+        XCTAssertTrue(body.contains("\("SPEAKER_00".friendlySpeakerLabel(language: rec.transcriptLanguage)): Hello"))
+        XCTAssertTrue(body.contains("\("SPEAKER_01".friendlySpeakerLabel(language: rec.transcriptLanguage)): Hi"))
     }
 
     func test_srt_body_is_empty_when_no_segments() {
@@ -133,10 +136,11 @@ final class TranscriptExporterTests: XCTestCase {
             .init(start: 1.2, end: 2.4, text: " "),       // blank — must be skipped
             .init(start: 2.4, end: 3.6, text: "World")
         ]
-        let body = TranscriptExporter.srtBody(for: segments)
+        let recording = makeRecording(segments: segments)
+        let body = TranscriptExporter.srtBody(for: segments, language: recording.transcriptLanguage)
         // The recording-based variant delegates here — both must agree.
-        XCTAssertEqual(body, TranscriptExporter.srtBody(for: makeRecording(segments: segments)))
-        XCTAssertTrue(body.contains("1\n00:00:00,000 --> 00:00:01,200\nSPEAKER_00: Hello"))
+        XCTAssertEqual(body, TranscriptExporter.srtBody(for: recording))
+        XCTAssertTrue(body.contains("1\n00:00:00,000 --> 00:00:01,200\n\("SPEAKER_00".friendlySpeakerLabel(language: recording.transcriptLanguage)): Hello"))
         XCTAssertTrue(body.contains("2\n00:00:02,400 --> 00:00:03,600\nWorld"))
     }
 

@@ -1376,7 +1376,7 @@ struct RecordingDetailView: View {
     private func copyTranscript() {
         let text = TranscriptFormatter.plainText(segments: recording.segments,
                                                  fallback: recording.fullText,
-                                                 names: recording.speakerNames)
+                                                 names: recording.shownSpeakerNames)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
     }
