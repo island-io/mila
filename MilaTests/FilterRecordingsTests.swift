@@ -39,6 +39,18 @@ final class FilterRecordingsTests: XCTestCase {
         XCTAssertEqual(filterRecordings([a], search: "invoice").count, 1)
     }
 
+    func test_finds_who_spoke_and_who_shared_it() {
+        var named = rec("Weekly")
+        named.speakerNames = ["SPEAKER_00": "Zoë", "SPEAKER_01": "דנה"]
+        var shared = rec("Plan")
+        shared.sharedBy = "Robin"
+        let all = [named, shared, rec("Lunch")]
+        XCTAssertEqual(filterRecordings(all, search: "zoe").map(\.id), [named.id])
+        XCTAssertEqual(filterRecordings(all, search: "דנה").map(\.id), [named.id])
+        XCTAssertEqual(filterRecordings(all, search: "robin").map(\.id), [shared.id])
+        XCTAssertTrue(filterRecordings(all, search: "SPEAKER_00").isEmpty)
+    }
+
     func test_query_is_trimmed_and_non_matches_are_dropped() {
         let a = rec("Roadmap")
         XCTAssertEqual(filterRecordings([a], search: "  road ").count, 1)

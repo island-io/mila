@@ -502,7 +502,10 @@ func filterRecordings(_ recs: [Recording], search: String) -> [Recording] {
     // from Mac to Mac.
     let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
     return recs.filter { r in
+        // The long one last.
         r.title.range(of: q, options: options, locale: searchLocale) != nil
+            || r.sharedBy?.range(of: q, options: options, locale: searchLocale) != nil
+            || r.speakerNames.values.contains { $0.range(of: q, options: options, locale: searchLocale) != nil }
             || r.fullText.range(of: q, options: options, locale: searchLocale) != nil
     }
 }
