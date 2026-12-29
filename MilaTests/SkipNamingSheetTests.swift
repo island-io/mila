@@ -275,6 +275,30 @@ final class SkipNamingSheetTests: XCTestCase {
         XCTAssertEqual(try enabledItems(), ["Show in Finder"])
     }
 
+    /// Home's rows could be opened by VoiceOver, those in the lists couldn't.
+    func test_a_row_in_a_list_opens_when_voiceover_presses_it() throws {
+        setScreenReader(true)
+        defer { setScreenReader(false) }
+        let recording = liveRecording("hello", status: .completed)
+        var opened: SidebarSelection?
+        let list = DefaultFolderListView(searchText: .constant(""), search: "",
+                                         selection: Binding(get: { nil }, set: { opened = $0 }))
+        let main = MainWindow(controller: controller, store: store, content: withPageObjects(list))
+        main.window.setContentSize(NSSize(width: 800, height: 600))
+        main.window.contentView?.layoutSubtreeIfNeeded()
+        func row(in element: AnyObject) -> AnyObject? {
+            if element.accessibilityIdentifier?() == "history.row.\(recording.title)" { return element }
+            for child in element.accessibilityChildren?() ?? [] {
+                if let found = row(in: child as AnyObject) { return found }
+            }
+            return nil
+        }
+        let found = try XCTUnwrap(row(in: main.window.contentView!))
+        XCTAssertEqual(found.accessibilityRole?(), .button)
+        XCTAssertEqual(found.accessibilityPerformPress?(), true)
+        XCTAssertEqual(opened, .recording(recording.id))
+    }
+
     func test_the_arrow_keys_skip_what_cannot_be_picked() {
         let items: [PopoverMenu.Item] = [.init("a", isEnabled: false) {}, .init("b") {}, .init("c", isEnabled: false) {}, .init("d") {}]
         func next(_ current: Int?, down: Bool) -> Int? { PopoverMenu.next(from: current, in: items, down: down) }

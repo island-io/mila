@@ -176,7 +176,7 @@ struct ContentView: View {
         .background(ToolbarItemsMeasurer(isRecording: actions.isRecording))
         .environmentObject(multiSelection)
         .environmentObject(toolbarRoom)
-        .background(RecordingListKeyMonitor(handler: handleListKey))
+        .background(RecordingListKeyMonitor(handler: handleListKey(_:focus:)))
         // A meeting is about what is being said: the live page has the window
         // to itself, and the sidebar comes back after Stop.
         .onChange(of: isShowingLivePage) { _, isLive in
@@ -411,7 +411,7 @@ struct ContentView: View {
     /// Delete / ⌘⌫, ⌘A and Esc for the recordings lists and the open
     /// recording. Returns false for a key that does nothing here, so it
     /// reaches the rest of the app.
-    private func handleListKey(_ key: RecordingListKey) -> Bool {
+    private func handleListKey(_ key: RecordingListKey, focus: NSResponder?) -> Bool {
         switch key {
         case .selectAll:
             guard isShowingRecordingList, !multiSelection.visibleOrder.isEmpty else { return false }
@@ -426,6 +426,15 @@ struct ContentView: View {
         case .commandDelete:
             // The open recording uses Command-Delete to trim transcript lines.
             return isShowingRecordingList && deleteFromKeyboard()
+        case .up, .down:
+            // The sidebar has these keys until a row is checked.
+            guard isShowingRecordingList,
+                  !(multiSelection.isEmpty && focus is NSTableView) else { return false }
+            return multiSelection.move(down: key == .down)
+        case .open:
+            guard isShowingRecordingList, multiSelection.count == 1, let id = multiSelection.ids.first else { return false }
+            selection = .recording(id)
+            return true
         }
     }
 

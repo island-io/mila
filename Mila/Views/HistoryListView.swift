@@ -131,6 +131,7 @@ private struct RecordingListPage: View {
 
 private struct SearchField: View {
     @Binding var text: String
+    @EnvironmentObject private var multi: RecordingMultiSelection
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -140,6 +141,11 @@ private struct SearchField: View {
                 .font(Theme.text)
                 .focused($focused)
                 .onExitCommand { text = ""; focused = false }
+                .onKeyPress(.downArrow) {
+                    guard multi.move(down: true) else { return .ignored }
+                    focused = false
+                    return .handled
+                }
                 .accessibilityLabel("Search recordings")
                 .accessibilityIdentifier("recordings.search")
             if !text.isEmpty {
@@ -269,9 +275,26 @@ private struct RecordingListWithBulkActions<Content: View>: View {
         VStack(spacing: 0) {
             // Constrain the content to the detail pane and give the action
             // bar its own hit-test area outside the scroll view.
-            ScrollView { content }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ScrollViewReader { scroll in
+                ScrollView { content }
+                    .modifier(ScrollsToMovedRow(scroll: scroll))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             RecordingBulkActionBar(inTrash: inTrash)
+        }
+    }
+}
+
+/// Keeps the row the arrow keys moved to on screen. A modifier of its own for
+/// the reason below.
+private struct ScrollsToMovedRow: ViewModifier {
+    let scroll: ScrollViewProxy
+
+    @EnvironmentObject private var multi: RecordingMultiSelection
+
+    func body(content: Content) -> some View {
+        content.onChange(of: multi.movedTo) { _, id in
+            if let id { scroll.scrollTo(id) }
         }
     }
 }
@@ -391,7 +414,8 @@ private struct HistoryRow: View {
                               progress: isTranscribing ? transcription.progress : nil,
                               showsFolder: !showsButtons)
                 .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(isChecked ? .isSelected : [])
+                .accessibilityAddTraits(isChecked ? [.isButton, .isSelected] : .isButton)
+                .accessibilityAction { open() }
                 .accessibilityIdentifier("history.row.\(recording.title)")
         }
         .onTapGesture { tapped() }
@@ -424,6 +448,10 @@ private struct HistoryRow: View {
             }
             return
         }
+        open()
+    }
+
+    private func open() {
         multi.clear()
         selection = .recording(recording.id)
     }
