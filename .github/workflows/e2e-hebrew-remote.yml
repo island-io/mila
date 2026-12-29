@@ -203,13 +203,22 @@ jobs:
             # before handing it to the client, or the client fails downstream
             # with something far more confusing than "tunnel didn't come up".
             #
-            # The name exists in DNS only a few seconds after cloudflared prints
-            # it, and "no such name" is remembered for 60 s (the zone's negative
-            # TTL). Asking at once and giving up after 60 s therefore failed on
-            # tunnels that were fine, so: wait first, and outlast that minute.
-            sleep 10
-            local why=""
-            for i in $(seq 1 50); do
+            # Ask Cloudflare's own name server first. The name appears there some
+            # time after cloudflared prints it, and one question too early makes
+            # the runner's resolver remember "no such name" for a while.
+            local host="${url#https://}" ns="" known="" why=""
+            ns=$(dig +short NS trycloudflare.com | head -1 || true)
+            for i in $(seq 1 40); do
+              known=$(dig +short +time=3 +tries=1 "@${ns:-1.1.1.1}" "$host" A 2>/dev/null | grep -E '^[0-9.]+$' | head -1 || true)
+              if [ -n "$known" ]; then break; fi
+              sleep 3
+            done
+            if [ -z "$known" ]; then
+              echo "  Cloudflare's name server (${ns:-1.1.1.1}) never got the name $host"
+              return 1
+            fi
+            echo "  $host is at $known"
+            for i in $(seq 1 40); do
               if why=$(curl -fsS --max-time 10 "$url/health" 2>&1 >/dev/null); then
                 echo "  tunnel reaches speaches /health"
                 printf '%s' "$url" > tunnel.url
@@ -217,7 +226,8 @@ jobs:
               fi
               sleep 3
             done
-            echo "  $url never proxied to /health within 160s: $why"
+            echo "  $url never proxied to /health: $why"
+            echo "  through $known directly: $(curl -sS --max-time 10 --resolve "$host:443:$known" -o /dev/null -w '%{http_code}' "$url/health" 2>&1 || true)"
             return 1
           }
 
