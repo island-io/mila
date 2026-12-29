@@ -102,7 +102,7 @@ struct AIModelRow: View {
 
     private func choose(_ id: String) {
         if isEndpoint {
-            settings.openAIModelName = id
+            settings.endpoint.model = id
         } else {
             settings.modelName = id == builtIn.first?.id ? "" : id
         }

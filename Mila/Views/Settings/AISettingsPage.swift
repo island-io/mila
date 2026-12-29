@@ -39,7 +39,7 @@ struct AISettingsPage: View {
                 SettingsAdvanced(isExpanded: $showAdvanced) { AIAdvancedOptions() }
             }
         }
-        .sheet(isPresented: $isConnecting) {
+        .sheet(isPresented: $isConnecting, onDismiss: connector.reset) {
             ConnectAISheet(connector: connector) { isConnecting = false }
         }
     }
@@ -112,7 +112,7 @@ private struct ConnectAISheet: View {
                 .font(Theme.settingsTitle)
                 .foregroundStyle(Theme.ink)
                 .accessibilityAddTraits(.isHeader)
-            Text("With AI, every recording gets a summary, a name and a folder by itself. Only the text is sent, never the audio.")
+            Text("With AI, every recording gets a summary, a name and a folder by itself. \(ConnectAIView.whatIsSent)")
                 .font(Theme.text)
                 .foregroundStyle(Theme.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -121,7 +121,7 @@ private struct ConnectAISheet: View {
             ConnectAIView(connector: connector)
             HStack {
                 Spacer()
-                Button("Done", action: onDone)
+                Button(connector.isChecking ? "Cancel" : "Done", action: onDone)
                     .buttonStyle(.milaNormal)
                     .keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier("ai.connect.done")

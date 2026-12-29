@@ -14,7 +14,7 @@ struct HomeSetupCard: View {
     static let hidesAICardKey = "home.hidesAICard"
 
     var body: some View {
-        if llm.needsAutomaticAINotice {
+        if llm.asksAboutAutomaticAI {
             HomeCard(icon: .star, title: AutomaticAINotice.title, detail: AutomaticAINotice.detail) {
                 Button("Keep AI off") {
                     llm.keepAIOff()

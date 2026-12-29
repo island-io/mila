@@ -12,8 +12,14 @@ struct SetupView: View {
     @EnvironmentObject private var afterMeeting: AfterMeetingSettings
     @EnvironmentObject private var sorter: FolderSorter
     @AppStorage(HomeSetupCard.hidesAICardKey) private var hidesAICard = false
-    @StateObject private var connector = AIConnector()
+    @StateObject private var connector: AIConnector
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @MainActor
+    init(step: SetupGuide.Step, connector: AIConnector? = nil) {
+        self.step = step
+        _connector = StateObject(wrappedValue: connector ?? AIConnector())
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -46,6 +52,9 @@ struct SetupView: View {
             footer
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: step)
+        // A check that is still going must not connect an AI behind their back.
+        .onChange(of: step) { connector.reset() }
+        .onDisappear { connector.reset() }
         .background(Theme.background)
     }
 
@@ -55,7 +64,7 @@ struct SetupView: View {
         switch step {
         case .welcome: return guide.isUpgrade ? "Mila has changed" : "Welcome to Mila"
         case .ai:
-            if llm.needsAutomaticAINotice { return AutomaticAINotice.title }
+            if llm.asksAboutAutomaticAI { return AutomaticAINotice.title }
             return guide.isUpgrade && llm.isConfigured ? "Your AI is connected" : "Connect your AI"
         case .calendar:
             return guide.isUpgrade && connections.isConnected(.calendar) ? "Your calendar is connected" : "Connect your calendar"
@@ -71,12 +80,12 @@ struct SetupView: View {
             return "It has a new look, and it can now file your recordings and send the summary after a meeting. Your recordings are where you left them."
         case .welcome:
             return "It records your meetings and writes down who said what. The recording stays on this Mac."
-        case .ai where llm.needsAutomaticAINotice:
+        case .ai where llm.asksAboutAutomaticAI:
             return AutomaticAINotice.detail
         case .ai where guide.isUpgrade:
-            return "\(llm.isConfigured ? "Every" : "With AI, every") new recording gets a summary, a name and a folder by itself. Only the text is sent, never the audio."
+            return "\(llm.isConfigured ? "Every" : "With AI, every") new recording gets a summary, a name and a folder by itself. \(ConnectAIView.whatIsSent)"
         case .ai:
-            return "With AI, every recording gets a summary, a name and a folder by itself. Only the text is sent, never the audio."
+            return "With AI, every recording gets a summary, a name and a folder by itself. \(ConnectAIView.whatIsSent)"
         case .calendar:
             return "Mila uses it to name each recording and to know who was in the meeting."
         case .afterMeetings:
@@ -183,13 +192,14 @@ struct SetupView: View {
                 if step == .ai, !llm.isConfigured {
                     Button("Use Mila without AI") {
                         connector.reset()
+                        llm.keepAIOff()
                         guide.skipToEnd()
                     }
                     .buttonStyle(.milaPlain)
                     .accessibilityIdentifier("setup.withoutAI")
                 }
                 // No Return key for these two: they have to be meant.
-                if step == .ai, llm.needsAutomaticAINotice {
+                if step == .ai, llm.asksAboutAutomaticAI {
                     Button("Keep AI off") {
                         connector.reset()
                         llm.keepAIOff()
@@ -205,6 +215,7 @@ struct SetupView: View {
                         guide.next()
                     }
                     .buttonStyle(.milaPrimary)
+                    .disabled(connector.isChecking)
                     .accessibilityIdentifier("setup.ai.turnOn")
                 } else if step == .folders, let count = sorter.offer {
                     Button("Not now") {
@@ -224,7 +235,7 @@ struct SetupView: View {
                     Button(nextTitle) { guide.next() }
                         .buttonStyle(.milaPrimary)
                         .keyboardShortcut(.defaultAction)
-                        .disabled(step == .ai && !llm.isConfigured)
+                        .disabled(step == .ai && (!llm.isConfigured || connector.isChecking))
                         .accessibilityIdentifier("setup.next")
                 }
             }

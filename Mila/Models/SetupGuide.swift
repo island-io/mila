@@ -130,13 +130,3 @@ final class SetupGuide: ObservableObject {
         if !isTestRun, !defaults.bool(forKey: Self.finishedKey) { defaults.set(step.rawValue, forKey: Self.stepKey) }
     }
 }
-
-extension LLMSettings {
-    /// Call at launch. Connecting an AI is for new recordings: without this,
-    /// everything recorded so far would be sent to it at once.
-    func leaveRecordingsAlone(in store: RecordingStore, defaults: UserDefaults = .standard) {
-        guard !isConfigured, !store.recordings.isEmpty || store.libraryLoadIssue != nil else { return }
-        // `turnOnAutomaticAI` looks for it when an AI is connected.
-        defaults.set(true, forKey: "llm.automatic.summariesWereOff")
-    }
-}

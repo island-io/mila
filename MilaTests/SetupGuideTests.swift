@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Mila
 
@@ -224,7 +225,6 @@ final class SetupGuideTests: XCTestCase {
 
     func test_connecting_an_ai_does_not_summarize_what_was_recorded_before() async {
         addRecordings(30, on: Date().addingTimeInterval(-60))
-        llm.leaveRecordingsAlone(in: store, defaults: defaults)
         XCTAssertFalse(llm.isConfigured)
         XCTAssertFalse(llm.needsAutomaticAINotice)
         var sent: [String] = []
@@ -241,14 +241,6 @@ final class SetupGuideTests: XCTestCase {
         for recording in store.recordings { await summarizer.awaitInFlight(recording.id) }
         XCTAssertEqual(sent, ["new"])
         XCTAssertTrue(llm.runsByItself)
-    }
-
-    func test_an_ai_that_is_connected_keeps_catching_up() {
-        addRecordings(1)
-        llm.tool = .claude
-        llm.leaveRecordingsAlone(in: store, defaults: defaults)
-        llm.tool = .gemini
-        XCTAssertNil(llm.automaticSince)
     }
 
     func test_quitting_halfway_continues_there() {
@@ -354,6 +346,72 @@ final class SetupGuideTests: XCTestCase {
         for _ in 0..<20 { await Task.yield() }
         XCTAssertEqual(connector.state, .idle)
         XCTAssertEqual(settings.tool, .none)
+    }
+
+    /// Setup as the window shows it: gone when the guide says so.
+    private struct Shown: View {
+        @EnvironmentObject var guide: SetupGuide
+        let connector: AIConnector
+        var body: some View {
+            if let step = guide.step { SetupView(step: step, connector: connector) }
+        }
+    }
+
+    func test_leaving_the_step_or_the_setup_ends_the_check() async throws {
+        for leave in [{ $0.skipToEnd() }, { $0.finish() }] as [(SetupGuide) -> Void] {
+            llm.tool = .none
+            UserDefaults().removePersistentDomain(forName: suite)
+            let gate = TestGate()
+            let connector = AIConnector(ask: { _, _, _ in
+                await gate.wait()
+                return LLMTestResult(succeeded: true, exitCode: 0, stdout: "OK")
+            })
+            let guide = guide(isNewUser: false)
+            guide.next()
+            let connections = ToolConnections(program: FakeClaude(), assistantName: { "Claude" }, openURL: { _ in },
+                                              defaults: defaults)
+            let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 900, height: 600), styleMask: [.borderless],
+                                  backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: Shown(connector: connector)
+                .environmentObject(guide).environmentObject(llm).environmentObject(connections).environmentObject(sorter())
+                .environmentObject(AfterMeetingSettings(defaults: defaults))
+                .environmentObject(ClaudeSetupSettings(defaults: defaults, tokenStore: NoToken(), appSupportRoot: root,
+                                                       systemCLILookup: { nil }))
+                .defaultAppStorage(defaults))
+            window.contentView?.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+            connector.connect(.claude, settings: llm)
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(connector.state, .checking(.claude), "still on the step")
+            leave(guide)
+            for _ in 0..<100 where connector.state != .idle { try await Task.sleep(for: .milliseconds(10)) }
+            gate.open()
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(llm.tool, .none)
+            window.contentView = nil
+        }
+    }
+
+    private struct NoToken: ClaudeTokenStoring {
+        func load() -> String? { nil }
+        func save(_ token: String) -> Bool { false }
+        func delete() -> Bool { true }
+    }
+
+    /// Closing the window drops the view and its connector.
+    func test_a_check_nobody_waits_for_changes_nothing() async {
+        let gate = TestGate()
+        var connector: AIConnector? = AIConnector(ask: { _, _, _ in
+            await gate.wait()
+            return LLMTestResult(succeeded: true, exitCode: 0, stdout: "OK")
+        })
+        connector?.connect(.claude, settings: llm)
+        await Task.yield()
+        connector = nil
+        gate.open()
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(llm.tool, .none)
     }
 
     func test_problems_are_recognised() {

@@ -127,7 +127,7 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 
 - `SetupGuide` shows once to new users and once to people who used Mila before (`isUpgrade`, with their own texts and the question about folders). A new question for people who upgrade goes in there, or in the one card on Home (`HomeSetupCard`) when it has to wait. Never in a window or alert of its own.
 - "Seen" is `setup.finished`. Don't read `setup.done`: test versions set it for people who never saw the setup. A test run shows nothing by itself and saves nothing.
-- Connecting an AI is for new recordings. `LLMSettings.leaveRecordingsAlone` runs at launch before anything can connect one, or the whole library would be sent.
+- Connecting an AI is for new recordings: whenever none was ready and now one is, `LLMSettings` sets `automaticSince`, and nothing older is sent by itself. Change "Another model" through `LLMSettings.endpoint`, not field by field, or an incomplete one that becomes ready skips that. A check whose page was left must end (`AIConnector.reset`).
 - Buttons in setup that start something (`Turn it on`, `Sort N recordings`) have no Return key and ignore the second click of a double click.
 
 ### Calendar, Slack and Gmail through the user's AI program (`Mila/Assistant/`)

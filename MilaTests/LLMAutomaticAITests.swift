@@ -100,6 +100,87 @@ final class LLMAutomaticAITests: XCTestCase {
         XCTAssertEqual(sent, ["new"])
     }
 
+    // MARK: - Connecting is for new recordings
+
+    private let complete = ModelEndpoint(provider: .custom, address: "http://localhost:1/v1", model: "m", key: "")
+
+    /// Connects the way setup and Settings do. The AI answers.
+    private func connect(_ tool: LLMTool, _ llm: LLMSettings, _ endpoint: ModelEndpoint = ModelEndpoint()) async {
+        let connector = AIConnector(ask: { _, _, _ in LLMTestResult(succeeded: true, exitCode: 0, stdout: "OK") })
+        connector.connect(tool, settings: llm, endpoint: endpoint)
+        await connector.finish()
+    }
+
+    func test_every_way_to_connect_leaves_earlier_recordings_alone() async {
+        defer { KeychainHelper.delete(key: suite) }
+        let noKey = ModelEndpoint(provider: .openai, address: "https://api.openai.com/v1", model: "m", key: "")
+        let withKey = ModelEndpoint(provider: .openai, address: "https://api.openai.com/v1", model: "m", key: "test-key")
+        let noModel = ModelEndpoint(provider: .custom, address: "http://localhost:1/v1", model: "", key: "")
+        let ways: [(String, LLMTool, ModelEndpoint?, (LLMSettings) async -> Void)] = [
+            ("the first AI", .none, nil, { await self.connect(.claude, $0) }),
+            ("the first AI, another model", .none, nil, { await self.connect(.openaiCompatible, $0, self.complete) }),
+            ("a key was missing", .openaiCompatible, noKey, { await self.connect(.openaiCompatible, $0, withKey) }),
+            ("another AI instead", .openaiCompatible, noKey, { await self.connect(.gemini, $0) }),
+            ("a model was missing", .openaiCompatible, noModel, { $0.endpoint.model = "m" }),
+            ("disconnected for a while", .claude, nil, { $0.tool = .none; await self.connect(.claude, $0) }),
+        ]
+        for (name, tool, endpoint, way) in ways {
+            UserDefaults().removePersistentDomain(forName: suite)
+            KeychainHelper.delete(key: suite)
+            defaults.set(tool.rawValue, forKey: "llm.tool")
+            let llm = settings()
+            if let endpoint { llm.endpoint = endpoint }
+            XCTAssertNil(llm.automaticSince, name)
+            let before = Date()
+            await way(llm)
+            XCTAssertTrue(llm.runsByItself, name)
+            for llm in [llm, settings()] {
+                XCTAssertGreaterThanOrEqual(llm.automaticSince ?? .distantPast, before.addingTimeInterval(-0.001), name)
+            }
+        }
+    }
+
+    func test_someone_who_stays_connected_loses_no_summary() async {
+        defer { KeychainHelper.delete(key: suite) }
+        defaults.set("claude", forKey: "llm.tool")
+        let llm = settings()
+        await connect(.claude, llm)
+        await connect(.gemini, llm)
+        await connect(.openaiCompatible, llm, complete)
+        // From one server to another, through a moment without the key it needs.
+        await connect(.openaiCompatible, llm, ModelEndpoint(provider: .openai, address: "https://api.openai.com/v1",
+                                                            model: "m", key: "test-key"))
+        XCTAssertTrue(llm.runsByItself)
+        XCTAssertNil(llm.automaticSince)
+
+        // The Keychain can't be read at one launch.
+        KeychainHelper.delete(key: suite)
+        XCTAssertFalse(settings().isConfigured)
+        KeychainHelper.save(key: suite, value: "test-key")
+        let later = settings()
+        XCTAssertTrue(later.runsByItself)
+        XCTAssertNil(later.automaticSince)
+    }
+
+    // MARK: - The notice, and an AI that isn't ready
+
+    func test_an_ai_that_is_not_ready_is_finished_before_the_question() async {
+        defer { KeychainHelper.delete(key: suite) }
+        defaults.set(LLMTool.openaiCompatible.rawValue, forKey: "llm.tool")
+        defaults.set(false, forKey: "llm.summary.enabled")
+        let llm = settings()
+        XCTAssertTrue(llm.needsAutomaticAINotice)
+        XCTAssertFalse(llm.asksAboutAutomaticAI)
+        llm.endpoint = complete
+        XCTAssertTrue(llm.asksAboutAutomaticAI)
+        XCTAssertFalse(llm.runsByItself)
+        // Connecting one in setup or Settings is the answer.
+        await connect(.openaiCompatible, llm, complete)
+        XCTAssertFalse(llm.needsAutomaticAINotice)
+        XCTAssertTrue(llm.runsByItself)
+        XCTAssertNotNil(llm.automaticSince)
+    }
+
     /// Whoever had summaries off and connects an AI later must not have the
     /// whole library sent.
     func test_connecting_later_leaves_old_recordings_alone() {
@@ -118,10 +199,6 @@ final class LLMAutomaticAITests: XCTestCase {
             for llm in [llm, settings()] {
                 XCTAssertGreaterThanOrEqual(llm.automaticSince ?? .distantPast, before.addingTimeInterval(-0.001), tool)
             }
-            let since = llm.automaticSince
-            llm.tool = .none
-            llm.tool = .claude
-            XCTAssertEqual(llm.automaticSince, since, "only the first one counts")
         }
     }
 

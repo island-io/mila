@@ -278,6 +278,7 @@ final class LLMSettings: ObservableObject {
     @Published var tool: LLMTool {
         didSet {
             guard tool != oldValue else { return }
+            let hadAI = isReady(oldValue)
             defaults.set(tool.rawValue, forKey: Keys.tool)
             // They belong to the program they were typed for.
             executablePath = ""
@@ -292,7 +293,12 @@ final class LLMSettings: ObservableObject {
             // Another AI has its own limit, and picking one is an answer to
             // the notice.
             noteSuccess()
-            if tool == .none { keepAIOff() } else { turnOnAutomaticAI() }
+            if tool == .none {
+                keepAIOff()
+            } else {
+                turnOnAutomaticAI()
+                if !hadAI, isConfigured { leaveEarlierRecordingsAlone() }
+            }
         }
     }
 
@@ -350,22 +356,28 @@ final class LLMSettings: ObservableObject {
     /// and chosen (`turnOnAutomaticAI` or `keepAIOff`).
     @Published private(set) var needsAutomaticAINotice: Bool
 
-    /// For someone who had summaries off and then turned the AI on: when.
-    /// Recordings from before it are left alone.
+    /// Whether to ask now. Without a working AI there is nothing to turn on.
+    var asksAboutAutomaticAI: Bool { needsAutomaticAINotice && isConfigured }
+
+    /// When an AI was last connected after a time without one, or the notice
+    /// was answered. Recordings from before it are never sent by themselves.
+    /// Nil: one was connected all along.
     private(set) var automaticSince: Date?
 
-    /// Answers the notice, or connects the first AI after summaries were off.
-    func turnOnAutomaticAI(now: Date = Date()) {
-        guard needsAutomaticAINotice || defaults.bool(forKey: Keys.summariesWereOff) else { return }
+    private func leaveEarlierRecordingsAlone(now: Date = Date()) {
         automaticSince = now
         defaults.set(now.timeIntervalSince1970, forKey: Keys.automaticSince)
-        defaults.removeObject(forKey: Keys.summariesWereOff)
+    }
+
+    /// Answers the notice.
+    func turnOnAutomaticAI(now: Date = Date()) {
+        guard needsAutomaticAINotice else { return }
+        leaveEarlierRecordingsAlone(now: now)
         clearNotice()
     }
 
     func keepAIOff() {
         guard needsAutomaticAINotice else { return }
-        defaults.set(true, forKey: Keys.summariesWereOff)
         clearNotice()
         tool = .none
     }
@@ -587,7 +599,8 @@ final class LLMSettings: ObservableObject {
     }
 
     /// "Another model" as it is used now. Settings edits a copy and stores it
-    /// only after the model answered.
+    /// only after the model answered. Change its parts only through here: what
+    /// was missing may be what kept old recordings from being sent.
     var endpoint: ModelEndpoint {
         get {
             ModelEndpoint(provider: openAIProvider, address: openAIBaseURL,
@@ -596,10 +609,12 @@ final class LLMSettings: ObservableObject {
         set {
             // Else an emptied key would be read back from the Keychain.
             loadOpenAIAPIKeyIfNeeded()
+            let hadAI = isConfigured
             openAIProvider = newValue.provider
             openAIBaseURL = newValue.address
             openAIModelName = newValue.model
             openAIAPIKey = newValue.key
+            if !hadAI, isConfigured { leaveEarlierRecordingsAlone() }
         }
     }
 
@@ -632,7 +647,9 @@ final class LLMSettings: ObservableObject {
     /// named hosted one (see `requiresAPIKeyForReadiness`). Local/anonymous and
     /// `.custom` endpoints stay configured without a key. The CLI tools are
     /// ready as soon as they're selected.
-    var isConfigured: Bool {
+    var isConfigured: Bool { isReady(tool) }
+
+    private func isReady(_ tool: LLMTool) -> Bool {
         switch tool {
         case .none:             return false
         case .openaiCompatible:
@@ -772,8 +789,8 @@ final class LLMSettings: ObservableObject {
     /// whether the user has to be told first, because they had summaries off.
     private static func migrateSwitches(in defaults: UserDefaults) -> Bool {
         let hasAI = LLMTool(rawValue: defaults.string(forKey: Keys.tool) ?? "") ?? .none != .none
-        if defaults.object(forKey: Keys.oldSummarySwitch) as? Bool == false {
-            defaults.set(true, forKey: hasAI ? Keys.automaticAINotice : Keys.summariesWereOff)
+        if hasAI, defaults.object(forKey: Keys.oldSummarySwitch) as? Bool == false {
+            defaults.set(true, forKey: Keys.automaticAINotice)
         }
         for key in Keys.oldSwitches { defaults.removeObject(forKey: key) }
         return defaults.bool(forKey: Keys.automaticAINotice)
@@ -817,9 +834,6 @@ final class LLMSettings: ObservableObject {
         static let summaryContextFile = "llm.summary.contextFile"
         static let automaticAINotice = "llm.automaticAINotice.pending"
         static let automaticSince = "llm.automatic.since"
-        /// No AI is connected, and summaries were off before. Connecting one
-        /// must not send the recordings there already are.
-        static let summariesWereOff = "llm.automatic.summariesWereOff"
         static let oldSummarySwitch = "llm.summary.enabled"
         static let oldSwitches = [oldSummarySwitch, "llm.name.enabled", "llm.action.enabled",
                                   "llm.action.prompt", "llm.action.transcriptByPath",

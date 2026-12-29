@@ -600,7 +600,6 @@ struct MilaApp: App {
                                              myName: { [speakerIdentity] in speakerIdentity.resolvedName })
         let isTestRun = CommandLine.arguments.contains { $0 == "--uitests" || $0.hasPrefix("--ui-test") }
             || NSClassFromString("XCTestCase") != nil
-        if !isTestRun { llm.leaveRecordingsAlone(in: store) }
         let folderSorter = FolderSorter(store: store, llm: llm, liveAI: liveAI, toasts: toasts, canOffer: !isTestRun)
         folderSorter.wait(while: actions.$activeJob.map(\.isRecording))
         let setup = SetupGuide(isNewUser: !ranBefore && store.recordings.isEmpty, isTestRun: isTestRun,

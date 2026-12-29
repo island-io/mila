@@ -7,6 +7,9 @@ struct ConnectAIView: View {
     @EnvironmentObject private var settings: LLMSettings
     @EnvironmentObject private var claude: ClaudeSetupSettings
 
+    /// For the text above it.
+    static let whatIsSent = "Only text is sent, never the audio. If you connect a calendar, that includes the meeting's title, time and people."
+
     /// "Another model" opens its fields before anything is checked.
     @State private var showsOther = false
     /// What is typed there. Mila uses it only after "Connect".
@@ -236,16 +239,11 @@ struct OtherModelFields: View {
                 connector.connect(isAntigravity ? .agy : .openaiCompatible, settings: settings, endpoint: endpoint)
             }
             .buttonStyle(.milaPrimary)
-            .disabled(!canConnect || isChecking)
+            .disabled(!canConnect || connector.isChecking)
             .accessibilityIdentifier("ai.other.connect")
             if isChanged { SettingsNote("Mila keeps using the model you had until this one is connected.") }
         }
         .onAppear { isAntigravity = settings.tool == .agy }
-    }
-
-    private var isChecking: Bool {
-        if case .checking = connector.state { return true }
-        return false
     }
 
     private var isChanged: Bool {

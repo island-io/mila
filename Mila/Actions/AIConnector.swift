@@ -57,6 +57,11 @@ final class AIConnector: ObservableObject {
 
     @Published private(set) var state: State = .idle
 
+    var isChecking: Bool {
+        if case .checking = state { return true }
+        return false
+    }
+
     private let ask: Ask
     private var task: Task<Void, Never>?
 
@@ -70,13 +75,16 @@ final class AIConnector: ObservableObject {
     func connect(_ tool: LLMTool, settings: LLMSettings, endpoint: ModelEndpoint = ModelEndpoint()) {
         task?.cancel()
         state = .checking(tool)
-        task = Task { [weak self] in
-            guard let self else { return }
-            let result = await self.ask(tool, settings, endpoint)
-            guard !Task.isCancelled else { return }
+        task = Task { [weak self, ask] in
+            let result = await ask(tool, settings, endpoint)
+            // Whoever left the page has not said yes to this AI.
+            guard !Task.isCancelled, let self else { return }
             if result.succeeded, !result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 if tool == .openaiCompatible { settings.endpoint = endpoint }
                 settings.tool = tool
+                // Also for the AI that was there already: connecting it is
+                // the answer to the notice.
+                settings.turnOnAutomaticAI()
                 self.state = .connected(tool)
             } else {
                 self.state = .failed(tool, Self.problem(in: result))
