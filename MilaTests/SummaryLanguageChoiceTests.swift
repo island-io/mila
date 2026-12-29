@@ -36,4 +36,18 @@ final class SummaryLanguageChoiceTests: XCTestCase {
         XCTAssertEqual(shown(nil, asked: "he"), .language(.hebrew))
         XCTAssertEqual(shown("OK.", asked: "he"), .language(.hebrew))
     }
+
+    /// macOS takes these for a similar language, and is sure of it.
+    func test_a_language_macos_does_not_know_is_taken_at_its_word() {
+        let summaries = [
+            "af": "Die span het besluit om die nuwe plan volgende week bekend te stel, en Dana sal die skyfies daarvoor voorberei.",
+            "bs": "Tim je odlučio da sljedeće sedmice pokrene novi plan, a Dana će pripremiti prezentaciju za sastanak.",
+            "sr": "Тим је одлучио да следеће недеље покрене нови план, а Дана ће припремити презентацију за састанак.",
+            "yi": "די מאַנשאַפֿט האָט באַשלאָסן אָנצוהייבן דעם נײַעם פּלאַן קומענדיקע וואָך, און דינה וועט צוגרייטן די פּרעזענטאַציע.",
+        ]
+        for (code, summary) in summaries {
+            XCTAssertEqual(shown(summary, asked: code), .language(RecordingLanguage(rawValue: code)!), code)
+        }
+        XCTAssertEqual(shown(hebrew, asked: "sr"), .language(.hebrew), "other letters are never a mistake")
+    }
 }

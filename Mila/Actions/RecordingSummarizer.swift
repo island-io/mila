@@ -509,13 +509,15 @@ final class RecordingSummarizer: ObservableObject {
     /// back in the same language.
     ///
     /// Picking the stored language again counts when the summary isn't written
-    /// in it: the first try failed, or Mila was closed before it was done.
+    /// in it: the first try failed, or Mila was closed before it was done. The
+    /// other way round, picking the language the summary is in after such a try
+    /// only takes the choice back.
     func setSummaryLanguage(_ language: RecordingLanguage?, for recordingID: UUID) {
         guard let live = liveRecording(recordingID) else { return }
         let code = language?.rawValue
-        let isMissing = !isSummarizing(recordingID)
-            && SummaryLanguageChoice.shown(for: live, global: liveAISettings.outputLanguage) != SummaryLanguageChoice(language)
-        if live.summaryLanguage == code, isMissing { return regenerate(live) }
+        let isWriting = isSummarizing(recordingID)
+        let isTicked = SummaryLanguageChoice.shown(for: live, global: liveAISettings.outputLanguage) == SummaryLanguageChoice(language)
+        if live.summaryLanguage == code, !isWriting, !isTicked { return regenerate(live) }
         guard live.summaryLanguage != code else {
             summarizerLog.log("summary language \(self.shortID(recordingID), privacy: .public): unchanged — nothing to do")
             return
@@ -523,6 +525,10 @@ final class RecordingSummarizer: ObservableObject {
         guard let updated = store.setSummaryLanguage(code, recordingID: recordingID) else { return }
         guard live.summaryLanguageOverride != language else {
             summarizerLog.log("summary language \(self.shortID(recordingID), privacy: .public): normalised an unrecognised code — language in force unchanged, not regenerating")
+            return
+        }
+        guard isWriting || !isTicked else {
+            summarizerLog.log("summary language \(self.shortID(recordingID), privacy: .public): the summary is already in it, not regenerating")
             return
         }
         regenerate(updated)

@@ -2577,6 +2577,33 @@ final class RecordingSummarizerTests: XCTestCase {
         XCTAssertEqual(calls, 1)
     }
 
+    /// The other way round: the summary is still in the old language, which is
+    /// ticked. Picking that takes the choice back and keeps the summary.
+    func test_picking_the_language_the_summary_is_in_only_takes_the_choice_back() async throws {
+        llm.tool = .claude
+        var calls = 0
+        useStubRunner { _, _, _, _, _, _, _, _, _, _, _ in
+            calls += 1
+            return "Another summary"
+        }
+        let english = "The team agreed to ship the new plan next week, and Dana will prepare the slides."
+        for (global, pick) in [(LiveAISettings.OutputLanguage.english, nil), (.hebrew, RecordingLanguage.english)] {
+            liveAI.outputLanguage = global
+            let rec = try addRecording(named: "Back \(global)", text: "we discussed the roadmap")
+            var summarized = rec
+            summarized.summary = english
+            summarized.summaryLanguage = "fr"
+            store.update(summarized)
+
+            summarizer.setSummaryLanguage(pick, for: rec.id)
+            await summarizer.awaitInFlight(rec.id)
+            let live = store.recordings.first { $0.id == rec.id }
+            XCTAssertEqual(calls, 0)
+            XCTAssertEqual(live?.summary, english)
+            XCTAssertEqual(live?.summaryLanguage, pick?.rawValue)
+        }
+    }
+
     /// Re-picking the entry that is already ✓'d — Default while no override
     /// is set, or the language already in force — must neither write the row
     /// nor start an LLM call. The menu's job is to CHANGE the language;
