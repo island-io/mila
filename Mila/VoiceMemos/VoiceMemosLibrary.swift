@@ -146,7 +146,7 @@ struct VoiceMemosLibrary {
                 return "No Voice Memos library was found on this Mac."
             case .accessDenied:
                 return "Mila can't read your Voice Memos library. Open Settings → Recording "
-                    + "and click Grant Access to give Mila permission to that folder."
+                    + "and click “Give access” to give Mila permission to that folder."
             case .openFailed(let msg):
                 return "Could not open the Voice Memos database: \(msg)"
             case .schemaUnsupported:

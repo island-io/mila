@@ -65,7 +65,7 @@ runs reuse it.
 ### 2. Verify it's up
 
 ```bash
-# Lists available models — Mila's "Test connection" button hits this too.
+# Lists available models — Mila's "Check the connection" button hits this too.
 curl http://localhost:8000/v1/models
 
 # Transcribe a sample file end-to-end.
@@ -80,21 +80,21 @@ curl http://localhost:8000/v1/audio/transcriptions \
 
 In **Settings → Recording**:
 
-| Field      | Value                                          |
-|------------|------------------------------------------------|
-| Backend    | **Remote API**                                 |
-| Endpoint   | `http://localhost:8000/v1`                     |
-| Model      | **ivrit.ai large-v3-turbo (Hebrew)**            |
-| API key    | *(leave blank — speaches doesn't require auth)* |
+| Field          | Value                                           |
+|----------------|-------------------------------------------------|
+| Transcribe on  | **A server**                                    |
+| Server address | `http://localhost:8000/v1`                      |
+| Model          | **ivrit.ai large-v3-turbo (Hebrew)**            |
+| Key            | *(leave blank — speaches doesn't require auth)* |
 
 **Model** is a picker of the configurations Mila is known to work with, grouped
 into OpenAI-hosted and self-hosted. Choosing the ivrit.ai entry sets the model
-id (`ivrit-ai/whisper-large-v3-turbo-ct2`), fills in the endpoint above, and
-pre-fills the English model — see *Language* under Notes. If your server serves
-a model id that isn't in the list, pick **Custom…** and type it under
-**Advanced**; free text is still fully supported.
+id (`ivrit-ai/whisper-large-v3-turbo-ct2`), fills in the address above, and
+fills in **Model for other languages** — see *Language* under Notes. If your server serves
+a model id that isn't in the list, pick **Other model** and type it in the
+field that appears.
 
-Click **Test connection**, then record. Mila uploads each recording as a compact
+Click **Check the connection**, then record. Mila uploads each recording as a compact
 `.m4a` and asks for `verbose_json`, so per-segment timestamps (and therefore
 SRT export + speaker diarization) keep working exactly as with the local engine.
 

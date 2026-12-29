@@ -1242,7 +1242,7 @@ private struct DamagedVoiceProfilesBanner: View {
     private func message(_ notice: SpeakerProfileStore.DamagedProfilesNotice) -> String {
         switch notice {
         case .unreadable(let file):
-            return "\(file.lastPathComponent) can't be read, so nobody saved in it will be recognized in new recordings. The file is left untouched. Settings → Speakers → Voice recognition has the details."
+            return "\(file.lastPathComponent) can't be read, so nobody saved in it will be recognized in new recordings. The file is left untouched. Settings → Speakers has the details."
         case .setAside(let backup):
             return "Your earlier voice profiles couldn't be read, so speakers saved before then are no longer recognized. The unreadable file was kept as a backup: \(backup.lastPathComponent)."
         }

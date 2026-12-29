@@ -1012,7 +1012,7 @@ final class TranscriptionService: ObservableObject {
     func probeRemoteBackendIfActive() async {
         guard !cancellation.isStopped, remoteSettings.isActive else { return }
         guard remoteSettings.isConfigured else {
-            lastError = "Remote transcription is selected but not configured. Open Settings → Recording to set the endpoint and API key."
+            lastError = "Mila is set to transcribe on a server, but the server isn't set up. Add its address and key in Settings → Recording."
             return
         }
         await remoteSettings.testConnection()
@@ -1022,7 +1022,7 @@ final class TranscriptionService: ObservableObject {
         // already moved past.
         if cancellation.isStopped || Task.isCancelled { return }
         if case .failed(let message) = remoteSettings.testStatus {
-            lastError = "Remote transcription server check failed: \(message) Your audio is still being recorded — fix the endpoint or API key in Settings → Recording, then re-transcribe."
+            lastError = "Remote transcription server check failed: \(message) Your audio is still being recorded — fix the server's address or key in Settings → Recording, then re-transcribe."
         }
     }
 
@@ -1871,7 +1871,7 @@ final class TranscriptionService: ObservableObject {
             // or the transcript comes back with Hebrew words spliced in.
             guard remoteSettings.isConfigured,
                   var config = remoteSettings.currentConfig(for: working.language) else {
-                let reason = "Remote transcription is selected but not configured. Open Settings → Recording to set the endpoint and API key."
+                let reason = "Mila is set to transcribe on a server, but the server isn't set up. Add its address and key in Settings → Recording."
                 lastError = reason
                 markFailed(recording, reason: reason)
                 return
@@ -1889,7 +1889,7 @@ final class TranscriptionService: ObservableObject {
         } else {
             guard let model = modelManager.model(for: working.language) else {
                 lastError = "No model selected."
-                markFailed(recording, reason: "No transcription model is selected. Choose one in Settings → Recording.")
+                markFailed(recording, reason: "The speech model isn't on this Mac. Download it in Settings → Recording, under Advanced.")
                 return
             }
             guard modelManager.isInstalled(model) else {
@@ -1900,7 +1900,7 @@ final class TranscriptionService: ObservableObject {
                 // recovery there is (#264).
                 let declined = modelManager.isDeclined(model)
                 let reason = declined
-                    ? "\(model.displayName) was deleted. Download it again in Settings → Recording."
+                    ? "\(model.displayName) was deleted. Download it again in Settings → Recording, under Advanced."
                     : "Whisper model is still downloading. Try again once it's ready."
                 lastError = reason
                 serviceLog.log("skipped: model \(model.name, privacy: .public) not installed yet (declined=\(declined, privacy: .public))")
