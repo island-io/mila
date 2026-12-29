@@ -194,6 +194,7 @@ extension Recording {
 /// shows why; nothing is named until the user accepts it.
 struct SpeakerNameSuggestionsCard: View {
     let suggestions: [SpeakerNameSuggestion]
+    let speakerNames: [String: String]
     /// The transcript's language, for "Speaker A" / "דובר א׳".
     let language: String
     let onAccept: (SpeakerNameSuggestion) -> Void
@@ -229,7 +230,7 @@ struct SpeakerNameSuggestionsCard: View {
     private func row(_ suggestion: SpeakerNameSuggestion) -> some View {
         HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 1) {
-                Text("Is \(suggestion.speaker.friendlySpeakerLabel(language: language)) \(suggestion.name)?")
+                Text("Is \(suggestion.speaker.unnamedSpeakerLabel(names: speakerNames, language: language)) \(suggestion.name)?")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(Theme.ink)
                 Text(reason(for: suggestion))
@@ -380,7 +381,7 @@ struct SegmentRow: View {
 
     private func picker(for raw: String) -> some View {
         SpeakerNamePicker(
-            defaultLabel: raw.friendlySpeakerLabel(language: language),
+            defaultLabel: raw.unnamedSpeakerLabel(names: speakerNames, language: language),
             currentName: speakerNames[raw],
             onAssign: { onAssignName(raw, $0) },
             onSplit: onSplit,

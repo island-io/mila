@@ -62,6 +62,22 @@ final class TranscriptExporterTests: XCTestCase {
         XCTAssertEqual(rec.shownSpeakerNames, ["SPEAKER_00": "Daniel", "SPEAKER_01": label])
     }
 
+    /// Two people under one label were joined in one paragraph.
+    func test_a_label_the_user_gave_to_somebody_else_is_not_used_again() {
+        var rec = makeRecording(segments: [
+            .init(start: 0.0, end: 1.0, text: "Hi", speaker: "SPEAKER_00"),
+            .init(start: 1.0, end: 2.0, text: "Hello", speaker: "SPEAKER_01"),
+            .init(start: 2.0, end: 3.0, text: "Hey", speaker: "SPEAKER_02")
+        ])
+        rec.speakerNames = ["SPEAKER_00": "speaker b "]
+        XCTAssertEqual(rec.shownSpeakerNames, ["SPEAKER_00": "speaker b", "SPEAKER_01": "Speaker 2", "SPEAKER_02": "Speaker C"])
+        XCTAssertEqual("SPEAKER_01".displaySpeakerName(names: rec.speakerNames, language: "en"), "Speaker 2", "the page")
+        XCTAssertEqual("SPEAKER_01".displaySpeakerName(names: ["SPEAKER_00": "דובר ב׳"], language: "he"), "דובר 2")
+        XCTAssertEqual("SPEAKER_01".displaySpeakerName(names: ["SPEAKER_00": "Speaker B", "SPEAKER_02": "Speaker 2"], language: "en"), "Speaker 102")
+        // Its own name takes nothing from it.
+        XCTAssertEqual("SPEAKER_01".unnamedSpeakerLabel(names: ["SPEAKER_01": "Speaker B"], language: "en"), "Speaker B")
+    }
+
     func test_srt_body_uses_commas_for_decimal_separator() {
         let rec = makeRecording(segments: [
             .init(start: 1.5, end: 2.5, text: "Hi")

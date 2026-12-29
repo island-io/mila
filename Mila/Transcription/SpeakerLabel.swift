@@ -23,13 +23,34 @@ extension String {
            !name.isEmpty {
             return name
         }
-        return friendlySpeakerLabel(language: language)
+        return unnamedSpeakerLabel(names: names, language: language)
+    }
+
+    /// The label this speaker has without a name. When the user called another
+    /// speaker that, it is "Speaker 2" instead of "Speaker B": under one label
+    /// the words of two people would be joined. Only `names` decides, so the
+    /// page and a copy of it always say the same.
+    func unnamedSpeakerLabel(names: [String: String], language: String) -> String {
+        let label = friendlySpeakerLabel(language: language)
+        guard let index = speakerIndex else { return label }
+        let taken = names.filter { $0.key != self }
+            .map { $0.value.trimmingCharacters(in: .whitespacesAndNewlines) }
+        func isFree(_ label: String) -> Bool {
+            !taken.contains { $0.caseInsensitiveCompare(label) == .orderedSame }
+        }
+        if isFree(label) { return label }
+        let word = language == "he" ? "דובר" : "Speaker"
+        // Hundreds, so two speakers never end up with the same number.
+        return (0...taken.count).lazy.map { "\(word) \(index + 1 + $0 * 100)" }.first(where: isFree) ?? label
+    }
+
+    private var speakerIndex: Int? {
+        guard hasPrefix("SPEAKER_"), let index = Int(dropFirst("SPEAKER_".count)), index >= 0 else { return nil }
+        return index
     }
 
     func friendlySpeakerLabel(language: String) -> String {
-        guard self.hasPrefix("SPEAKER_") else { return self }
-        let suffix = self.dropFirst("SPEAKER_".count)
-        guard let n = Int(suffix), n >= 0 else { return self }
+        guard let n = speakerIndex else { return self }
         switch language {
         case "he":
             return "דובר \(hebrewOrdinal(n))"
@@ -69,8 +90,7 @@ extension Sequence<TranscriptSegment> {
     /// A name for every speaker in these lines, "Speaker C" where nobody gave
     /// one, for text that leaves Mila: it says what the page says.
     func shownSpeakerNames(_ names: [String: String], language: String) -> [String: String] {
-        reduce(into: names) { shown, segment in
-            guard let speaker = segment.speaker else { return }
+        Set(compactMap(\.speaker)).reduce(into: names) { shown, speaker in
             shown[speaker] = speaker.displaySpeakerName(names: names, language: language)
         }
     }

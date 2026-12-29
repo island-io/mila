@@ -66,7 +66,7 @@ struct RecordingShareConfirmationView: View {
 
     private var speakers: String {
         recording.speakerDisplayNames
-            .map { $0.displaySpeakerName(names: [:], language: recording.language) }
+            .map { $0.displaySpeakerName(names: recording.speakerNames, language: recording.language) }
             .joined(separator: ", ")
     }
 

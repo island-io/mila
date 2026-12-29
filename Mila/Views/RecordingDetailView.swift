@@ -250,6 +250,7 @@ struct RecordingDetailView: View {
     private var nameSuggestions: some View {
         SpeakerNameSuggestionsCard(
             suggestions: recording.actionableSpeakerNameSuggestions,
+            speakerNames: recording.speakerNames,
             language: recording.transcriptLanguage,
             onAccept: { suggestion in
                 // The normal rename path: directory first (canonical

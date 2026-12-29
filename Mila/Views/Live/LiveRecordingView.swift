@@ -300,7 +300,7 @@ private struct LiveLine: View {
                 .popover(isPresented: $isNaming,
                          attachmentAnchor: .point(isRTL ? .topTrailing : .topLeading), arrowEdge: .bottom) {
                     if let raw = segment.speaker {
-                        SpeakerNamePicker(defaultLabel: raw.friendlySpeakerLabel(language: language),
+                        SpeakerNamePicker(defaultLabel: raw.unnamedSpeakerLabel(names: speakerNames, language: language),
                                           currentName: speakerNames[raw],
                                           onAssign: { onAssignName(raw, $0) })
                     }
