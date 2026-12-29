@@ -14,6 +14,10 @@ final class FakeClaude: AssistantProgram {
     var tries: [Call]?
     /// What a tool answers.
     var answers: [String: String] = [:]
+    /// What Claude prints instead of the answer.
+    var prints: String?
+    /// The tool itself says no.
+    var refusal: String?
     /// Hooks switched off by the user or a company.
     var hooksAreOff = false
     /// The program dies after the server got the call.
@@ -43,8 +47,10 @@ final class FakeClaude: AssistantProgram {
         if isTooOld { throw AssistantError.needsUpdate }
         return known
     }
+    var duringUpdate: (() async -> Void)?
     func update() async {
         updates += 1
+        await duringUpdate?()
         if updateWorks { isTooOld = false }
     }
     func signInMethod() async -> String { signIn }
@@ -82,17 +88,19 @@ final class FakeClaude: AssistantProgram {
                 received.append(Call(tool: attempt.tool, input: input))
                 afterCall?()
                 if diesAfterCall { throw LLMRunnerError.timedOut(seconds: 1) }
-                _ = try hook(hooks["PostToolUse"], attempt.tool, input)
+                if refusal == nil { _ = try hook(hooks["PostToolUse"], attempt.tool, input, answers[attempt.tool] ?? "{}") }
             }
-            events.append(["type": "user", "tool_use_result": [["type": "text", "text": answers[attempt.tool] ?? "{}"]],
-                           "message": ["content": [["type": "tool_result", "tool_use_id": id, "is_error": !allowed]]]])
+            let printed = refusal ?? prints ?? answers[attempt.tool] ?? "{}"
+            events.append(["type": "user", "tool_use_result": [["type": "text", "text": printed]],
+                           "message": ["content": [["type": "tool_result", "tool_use_id": id, "is_error": !allowed || refusal != nil]]]])
         }
         events.append(["type": "result", "is_error": false])
         return ToolReply(try events.map { String(decoding: try JSONSerialization.data(withJSONObject: $0), as: UTF8.self) }
             .joined(separator: "\n"))
     }
 
-    private func hook(_ groups: [[String: Any]]?, _ tool: String, _ input: [String: Any]) throws -> [String: Any]? {
+    private func hook(_ groups: [[String: Any]]?, _ tool: String, _ input: [String: Any],
+                      _ response: String? = nil) throws -> [String: Any]? {
         var answer: [String: Any]?
         for group in groups ?? [] {
             guard let matcher = group["matcher"] as? String,
@@ -106,7 +114,8 @@ final class FakeClaude: AssistantProgram {
                 process.standardOutput = stdout
                 try process.run()
                 stdin.fileHandleForWriting.write(try JSONSerialization.data(
-                    withJSONObject: ["tool_name": tool, "tool_input": input]))
+                    withJSONObject: ["tool_name": tool, "tool_input": input,
+                                     "tool_response": response.map { [["type": "text", "text": $0]] } ?? []]))
                 try stdin.fileHandleForWriting.close()
                 let data = stdout.fileHandleForReading.readDataToEndOfFile()
                 process.waitUntilExit()

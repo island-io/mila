@@ -225,6 +225,7 @@ final class ToolGateTests: XCTestCase {
     func test_a_run_with_tools_waits_for_its_server() throws {
         let launch = try ToolAccess.gate(gate()).launch(tool: .claude, prompt: "P", model: nil, session: .none, extraArgs: [])
         XCTAssertEqual(launch.environment["MCP_CONNECTION_NONBLOCKING"], "0")
+        XCTAssertEqual(launch.environment["MAX_MCP_OUTPUT_TOKENS"], "1000000", "a busy week must fit")
     }
 
     func test_listing_the_servers_cannot_use_them() throws {

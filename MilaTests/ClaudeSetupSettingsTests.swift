@@ -97,6 +97,24 @@ final class ClaudeSetupSettingsTests: XCTestCase {
         XCTAssertTrue(settings.isInstalled)
     }
 
+    func test_an_update_never_interrupts_a_sign_in() async throws {
+        try installFakeBinary()
+        let binary = ClaudeManagedInstall.binaryURL(appSupportRoot: root)
+        try Data("#!/bin/sh\nexec sleep 20\n".utf8).write(to: binary)
+        let settings = ClaudeSetupSettings(defaults: defaults, tokenStore: InMemoryTokenStore(),
+                                           installer: ClaudeBinaryInstaller(downloader: NoInternet(), appSupportRoot: root),
+                                           appSupportRoot: root, systemCLILookup: { nil })
+        settings.startSignIn()
+        defer { settings.cancelSignIn() }
+        let before = settings.state
+        do {
+            try await settings.update { _ in }
+            XCTFail("the user is signing in")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("signing in"), error.localizedDescription) }
+        XCTAssertNotNil(settings.session)
+        XCTAssertEqual(settings.state, before)
+    }
+
     // MARK: - Status
 
     func test_status_is_not_set_up_with_no_binary() {

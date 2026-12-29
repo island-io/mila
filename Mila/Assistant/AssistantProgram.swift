@@ -1,4 +1,7 @@
 import Foundation
+import os
+
+private let programLog = Logger(subsystem: "io.island.whisper.IslandWhisper", category: "Assistant")
 
 /// The AI program as Mila uses it for the calendar, Slack and Gmail.
 /// Tests put a fake in its place.
@@ -56,7 +59,16 @@ extension AssistantProgram {
         defer { try? FileManager.default.removeItem(at: gate.folder) }
         let reply = try await run(gate, prompt: "Call the tool \(tool) once with an empty input. Then reply with only the word DONE.")
         let results = reply.results.filter { $0.tool == tool }
-        if let good = results.first(where: { !$0.isError }) { return good.text }
+        let good = results.filter { !$0.isError }.map(\.text)
+        let receipts = ToolGate.receipts(in: gate.folder).filter { $0.tool == tool }.compactMap(\.answer)
+        // Only sizes: the text can name accounts and meetings.
+        programLog.notice("""
+            tool answer receipts=\(receipts.map(\.count), privacy: .public) \
+            printed=\(good.map(\.count), privacy: .public) refused=\(results.count - good.count, privacy: .public)
+            """)
+        // What Claude prints can be cut short, and how differs between
+        // versions. The receipt is written by the gate itself.
+        if let answer = receipts.first(where: { !$0.isEmpty }) ?? good.first { return answer }
         if let bad = results.first { throw AssistantError.refused(bad.text) }
         throw AssistantError.noAnswer
     }
@@ -172,7 +184,7 @@ final class ClaudeProgram: AssistantProgram {
     private func claude(_ arguments: [String], timeout: TimeInterval) async throws -> String {
         guard isSupported else { throw AssistantError.notSupported }
         let program = try findProgram()
-        let environment = LLMRunner.childEnvironment(for: program).merging(ToolGate.waitForServers) { $1 }
+        let environment = LLMRunner.childEnvironment(for: program).merging(ToolGate.environment) { $1 }
         let result = try await SubprocessRunner.run(executable: program, arguments: arguments,
                                                     environment: environment, timeout: timeout)
         guard !result.timedOut, result.exitCode == 0 else { throw AssistantError.noAnswer }

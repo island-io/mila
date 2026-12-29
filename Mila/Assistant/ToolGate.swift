@@ -30,9 +30,11 @@ struct ToolGate: Equatable, Sendable {
     /// The first version that was tested to obey all of the above.
     static let oldestClaude = "2.1.270"
 
-    /// Claude normally doesn't wait for a server that is slow to start, and
-    /// then acts as if it had no tools. This makes it wait, up to 15 seconds.
-    static let waitForServers = ["MCP_CONNECTION_NONBLOCKING": "0", "MCP_CONNECT_TIMEOUT_MS": "15000"]
+    /// - Claude normally doesn't wait for a server that is slow to start, and
+    ///   then acts as if it had no tools. This makes it wait, up to 15 seconds.
+    /// - It replaces a long answer, such as a busy week, with an error.
+    static let environment = ["MCP_CONNECTION_NONBLOCKING": "0", "MCP_CONNECT_TIMEOUT_MS": "15000",
+                              "MAX_MCP_OUTPUT_TOKENS": "1000000"]
 
     /// Goes ahead of anything the user allows in their own settings. Without
     /// a hook to say yes, asking means no.
@@ -103,7 +105,12 @@ struct ToolGate: Equatable, Sendable {
 
     // MARK: After the run
 
-    struct Receipt { let tool: String; let input: [String: Any] }
+    struct Receipt {
+        let tool: String
+        let input: [String: Any]
+        /// What the tool answered.
+        let answer: String?
+    }
 
     /// Ends the attempt for good and says whether a call was let through.
     /// From here on every call is refused, also one from a Claude that is
@@ -123,7 +130,7 @@ struct ToolGate: Equatable, Sendable {
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let tool = object["tool_name"] as? String,
                   let input = object["tool_input"] as? [String: Any] else { return nil }
-            return Receipt(tool: tool, input: input)
+            return Receipt(tool: tool, input: input, answer: ToolReply.text(object["tool_response"]))
         }
     }
 

@@ -139,6 +139,64 @@ final class ToolConnectionsTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(connections.state(.calendar).problem).contains("claude update"))
     }
 
+    /// Claude 2.1.358 prints an error in place of a long answer.
+    func test_reads_an_answer_that_claude_did_not_print() async {
+        let claude = FakeClaude()
+        claude.prints = "Error: result exceeds maximum allowed tokens. Output has been saved to a file."
+        let connections = make(claude)
+        await connect(.calendar, connections)
+        XCTAssertEqual(connections.state(.calendar), .connected("google-calendar"))
+        XCTAssertEqual(connections.connections[.calendar]?.account, "dana@example.com")
+    }
+
+    func test_shows_what_the_calendar_itself_complained_about() async throws {
+        let claude = FakeClaude()
+        claude.refusal = "Sign in to Google again"
+        let connections = make(claude)
+        await connect(.calendar, connections)
+        XCTAssertEqual(connections.state(.calendar).problem, "Google Calendar reported a problem: Sign in to Google again")
+    }
+
+    func test_an_outdated_connection_can_be_disconnected() async {
+        let claude = FakeClaude()
+        let connections = make(claude)
+        await connect(.slack, connections)
+        XCTAssertFalse(connections.canForget(.slack))
+        connections.report(AssistantError.needsUpdate, for: .slack)
+        XCTAssertTrue(connections.state(.slack).isOutdated)
+        XCTAssertTrue(connections.canForget(.slack))
+        connections.disconnect(.slack)
+        XCTAssertNil(connections.connections[.slack])
+        XCTAssertFalse(connections.canForget(.slack))
+    }
+
+    /// The first try is still updating when the user cancels it and connects
+    /// again. The second one must stay theirs to cancel.
+    func test_a_cancelled_try_does_not_disturb_the_next_one() async {
+        let claude = FakeClaude()
+        claude.isTooOld = true
+        let connections = make(claude)
+        await connect(.calendar, connections)
+        var first: CheckedContinuation<Void, Never>?, second: CheckedContinuation<Void, Never>?
+        claude.duringUpdate = { await withCheckedContinuation { first = $0 } }
+        connections.connect(.calendar)
+        await until { first != nil }
+        connections.cancelConnecting(.calendar)
+
+        claude.isTooOld = false
+        claude.beforeRun = { await withCheckedContinuation { second = $0 } }
+        connections.connect(.calendar)
+        await until { second != nil }
+        first?.resume()
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(connections.state(.calendar).isConnecting)
+        connections.cancelConnecting(.calendar)
+        second?.resume()
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(connections.state(.calendar), .notConnected)
+        XCTAssertNil(connections.connections[.calendar], "cancelled, so nothing may be saved")
+    }
+
     func test_shows_how_far_an_update_is() async {
         let claude = FakeClaude()
         let connections = make(claude)

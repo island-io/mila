@@ -275,6 +275,10 @@ final class ClaudeSetupSettings: ObservableObject {
     /// Reinstalls and waits for it. Joins one that is already running.
     /// `progress` gets the percentage, or nil before the download starts.
     func update(progress: @escaping (Int?) -> Void) async throws {
+        // The sign-in runs in the copy that would be replaced.
+        guard session == nil, state != .signingIn else {
+            throw UpdateFailed(errorDescription: "Finish signing in to Claude in Settings → AI, then try again.")
+        }
         let watching = $state.sink {
             if case .installing(let part) = $0 { progress(part >= 0 ? Int(part * 100) : nil) }
         }

@@ -76,6 +76,11 @@ final class ToolConnections: ObservableObject {
     func state(_ service: ToolService) -> State { states[service] ?? .notConnected }
     func isConnected(_ service: ToolService) -> Bool { state(service).isConnected }
 
+    /// It stopped working, but Mila still remembers it and would use it again.
+    func canForget(_ service: ToolService) -> Bool {
+        state(service).problem != nil && connections[service] != nil
+    }
+
     // MARK: Connecting
 
     /// For one that is outdated, this updates Claude first.
@@ -229,6 +234,9 @@ final class ToolConnections: ObservableObject {
             return service == .slack
                 ? "Slack didn't connect. Your company may need to allow Claude in Slack first."
                 : "\(ai) can't reach \(service.title). Connect it in your Claude account, then try again."
+        case .refused(let why) where !why.isEmpty:
+            let short = why.count > 200 ? why.prefix(200) + "…" : why[...]
+            return "\(service.title) reported a problem: \(short)"
         case .refused, .unreadable: return "\(service.title) didn't answer the way Mila expected. Try again."
         case .noAnswer, nil:
             return service == .slack

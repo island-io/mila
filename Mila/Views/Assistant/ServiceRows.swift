@@ -66,7 +66,14 @@ struct ServiceRow<Connected: View>: View {
                         Button("Cancel") { connections.cancelConnecting(service) }.buttonStyle(.milaPlain)
                     }
                 case .notConnected, .broken, .outdated:
-                    ConnectButton(service: service, isPrimary: isPrimary)
+                    HStack(spacing: 14) {
+                        if connections.canForget(service) {
+                            Button("Disconnect") { connections.disconnect(service) }
+                                .buttonStyle(.milaPlain)
+                                .accessibilityLabel(Text("Disconnect \(service.title)"))
+                        }
+                        ConnectButton(service: service, isPrimary: isPrimary)
+                    }
                 }
             }
             if let problem = state.problem { SettingsWarning(problem) }

@@ -44,8 +44,9 @@ struct ToolReply {
         }
     }
 
-    private static func text(_ value: Any?) -> String? {
+    static func text(_ value: Any?) -> String? {
         if let text = value as? String { return text }
+        if let whole = value as? [String: Any] { return text(whole["content"]) }
         guard let blocks = value as? [[String: Any]] else { return nil }
         return blocks.compactMap { $0["text"] as? String }.joined(separator: "\n")
     }

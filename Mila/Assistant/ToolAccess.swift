@@ -32,7 +32,7 @@ enum ToolAccess: Equatable {
         case .gate(let gate):
             guard tool == .claude else { throw ToolGate.Failure.notSupported }
             let added = try gate.arguments()
-            return Launch(arguments: base + added, addedCount: added.count, environment: ToolGate.waitForServers)
+            return Launch(arguments: base + added, addedCount: added.count, environment: ToolGate.environment)
         case .none:
             var start = base
             var added = Self.withoutToolFlags(extraArgs)
