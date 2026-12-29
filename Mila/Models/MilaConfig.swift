@@ -34,8 +34,9 @@ struct MilaConfig: Codable, Equatable {
     var version: Int
 
     var remoteTranscription: RemoteTranscription?
-    /// ISO-style language code for new recordings: `"he"`, `"en"`, `"fr"`, ….
-    /// One Mila doesn't know — or the retired `"auto"` — is read as Hebrew.
+    /// The language for new recordings, as a code or an English name: `"he"`,
+    /// `"fr"`, `"French"`. One Mila doesn't know, such as the retired
+    /// `"auto"`, changes nothing.
     var recordingLanguage: String?
     var liveAI: LiveAI?
     var diarization: Toggle?

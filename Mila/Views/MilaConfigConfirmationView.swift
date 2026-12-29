@@ -18,8 +18,16 @@ struct MilaConfigConfirmationView: View {
             if hasChanges {
                 DialogFacts(rows: pending.changes.map { ($0.label, $0.value) })
                 SettingsNote("Everything else stays as it is.")
-            } else if pending.managedSkipped.isEmpty {
+            } else if pending.managedSkipped.isEmpty, pending.problem == nil {
                 SettingsNote("Your settings already match this file.")
+            }
+            if let problem = pending.problem {
+                // Verbatim: part of it comes from the file.
+                Text(verbatim: problem)
+                    .font(Theme.small)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("milaconfig.problem")
             }
             // Settings a configuration profile locks outrank a `.milaconfig`;
             // say which of the file's values won't be applied (issue #360).

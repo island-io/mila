@@ -74,7 +74,8 @@ Notes on individual keys:
 - `englishModel`: for servers whose main model is Hebrew-only (an ivrit.ai
   finetune, for example). An empty string means `model` handles every language.
 - `recordingLanguage`: the code of a language Whisper knows (`he`, `en`, `fr`,
-  `ar`, …), or a regional form of one (`en-US`, `he_IL`). It is in the menus even
+  `ar`, …), a regional form of one (`en-US`, `he_IL`), or its English name
+  (`French`). It is in the menus even
   if the user never added it. A Mila from before other languages were supported
   applies only `he` and `en`. **Any other value is not applied** (and is logged):
   rather than guessing a language, the setting stays locked at whatever each

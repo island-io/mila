@@ -240,6 +240,46 @@ final class MilaConfigImporterTests: XCTestCase {
         XCTAssertTrue(h.importer.plannedChanges(for: config).isEmpty)
     }
 
+    /// "english" used to turn the language into Hebrew.
+    func test_a_language_can_be_a_code_or_its_english_name() {
+        for (text, code) in [("english", "en"), ("English", "en"), (" French ", "fr"), ("de-DE", "de")] {
+            let h = makeHarness()
+            defer { KeychainHelper.delete(key: h.keychainKey) }
+            let config = MilaConfig(version: 1, recordingLanguage: text)
+            XCTAssertEqual(h.importer.plannedChanges(for: config).count, 1, text)
+            XCTAssertNil(h.importer.problem(in: config), text)
+            h.importer.apply(config)
+            XCTAssertEqual(h.language.current.rawValue, code, text)
+        }
+    }
+
+    func test_an_unknown_language_changes_nothing_and_says_so() {
+        let h = makeHarness()
+        defer { KeychainHelper.delete(key: h.keychainKey) }
+        h.language.current = .english
+        for text in ["englsh", "auto", ""] {
+            let config = MilaConfig(version: 1, recordingLanguage: text)
+            XCTAssertTrue(h.importer.plannedChanges(for: config).isEmpty, text)
+            XCTAssertEqual(h.importer.problem(in: config),
+                           "“\(text)” isn't a language Mila knows, so your language stays as it is.")
+            h.importer.apply(config)
+            XCTAssertEqual(h.language.current, .english, text)
+        }
+    }
+
+    /// The sheet said "Your settings already match this file."
+    func test_a_file_with_only_unknown_settings_says_so() throws {
+        let h = makeHarness()
+        defer { KeychainHelper.delete(key: h.keychainKey) }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mila-test-\(UUID().uuidString).milaconfig")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try #"{"version": 1, "launchAtLogin": true}"#.write(to: url, atomically: true, encoding: .utf8)
+        h.importer.handleOpen(url)
+        XCTAssertEqual(h.importer.pending?.problem, "Mila doesn't know any of the settings in this file.")
+        XCTAssertNil(h.importer.problem(in: MilaConfig(version: 1, diarization: .init(enabled: false))))
+    }
+
     func test_handleOpen_stagesPending_thenConfirmApplies() throws {
         let h = makeHarness()
         defer { KeychainHelper.delete(key: h.keychainKey) }

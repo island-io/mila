@@ -38,6 +38,8 @@ final class MilaConfigImporter: ObservableObject {
         /// locks — listed in the sheet as "managed by your organization" and
         /// left alone by `apply`. Managed settings outrank a `.milaconfig`.
         var managedSkipped: [String] = []
+        /// What the file asks for that Mila can't do, if anything.
+        var problem: String?
         /// The file name it came from, shown in the sheet.
         let sourceName: String
     }
@@ -91,6 +93,7 @@ final class MilaConfigImporter: ObservableObject {
             pending = PendingImport(config: config,
                                     changes: plannedChanges(for: config),
                                     managedSkipped: managedSkipped(for: config),
+                                    problem: problem(in: config),
                                     sourceName: url.lastPathComponent)
             // The FILENAME is user-chosen — a `.milaconfig` handed round a
             // team is commonly named for the org or the server it configures
@@ -164,11 +167,8 @@ final class MilaConfigImporter: ObservableObject {
                 out.append(.init(label: ManagedField.apiKey.label, value: Self.mask(apiKey)))
             }
         }
-        if let langCode = config.recordingLanguage {
-            let target = RecordingLanguage.fromCode(langCode)
-            if target != language.current {
-                out.append(.init(label: ManagedField.recordingLanguage.label, value: target.displayName))
-            }
+        if let target = config.recordingLanguage.flatMap(RecordingLanguage.named), target != language.current {
+            out.append(.init(label: ManagedField.recordingLanguage.label, value: target.displayName))
         }
         if let live = config.liveAI {
             // `enabled` isn't listed: only a configuration profile's counts now
@@ -184,6 +184,15 @@ final class MilaConfigImporter: ObservableObject {
             out.append(.init(label: ManagedField.meetingDetectionEnabled.label, value: enabled ? "On" : "Off"))
         }
         return out
+    }
+
+    /// Why something in the file changes nothing, for the sheet.
+    func problem(in config: MilaConfig) -> String? {
+        guard ManagedField.allCases.contains(where: { $0.isPresent(in: config) }) else {
+            return "Mila doesn't know any of the settings in this file."
+        }
+        guard let text = unmanagedFields(of: config).recordingLanguage, RecordingLanguage.named(text) == nil else { return nil }
+        return "“\(text.prefix(40))” isn't a language Mila knows, so your language stays as it is."
     }
 
     // MARK: - Managed settings (configuration profile)
@@ -232,9 +241,7 @@ final class MilaConfigImporter: ObservableObject {
             if let apiKey = r.apiKey { remote.apiKey = apiKey }
             if let enabled = r.enabled { remote.backend = enabled ? .remote : .local }
         }
-        if let langCode = config.recordingLanguage {
-            language.current = RecordingLanguage.fromCode(langCode)
-        }
+        if let target = config.recordingLanguage.flatMap(RecordingLanguage.named) { language.current = target }
         if let live = config.liveAI {
             if let enabled = live.enabled { liveAI.enabled = enabled }
             if let model = live.model { llm.modelName = model }

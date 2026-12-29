@@ -100,6 +100,12 @@ struct RecordingLanguage: RawRepresentable, Hashable, Identifiable {
         return RecordingLanguage(rawValue: aliases[base] ?? base)
     }
 
+    /// For what a person wrote in a file: a code or the English name.
+    static func named(_ text: String) -> RecordingLanguage? {
+        let name = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return known(name) ?? all.first { $0.displayName.caseInsensitiveCompare(name) == .orderedSame }
+    }
+
     /// `known`, with Hebrew for everything else: recordings from before there
     /// was a choice were always Hebrew, and so is the retired `"auto"`.
     static func fromCode(_ code: String) -> RecordingLanguage { known(code) ?? .hebrew }

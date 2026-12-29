@@ -358,13 +358,13 @@ extension ManagedSettings {
         return true
     }
 
-    /// A language code an administrator may lock: one Mila can transcribe, or a
-    /// regional form (`en-US`, `he_IL`). Stricter than `RecordingLanguage.fromCode`, which
+    /// A language an administrator may lock: the code or English name of one
+    /// Mila can transcribe, or a regional form (`en-US`, `he_IL`). Stricter than `RecordingLanguage.fromCode`, which
     /// reads anything unknown as Hebrew — right for legacy recordings, wrong for
     /// a lock, where a typo would silently pin every user to Hebrew. Unknown
     /// values are dropped (and logged) instead.
     static func strictLanguage(_ code: String) -> RecordingLanguage? {
-        RecordingLanguage.known(code)
+        RecordingLanguage.named(code)
     }
 
     /// Read the system's managed preferences once, at launch, and log which

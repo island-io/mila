@@ -197,6 +197,7 @@ final class ManagedSettingsParsingTests: XCTestCase {
         XCTAssertEqual(ManagedSettings.strictLanguage("he_IL"), .hebrew)
         XCTAssertEqual(ManagedSettings.strictLanguage("iw"), .hebrew)
         XCTAssertEqual(ManagedSettings.strictLanguage("fr-CA")?.rawValue, "fr")
+        XCTAssertEqual(ManagedSettings.strictLanguage("French")?.rawValue, "fr", "like a .milaconfig")
         XCTAssertNil(ManagedSettings.strictLanguage("auto"))
         XCTAssertNil(ManagedSettings.strictLanguage("enochian"))
         XCTAssertNil(ManagedSettings.strictLanguage("eng"))
