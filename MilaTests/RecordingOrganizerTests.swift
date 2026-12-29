@@ -105,7 +105,7 @@ final class RecordingOrganizerTests: XCTestCase {
         XCTAssertNil(row(id).pendingOrganizing)
         XCTAssertEqual(calls.map(\.summary), ["We planned the launch."])
         XCTAssertEqual(calls.map(\.transcript), [""], "the summary is enough")
-        XCTAssertEqual(calls.map(\.model), ["claude-sonnet-5-6"])
+        XCTAssertEqual(calls.map(\.model), ["claude-haiku-5-5"])
         XCTAssertEqual(settled, [id])
         XCTAssertTrue(toasts.toasts.isEmpty, "a name needs no message")
     }

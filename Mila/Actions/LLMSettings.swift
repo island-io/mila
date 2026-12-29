@@ -416,8 +416,10 @@ final class LLMSettings: ObservableObject {
 
     // MARK: - Model
 
-    /// What a call is for. `sorting` is many old recordings at once: easy work
-    /// that adds up, so Claude does it with its cheapest model.
+    /// What a call is for. `short` is a name, a folder or who is speaking:
+    /// easy work, so Claude does it with its cheapest model unless the user
+    /// picked one. `sorting` is many old recordings at once, which adds up, so
+    /// there Claude always does.
     enum Job { case summary, short, sorting }
 
     /// Set by the app. Without it Claude is simply asked for its default.
@@ -436,12 +438,12 @@ final class LLMSettings: ObservableObject {
         if tool == .openaiCompatible { return [openAIModelName.isEmpty ? nil : openAIModelName] }
         if liveAI.isManaged(.liveAIModel) { return [liveAI.model.isEmpty ? nil : liveAI.model] }
         if extraArgsNameModel { return [nil] }
-        if job == .sorting, tool == .claude {
-            return claudeModels?.usesShortNames == true
-                ? ["haiku", "sonnet"] : [AIModels.haiku, "haiku", AIModels.sonnet]
-        }
+        let haiku: [String?] = claudeModels?.usesShortNames == true
+            ? ["haiku", "sonnet"] : [AIModels.haiku, "haiku", AIModels.sonnet]
+        if job == .sorting, tool == .claude { return haiku }
         if !modelName.isEmpty { return [modelName] }
         switch tool {
+        case .claude where job == .short: return haiku
         case .claude: return claudeModels?.usesShortNames == true ? ["sonnet"] : [AIModels.sonnet, "sonnet"]
         // Free plans have only "auto".
         case .cursor: return [AIModels.builtIn(.cursor)[0].id, "auto"]

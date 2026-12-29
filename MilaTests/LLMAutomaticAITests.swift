@@ -180,7 +180,7 @@ final class LLMAutomaticAITests: XCTestCase {
         func models() -> [String?] { [LLMSettings.Job.summary, .short, .sorting].map { llm.model(for: $0, liveAI: live) } }
 
         llm.tool = .claude
-        XCTAssertEqual(models(), ["claude-sonnet-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"])
+        XCTAssertEqual(models(), ["claude-sonnet-5-6", "claude-haiku-5-5", "claude-haiku-5-5"])
         // Live AI's default is a Claude model, which other tools don't know.
         for (tool, model) in [(LLMTool.cursor, "claude-sonnet-5-6-medium"), (.gemini, "flash"), (.agy, nil)] {
             llm.tool = tool
