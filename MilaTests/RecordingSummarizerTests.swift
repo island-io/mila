@@ -2604,6 +2604,23 @@ final class RecordingSummarizerTests: XCTestCase {
         }
     }
 
+    /// "Couldn't write the summary. Try again" stayed above a good summary.
+    func test_taking_the_choice_back_ends_the_message_about_the_failed_try() async throws {
+        llm.tool = .claude
+        liveAI.outputLanguage = .english
+        useStubRunner { _, _, _, _, _, _, _, _, _, _, _ in throw LLMRunnerError.emptyOutput }
+        let rec = try addRecording(named: "Back", text: "we discussed the roadmap")
+        var summarized = rec
+        summarized.summary = "The team agreed to ship the new plan next week, and Dana will prepare the slides."
+        store.update(summarized)
+
+        summarizer.setSummaryLanguage(RecordingLanguage(rawValue: "fr"), for: rec.id)
+        await summarizer.awaitInFlight(rec.id)
+        XCTAssertNotNil(summarizer.failures[rec.id])
+        summarizer.setSummaryLanguage(nil, for: rec.id)
+        XCTAssertNil(summarizer.failures[rec.id])
+    }
+
     /// Re-picking the entry that is already ✓'d — Default while no override
     /// is set, or the language already in force — must neither write the row
     /// nor start an LLM call. The menu's job is to CHANGE the language;

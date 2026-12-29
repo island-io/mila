@@ -547,6 +547,10 @@ final class AfterMeetingRunnerTests: XCTestCase {
         XCTAssertEqual(plan, ["? You get a Slack message with the summary and action items. "
                               + "Slack didn't work last time, but Mila tries again after each meeting.",
                               "You get the summary and action items by email."])
+        let whileBroken = plan
+        connections.connect(.slack)
+        XCTAssertEqual(plan, whileBroken, "it isn't back until the user has signed in")
+        connections.cancelConnecting(.slack)
 
         settings.slackOn = false
         settings.gmailOn = false

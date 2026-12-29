@@ -216,7 +216,7 @@ struct AfterMeetingPlan: View {
         // One failed try doesn't stop the next: `AfterMeetingRunner` uses every
         // connection Mila remembers.
         func sent(_ text: String, with service: ToolService) -> Line {
-            guard connections.canForget(service) else { return Line(text: text) }
+            guard !connections.isConnected(service) else { return Line(text: text) }
             return Line(text: "\(text) \(service.title) didn't work last time, but Mila tries again after each meeting.", chance: .maybe)
         }
         var lines: [Line] = []
@@ -238,7 +238,7 @@ struct AfterMeetingPlan: View {
             } else if settings.ownAddress(connections, calendar) == nil {
                 lines.append(Line(text: "You don't get an email until Mila has your address.", chance: .none))
             } else {
-                lines.append(sent(kinds.contains(.slack) && !connections.canForget(.slack)
+                lines.append(sent(kinds.contains(.slack) && connections.isConnected(.slack)
                     ? "You get the same summary by email." : "You get the summary and action items by email.", with: .gmail))
             }
         }

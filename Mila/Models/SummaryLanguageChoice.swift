@@ -31,12 +31,13 @@ enum SummaryLanguageChoice: Equatable {
     }
 
     /// The languages macOS can tell apart. Text in any other is taken for a
-    /// similar one, and with confidence: Afrikaans for Dutch, Serbian for Kazakh.
+    /// similar one, and with confidence: Afrikaans for Dutch, Serbian for Kazakh,
+    /// Persian for Arabic.
     private static let recognized = Set([
         NLLanguage.amharic, .arabic, .armenian, .bengali, .bulgarian, .burmese, .catalan, .croatian, .czech,
         .danish, .dutch, .english, .finnish, .french, .georgian, .german, .greek, .gujarati, .hebrew, .hindi,
         .hungarian, .icelandic, .indonesian, .italian, .japanese, .kannada, .kazakh, .khmer, .korean, .lao,
-        .malay, .malayalam, .marathi, .mongolian, .norwegian, .persian, .polish, .portuguese, .punjabi,
+        .malayalam, .marathi, .norwegian, .polish, .portuguese, .punjabi,
         .romanian, .russian, .simplifiedChinese, .sinhalese, .slovak, .spanish, .swedish, .tamil, .telugu,
         .thai, .tibetan, .traditionalChinese, .turkish, .ukrainian, .urdu, .vietnamese,
     ].compactMap { RecordingLanguage.known($0.rawValue) })
@@ -48,11 +49,12 @@ enum SummaryLanguageChoice: Equatable {
         // By its letters: a Hebrew summary is full of English product names.
         // Yiddish has the same letters.
         if text.isPredominantlyHebrew { return ["he", "yi"].contains(expected.rawValue) ? nil : .hebrew }
-        guard recognized.contains(expected) else { return nil }
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(text)
         let guesses = recognizer.languageHypotheses(withMaximum: 5)
         guard let best = guesses.max(by: { $0.value < $1.value }), best.value > 0.8,
+              // None of the languages it doesn't know is ever taken for English.
+              recognized.contains(expected) || best.key == .english,
               let language = RecordingLanguage.known(best.key.rawValue), language != expected,
               !guesses.contains(where: { RecordingLanguage.known($0.key.rawValue) == expected && $0.value > 0.05 })
         else { return nil }

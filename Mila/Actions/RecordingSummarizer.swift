@@ -528,6 +528,8 @@ final class RecordingSummarizer: ObservableObject {
             return
         }
         guard isWriting || !isTicked else {
+            // The try that failed is taken back with the choice.
+            failures[recordingID] = nil
             summarizerLog.log("summary language \(self.shortID(recordingID), privacy: .public): the summary is already in it, not regenerating")
             return
         }

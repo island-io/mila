@@ -40,6 +40,9 @@ final class SummaryLanguageChoiceTests: XCTestCase {
     /// macOS takes these for a similar language, and is sure of it.
     func test_a_language_macos_does_not_know_is_taken_at_its_word() {
         let summaries = [
+            "fa": "تیم تصمیم گرفت برنامه جدید را هفته آینده منتشر کند و دانا اسلایدها را برای آن آماده خواهد کرد.",
+            "mn": "Баг ирэх долоо хоногт шинэ төлөвлөгөөг эхлүүлэхээр шийдсэн бөгөөд Дана үүнд зориулж слайд бэлтгэнэ.",
+            "ms": "Pasukan itu bersetuju untuk melancarkan pelan baharu minggu depan, dan Dana akan menyediakan slaid untuknya.",
             "af": "Die span het besluit om die nuwe plan volgende week bekend te stel, en Dana sal die skyfies daarvoor voorberei.",
             "bs": "Tim je odlučio da sljedeće sedmice pokrene novi plan, a Dana će pripremiti prezentaciju za sastanak.",
             "sr": "Тим је одлучио да следеће недеље покрене нови план, а Дана ће припремити презентацију за састанак.",
@@ -49,5 +52,6 @@ final class SummaryLanguageChoiceTests: XCTestCase {
             XCTAssertEqual(shown(summary, asked: code), .language(RecordingLanguage(rawValue: code)!), code)
         }
         XCTAssertEqual(shown(hebrew, asked: "sr"), .language(.hebrew), "other letters are never a mistake")
+        XCTAssertEqual(shown(english, asked: "sr"), .standard, "and none of them is taken for English")
     }
 }
