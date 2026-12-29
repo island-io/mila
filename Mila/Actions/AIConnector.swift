@@ -161,14 +161,20 @@ final class AIConnector: ObservableObject {
         return .other(String(plainWords(of: firstLine, in: said).prefix(200)))
     }
 
-    /// A server's error often comes as JSON. Only its message is for people.
+    /// A server's error often comes as JSON. Only its message is for people,
+    /// and servers put it under different names. Without one, everything is
+    /// shown: a line that is hard to read still says more than none.
     private nonisolated static func plainWords(of line: String, in said: String) -> String {
-        guard let brace = line.firstIndex(of: "{") else { return line }
-        if let match = said.firstMatch(of: /"message"\s*:\s*("(?:\\.|[^"\\])+")/),
-           let message = try? JSONDecoder().decode(String.self, from: Data(match.1.utf8)) {
-            return message
+        guard line.contains("{") else { return line }
+        let texts = said.matches(of: /"(message|error|detail)"\s*:\s*("(?:\\.|[^"\\])+")/)
+        for name in ["message", "error", "detail"] {
+            if let match = texts.first(where: { $0.1 == name }),
+               let text = try? JSONDecoder().decode(String.self, from: Data(match.2.utf8)) {
+                return text
+            }
         }
-        return line[..<brace].trimmingCharacters(in: .whitespaces.union(.punctuationCharacters))
+        // JSON over several lines begins with one that says nothing.
+        return line.hasSuffix("{") ? said.split(whereSeparator: \.isWhitespace).joined(separator: " ") : line
     }
 }
 

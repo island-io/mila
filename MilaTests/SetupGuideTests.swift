@@ -484,7 +484,13 @@ final class SetupGuideTests: XCTestCase {
         // A server's own error is JSON.
         for (said, shown) in [
             (#"API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal \"server\" error"}}"#, #"Internal "server" error"#),
-            (#"API Error: 500 {"type":"error","error":{"type":"api_er"#, "API Error: 500"),
+            (#"API Error: 500 {"type":"error","error":{"type":"api_er"#, #"API Error: 500 {"type":"error","error":{"type":"api_er"#),
+            // These said "gave no answer".
+            (#"{"error":"model 'x' not found"}"#, "model 'x' not found"),
+            (#"{"detail":"No such model"}"#, "No such model"),
+            (#"{"error":"bad_request","message":"No such model"}"#, "No such model"),
+            (#"{"code":12}"#, #"{"code":12}"#),
+            ("{\n  \"code\": 12\n}", #"{ "code": 12 }"#),
             ("Something broke", "Something broke")
         ] {
             XCTAssertEqual(AIConnector.problem(in: LLMTestResult(exitCode: 1, stdout: said)), .other(shown))
