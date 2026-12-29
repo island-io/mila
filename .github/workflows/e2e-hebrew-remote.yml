@@ -202,15 +202,22 @@ jobs:
             # A URL is not a working tunnel: verify it actually reaches speaches
             # before handing it to the client, or the client fails downstream
             # with something far more confusing than "tunnel didn't come up".
-            for i in $(seq 1 30); do
-              if curl -fsS "$url/health" >/dev/null 2>&1; then
+            #
+            # The name exists in DNS only a few seconds after cloudflared prints
+            # it, and "no such name" is remembered for 60 s (the zone's negative
+            # TTL). Asking at once and giving up after 60 s therefore failed on
+            # tunnels that were fine, so: wait first, and outlast that minute.
+            sleep 10
+            local why=""
+            for i in $(seq 1 50); do
+              if why=$(curl -fsS --max-time 10 "$url/health" 2>&1 >/dev/null); then
                 echo "  tunnel reaches speaches /health"
                 printf '%s' "$url" > tunnel.url
                 return 0
               fi
-              sleep 2
+              sleep 3
             done
-            echo "  $url never proxied to /health within 60s"
+            echo "  $url never proxied to /health within 160s: $why"
             return 1
           }
 
