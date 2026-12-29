@@ -54,13 +54,9 @@ struct SortFoldersRow: View {
     }
 
     private func detail(_ all: Int) -> String {
-        let done = sorter.progress.map { $0.done == 0 ? "" : " \($0.done) of \($0.total) done." } ?? ""
-        switch sorter.state {
-        case .running(0, let total): return "Looking at \(total) recording\(total == 1 ? "" : "s")"
-        case .running(let done, let total): return "\(done) of \(total) done. You can close this window."
-        case .waiting(let why): return why + done
-        case .failed(let why): return why + done
-        case .idle: break
+        if let status = sorter.status {
+            if case .running(1..., _) = sorter.state { return status + ". You can close this window." }
+            return status
         }
         if let outcome = sorter.outcome { return outcome.text + "." }
         if !llm.isConfigured { return "Your AI picks the folders. Connect one first." }

@@ -211,6 +211,31 @@ final class SetupGuideTests: XCTestCase {
         XCTAssertNil(sorter.offer)
     }
 
+    /// The page stays, with the bar and "Stop", until they continue.
+    func test_the_folder_step_shows_how_the_sorting_goes() async {
+        addRecordings(5)
+        llm.tool = .claude
+        let sorter = sorter()
+        let guide = guide(isNewUser: false, sorter: sorter)
+        for _ in 1...4 { guide.next() }
+        sorter.start(.unfiled)
+        XCTAssertTrue(sorter.isActive)
+        XCTAssertEqual(guide.step, .folders)
+        XCTAssertEqual(sorter.status, "Looking at 5 recordings")
+        guide.next()
+        XCTAssertEqual(guide.step, .ready)
+        guide.back()
+        XCTAssertEqual(guide.step, .folders, "to watch it again")
+        XCTAssertEqual(self.guide(isNewUser: false, sorter: self.sorter()).step, .folders, "and after a relaunch")
+        sorter.stop()
+        XCTAssertNil(sorter.progress)
+        XCTAssertNil(sorter.status)
+        XCTAssertEqual(guide.step, .folders, "it says how it ended")
+        guide.next()
+        guide.back()
+        XCTAssertEqual(guide.step, .afterMeetings)
+    }
+
     func test_a_question_that_is_gone_after_a_relaunch_is_skipped() {
         addRecordings(5)
         llm.tool = .claude

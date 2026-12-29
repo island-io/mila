@@ -12,7 +12,8 @@ final class SetupGuide: ObservableObject {
     /// The numbers are saved, so a new step gets a new one.
     enum Step: Int {
         case welcome = 0, ai, calendar, afterMeetings, ready
-        /// Only for someone who has recordings without a folder.
+        /// Only for someone who has recordings without a folder. Asks, and then
+        /// shows how the sorting goes.
         case folders = 5
     }
 
@@ -90,6 +91,7 @@ final class SetupGuide: ObservableObject {
         case .ai: show(.welcome)
         case .calendar: show(.ai)
         case .afterMeetings: show(.calendar)
+        case .ready where isUpgrade && sorter?.isActive == true: show(.folders)
         // The question about folders was answered.
         case .folders, .ready: show(canUseTools() ? .afterMeetings : .ai)
         case .welcome, nil: break
@@ -104,7 +106,7 @@ final class SetupGuide: ObservableObject {
         now.timeIntervalSince(shownAt) < NSEvent.doubleClickInterval
     }
 
-    private var asksAboutFolders: Bool { isUpgrade && sorter?.offer != nil }
+    private var asksAboutFolders: Bool { isUpgrade && (sorter?.offer != nil || sorter?.isActive == true) }
     private var afterTools: Step { asksAboutFolders ? .folders : .ready }
 
     /// "Use Mila without AI".

@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// One card on Home: what changed for someone who had the AI switched off, an
-/// offer to connect it, or one to sort old recordings. Never two at once.
+/// offer to connect it, or one to sort old recordings and how that goes. Never
+/// two at once.
 struct HomeSetupCard: View {
     @EnvironmentObject private var llm: LLMSettings
     @EnvironmentObject private var guide: SetupGuide
@@ -35,6 +36,11 @@ struct HomeSetupCard: View {
                     .buttonStyle(.milaNormal)
                     .accessibilityIdentifier("home.ai.connect")
             }
+        } else if !actions.isRecording, let progress = sorter.progress {
+            HomeCard(icon: .folder, title: "Sorting your recordings into folders", detail: sorter.status ?? "",
+                     progress: Double(progress.done) / Double(max(progress.total, 1))) {
+                StopSortingButton()
+            }
         } else if !actions.isRecording, let count = sorter.offer {
             HomeCard(icon: .folder, title: "Sort your recordings into folders?",
                      detail: "\(count) recordings have no folder. Your AI can pick one for each in the background. You can undo it.") {
@@ -59,6 +65,7 @@ struct HomeCard<Actions: View>: View {
     let icon: MilaIcon
     let title: String
     let detail: String
+    var progress: Double?
     var onHide: (() -> Void)?
     @ViewBuilder var actions: Actions
 
@@ -73,6 +80,9 @@ struct HomeCard<Actions: View>: View {
                     .font(Theme.text)
                     .foregroundStyle(Theme.muted)
                     .fixedSize(horizontal: false, vertical: true)
+                if let progress {
+                    ProgressView(value: progress).progressViewStyle(.linear).tint(Theme.accent).padding(.top, 4)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 4) {

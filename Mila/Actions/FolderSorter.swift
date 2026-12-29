@@ -163,6 +163,24 @@ final class FolderSorter: ObservableObject {
         return (job.total - job.left.count, job.total)
     }
 
+    /// How far it is, for the user. Nil when there is no sort.
+    var status: String? {
+        let done = progress.map { $0.done == 0 ? "" : " \($0.done) of \($0.total) done." } ?? ""
+        switch state {
+        case .running(0, let total): return "Looking at \(total) recording\(total == 1 ? "" : "s")"
+        case .running(let done, let total): return "\(done) of \(total) done"
+        case .waiting(let why), .failed(let why): return why + done
+        case .idle: return nil
+        }
+    }
+
+    /// The folders this sort has put recordings in, the fullest first.
+    var filled: [(folder: String, count: Int)] {
+        Dictionary(grouping: (job?.filed ?? [:]).values, by: { $0 })
+            .map { ($0.key, $0.value.count) }
+            .sorted { ($1.1, $0.0) < ($0.1, $1.0) }
+    }
+
     var canUndo: Bool { job?.isOver == true }
 
     func start(_ scope: Scope) {

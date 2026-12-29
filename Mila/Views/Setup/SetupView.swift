@@ -71,7 +71,10 @@ struct SetupView: View {
         case .calendar:
             return guide.isUpgrade && connections.isConnected(.calendar) ? "Your calendar is connected" : "Connect your calendar"
         case .afterMeetings: return "Where should the summary go?"
-        case .folders: return "Sort your recordings into folders?"
+        case .folders:
+            if sorter.offer != nil { return "Sort your recordings into folders?" }
+            if sorter.isActive { return "Sorting your recordings" }
+            return sorter.outcome == nil ? "Nothing was moved" : "Sorting is done"
         case .ready: return "You're ready"
         }
     }
@@ -93,7 +96,11 @@ struct SetupView: View {
         case .afterMeetings:
             return "Connect Slack, Gmail or both. It is sent by itself after every meeting, so you never wait for it."
         case .folders:
-            return "\(sorter.offer.map { "\($0) of your recordings have" } ?? "None of your recordings has") no folder. Your AI can read the name and a short part of each one, and pick a folder for it."
+            if let count = sorter.offer {
+                return "\(count) of your recordings have no folder. Your AI can read the name and a short part of each one, and pick a folder for it."
+            }
+            if sorter.isActive { return "You can watch it here, or continue. It goes on in the background." }
+            return "You can sort your recordings any time in Settings under General."
         case .ready:
             return llm.isConfigured
                 ? "Press Record, or join a meeting from Home. Mila names and files it when you save."
@@ -118,6 +125,8 @@ struct SetupView: View {
                 AfterMeetingRows(isInSettings: false)
                 AfterMeetingPlan()
             }
+        case .folders where sorter.offer == nil:
+            SortProgress()
         case .folders:
             VStack(alignment: .leading, spacing: 0) {
                 SettingsRow(icon: .folder, title: "Your folders stay as they are",
@@ -154,12 +163,9 @@ struct SetupView: View {
     @ViewBuilder
     private var sorting: some View {
         if let progress = sorter.progress {
-            let why: String? = switch sorter.state {
-            case .waiting(let why), .failed(let why): why
-            case .idle, .running: nil
+            SettingsRow(icon: .folder, title: "Sorting \(progress.total) recordings into folders", detail: sorter.status) {
+                StopSortingButton()
             }
-            SettingsRow(icon: .folder, title: "Sorting \(progress.total) recordings into folders",
-                        detail: why ?? "Mila tells you when it's done")
         } else if let outcome = sorter.outcome {
             SettingsRow(icon: .folder, title: outcome.text,
                         detail: sorter.canUndo ? "You can undo it in Settings under General" : nil)
@@ -229,7 +235,6 @@ struct SetupView: View {
                     Button("Sort \(count) recordings") {
                         guard !guide.isDoubleClick() else { return }
                         sorter.start(.unfiled)
-                        if sorter.isActive { guide.next() }
                     }
                     .buttonStyle(.milaPrimary)
                     .accessibilityIdentifier("setup.folders.sort")
