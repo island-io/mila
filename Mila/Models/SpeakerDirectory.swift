@@ -73,12 +73,13 @@ final class SpeakerDirectory: ObservableObject {
         if names.count != before { persist() }
     }
 
-    /// Names matching a type-to-filter query (case-insensitive contains).
+    /// Names matching a type-to-filter query (contains, whatever the case
+    /// and accents).
     /// An empty/whitespace query returns the full list.
     func matches(for query: String) -> [String] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return names }
-        return names.filter { $0.localizedCaseInsensitiveContains(trimmed) }
+        return names.filter { $0.contains(name: trimmed) }
     }
 
     private func load() {
@@ -108,4 +109,16 @@ final class SpeakerDirectory: ObservableObject {
             speakerDirLog.error("persist error: \(error.localizedDescription, privacy: .public)")
         }
     }
+}
+
+extension String {
+    /// Case, accents and extra spaces don't make another name.
+    private var foldedName: String {
+        split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    }
+
+    func isSameName(as other: String) -> Bool { foldedName == other.foldedName }
+
+    func contains(name: String) -> Bool { foldedName.contains(name.foldedName) }
 }

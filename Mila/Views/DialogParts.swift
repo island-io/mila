@@ -50,6 +50,8 @@ struct DialogFacts: View {
 /// A row in a small popover that picks something.
 struct PopoverRow<Label: View>: View {
     var isChosen = false
+    /// The row Return picks.
+    var isHighlighted = false
     let action: () -> Void
     @ViewBuilder var label: Label
 
@@ -66,7 +68,7 @@ struct PopoverRow<Label: View>: View {
             .lineLimit(1)
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
-            .background(hovering ? Theme.hover : .clear,
+            .background(hovering || isHighlighted ? Theme.hover : .clear,
                         in: RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
             .contentShape(Rectangle())
         }

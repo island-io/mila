@@ -61,6 +61,47 @@ final class SpeakerDirectoryTests: XCTestCase {
         XCTAssertEqual(dir.matches(for: "zzz"), [])
     }
 
+    // MARK: - The row Return picks
+
+    /// "Dan" became "Daniel", and Daniel's voice was learned from Dan.
+    func test_return_adds_the_typed_name_and_not_one_that_contains_it() {
+        let list = SpeakerNameRows(query: " Dan ", names: ["Dana", "Daniel", "Noa"])
+        XCTAssertEqual(list.rows, [.saved("Dana"), .saved("Daniel"), .add("Dan")])
+        XCTAssertEqual(list.first, .add("Dan"))
+    }
+
+    func test_return_picks_the_same_name_in_another_spelling() {
+        XCTAssertEqual(SpeakerNameRows(query: "daniel", names: ["Dana", "Daniel"]).first, .saved("Daniel"))
+        XCTAssertEqual(SpeakerNameRows(query: "Jose  luis", names: ["José Luis"]).first, .saved("José Luis"))
+        // The other spelling can still be added.
+        XCTAssertEqual(SpeakerNameRows(query: "Jose", names: ["José"]).rows, [.saved("José"), .add("Jose")])
+        XCTAssertEqual(SpeakerNameRows(query: "Jose", names: ["José", "Jose"]).first, .saved("Jose"))
+    }
+
+    func test_nothing_is_picked_before_typing() {
+        let list = SpeakerNameRows(query: " ", names: ["Dana", "Noa"])
+        XCTAssertEqual(list.rows, [.saved("Dana"), .saved("Noa")])
+        XCTAssertNil(list.first)
+    }
+
+    func test_arrow_keys_go_round() {
+        let rows = ["a", "b", "c"]
+        XCTAssertEqual([rows.row(from: nil, down: true), rows.row(from: "a", down: true), rows.row(from: "c", down: true)], ["a", "b", "a"])
+        XCTAssertEqual([rows.row(from: nil, down: false), rows.row(from: "a", down: false)], ["c", "c"])
+        XCTAssertNil([String]().row(from: nil, down: true))
+    }
+
+    /// The best match is first in the import's list, but only a name typed in
+    /// full means that voice.
+    func test_an_imported_voice_is_merged_only_into_the_name_that_was_typed() {
+        let candidates = ["Daniel", "Dan"].map {
+            SpeakerProfileImportPlan.Candidate(profile: VoiceProfile(id: UUID(), name: $0, embedding: [1, 0], sampleCount: 1, createdAt: Date(), lastSeenAt: Date()), similarity: 0.9, nameMatches: false)
+        }
+        XCTAssertEqual(voiceNamed("dan", in: candidates), candidates[1].id)
+        XCTAssertNil(voiceNamed("da", in: candidates))
+        XCTAssertNil(voiceNamed("", in: candidates))
+    }
+
     func test_names_persist_across_instances() {
         let first = SpeakerDirectory(directory: tempRoot)
         first.add("Daniel")

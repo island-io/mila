@@ -161,31 +161,47 @@ private struct SharedSpeakerImportRow: View {
 /// type-to-filter over every local profile (best voice match first, with
 /// its percentage), plus "add as new" and "skip". Mirrors
 /// `SpeakerNamePicker`, so the two pickers feel like one control.
+/// Which voice Return merges into: only one whose name was typed in full, or
+/// the one the arrow keys went to. The best match is first in the list, but a
+/// merge into the wrong voice can't be taken apart again.
+func voiceNamed(_ query: String, in candidates: [SpeakerProfileImportPlan.Candidate]) -> UUID? {
+    candidates.first { !query.isEmpty && $0.profile.name.isSameName(as: query) }?.id
+}
+
 private struct SharedSpeakerTargetPicker: View {
     @Binding var row: SpeakerProfileImportPlan.Row
 
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
+    /// Where the arrow keys went, until the text changes.
+    @State private var moved: UUID?
     @FocusState private var searchFocused: Bool
 
     private var filtered: [SpeakerProfileImportPlan.Candidate] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return row.candidates }
-        return row.candidates.filter { $0.profile.name.localizedCaseInsensitiveContains(trimmed) }
+        return row.candidates.filter { $0.profile.name.contains(name: trimmed) }
     }
 
     var body: some View {
+        let highlighted = moved ?? voiceNamed(query, in: filtered)
         VStack(alignment: .leading, spacing: 0) {
             TextField("Find a voice profile", text: $query)
                 .milaField(isFocused: searchFocused)
                 .focused($searchFocused)
-                .onSubmit(submitQuery)
+                .onSubmit { if let highlighted { choose(.merge(into: highlighted)) } }
+                .onChange(of: query) { moved = nil }
+                .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+                    moved = filtered.map(\.id).row(from: highlighted, down: press.key == .downArrow)
+                    return .handled
+                }
                 .padding(12)
                 .accessibilityIdentifier("share.import.voiceProfiles.search")
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(filtered) { candidate in
-                        PopoverRow(isChosen: row.target == .merge(into: candidate.id)) {
+                        PopoverRow(isChosen: row.target == .merge(into: candidate.id),
+                                   isHighlighted: candidate.id == highlighted) {
                             choose(.merge(into: candidate.id))
                         } label: {
                             Text(candidate.profile.name).truncationMode(.middle)
@@ -215,11 +231,6 @@ private struct SharedSpeakerTargetPicker: View {
         .foregroundStyle(Theme.ink)
         .frame(width: 320)
         .onAppear { searchFocused = true }
-    }
-
-    /// Enter picks the top filtered profile, if any.
-    private func submitQuery() {
-        if let top = filtered.first { choose(.merge(into: top.id)) }
     }
 
     private func choose(_ target: SpeakerProfileImportPlan.Target) {

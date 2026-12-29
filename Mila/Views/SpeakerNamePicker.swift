@@ -11,6 +11,45 @@ struct SpeakerChoice: Identifiable, Equatable {
     var id: String { rawID }
 }
 
+/// The rows under the name field. Return picks the highlighted one and never
+/// guesses: "Dan" is not "Daniel", and a wrong name also teaches Mila the
+/// wrong voice.
+struct SpeakerNameRows {
+    enum Row: Hashable {
+        case saved(String), add(String)
+
+        var name: String {
+            switch self { case .saved(let name), .add(let name): name }
+        }
+    }
+
+    let rows: [Row]
+    /// Highlighted until the arrow keys move it.
+    let first: Row?
+
+    init(query: String, names: [String]) {
+        let typed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty else {
+            (rows, first) = (names.map(Row.saved), nil)
+            return
+        }
+        let isSaved = names.contains { $0.caseInsensitiveCompare(typed) == .orderedSame }
+        let same = names.first { $0.caseInsensitiveCompare(typed) == .orderedSame }
+            ?? names.first { $0.isSameName(as: typed) }
+        rows = names.filter { $0.contains(name: typed) }.map(Row.saved) + (isSaved ? [] : [.add(typed)])
+        first = same.map(Row.saved) ?? .add(typed)
+    }
+}
+
+extension Array where Element: Equatable {
+    /// The row an arrow key goes to, going round at the ends.
+    func row(from current: Element?, down: Bool) -> Element? {
+        guard !isEmpty else { return nil }
+        guard let index = current.flatMap(firstIndex(of:)) else { return down ? first : last }
+        return self[(index + (down ? 1 : count - 1)) % count]
+    }
+}
+
 /// Popover content for renaming a diarized speaker: type-to-filter over
 /// the persistent `SpeakerDirectory`, an "Add" row for new names, and a
 /// reset row back to the default "Speaker A" label. Shared by the
@@ -46,42 +85,37 @@ struct SpeakerNamePicker: View {
     @EnvironmentObject private var directory: SpeakerDirectory
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
+    /// Where the arrow keys went, until the text changes.
+    @State private var moved: SpeakerNameRows.Row?
     @FocusState private var searchFocused: Bool
 
-    private var filtered: [String] {
-        directory.matches(for: query)
-    }
-
-    /// The typed query has no exact (case-insensitive) match in the
-    /// directory yet — offer to add it as a brand-new name.
-    private var canAddQuery: Bool {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        return !directory.names.contains { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
-    }
-
     var body: some View {
+        let list = SpeakerNameRows(query: query, names: directory.names)
+        let highlighted = moved ?? list.first
         VStack(alignment: .leading, spacing: 0) {
             TextField("Name", text: $query)
                 .milaField(isFocused: searchFocused)
                 .focused($searchFocused)
-                .onSubmit(submitQuery)
+                .onSubmit { if let highlighted { assign(highlighted.name) } }
+                .onChange(of: query) { moved = nil }
+                .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+                    moved = list.rows.row(from: highlighted, down: press.key == .downArrow)
+                    return .handled
+                }
                 .padding(12)
-            if !filtered.isEmpty || canAddQuery {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(filtered, id: \.self) { name in
-                            PopoverRow(isChosen: name == currentName) { assign(name) } label: { Text(name) }
-                        }
-                        if canAddQuery {
-                            PopoverRow { assign(query) } label: {
-                                Text("Add “\(query.trimmingCharacters(in: .whitespacesAndNewlines))”")
+            if !list.rows.isEmpty {
+                ScrollViewReader { scroll in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(list.rows, id: \.self) { row in
+                                nameRow(row, isHighlighted: row == highlighted)
                             }
                         }
                     }
+                    .frame(maxHeight: 180)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onChange(of: highlighted) { _, row in if let row { scroll.scrollTo(row) } }
                 }
-                .frame(maxHeight: 180)
-                .fixedSize(horizontal: false, vertical: true)
             }
             if hasCorrections {
                 Theme.line.frame(height: 1).padding(.vertical, 6)
@@ -92,6 +126,16 @@ struct SpeakerNamePicker: View {
         .foregroundStyle(Theme.ink)
         .frame(width: 260)
         .onAppear { searchFocused = true }
+    }
+
+    @ViewBuilder
+    private func nameRow(_ row: SpeakerNameRows.Row, isHighlighted: Bool) -> some View {
+        switch row {
+        case .saved(let name):
+            PopoverRow(isChosen: name == currentName, isHighlighted: isHighlighted) { assign(name) } label: { Text(name) }
+        case .add(let name):
+            PopoverRow(isHighlighted: isHighlighted) { assign(name) } label: { Text("Add “\(name)”") }
+        }
     }
 
     private var hasCorrections: Bool {
@@ -126,20 +170,6 @@ struct SpeakerNamePicker: View {
                     dismiss()
                 }
             }
-        }
-    }
-
-    /// Enter in the search field: exact match wins, otherwise the top
-    /// filtered suggestion, otherwise add the typed name.
-    private func submitQuery() {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if let exact = directory.names.first(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-            assign(exact)
-        } else if let top = filtered.first {
-            assign(top)
-        } else {
-            assign(trimmed)
         }
     }
 
