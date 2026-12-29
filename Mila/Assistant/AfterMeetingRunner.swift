@@ -13,6 +13,9 @@ import os
 /// 4. After the run, or after a relaunch, the gate says what happened: no call
 ///    started, a call with a receipt, or a call nobody confirmed. The last one
 ///    is never repeated unless the user asks.
+///
+/// Deleting the recording stops a send whose call hasn't started. Undoing the
+/// delete sends it after all.
 @MainActor
 final class AfterMeetingRunner: ObservableObject {
     /// An old meeting's summary shouldn't go out days later just because Mila
@@ -31,6 +34,7 @@ final class AfterMeetingRunner: ObservableObject {
     /// Something went out. The text is for the user.
     var onSent: ((String) -> Void)?
     private var hasResumed = false
+    private var restores: AnyCancellable?
     private let log = Logger(subsystem: "io.island.whisper.IslandWhisper", category: "AfterMeeting")
 
     init(store: RecordingStore, settings: AfterMeetingSettings, connections: ToolConnections,
@@ -42,6 +46,16 @@ final class AfterMeetingRunner: ObservableObject {
         self.calendar = calendar
         self.folder = folder
         self.now = now
+        restores = store.restored.sink { [weak self] ids in
+            Task { await self?.restored(ids) }
+        }
+    }
+
+    private func restored(_ ids: [UUID]) async {
+        for id in ids {
+            guard let recording = recording(id), isSettled(recording) else { continue }
+            await run(id)
+        }
     }
 
     // MARK: What to do
@@ -114,6 +128,7 @@ final class AfterMeetingRunner: ObservableObject {
     func resume() async {
         guard !hasResumed else { return }
         hasResumed = true
+        removeLeftovers()
         // One that is running now is not left over from last time.
         for recording in store.recordings where !running.contains(recording.id) && recording.afterMeeting.contains(where: { $0.state == .sending }) {
             for item in recording.afterMeeting where item.state == .sending {
@@ -159,20 +174,37 @@ final class AfterMeetingRunner: ObservableObject {
         }
         var finished = false
         var failure: Error?
+        var isStopped = false
+        let folder = attemptFolder(attempt)
+        let program = connections.program
+        let send = Task { try await program.run(plan.gate(folder), prompt: plan.prompt).finished }
+        // A call that already started can't be taken back, so that one runs to
+        // its end and is remembered.
+        let deletion = store.$recordings.sink { recordings in
+            guard !isStopped, recordings.first(where: { $0.id == recording.id })?.isTrashed ?? true,
+                  !ToolGate.close(folder) else { return }
+            isStopped = true
+            send.cancel()
+        }
         do {
-            finished = try await connections.program.run(plan.gate(attemptFolder(attempt)), prompt: plan.prompt).finished
+            finished = try await send.value
         } catch {
             failure = error
         }
-        settle(kind, of: recording.id, attempt, plan, finished: finished, nothingStarted: .failed, failure)
+        deletion.cancel()
+        settle(kind, of: recording.id, attempt, plan, finished: finished,
+               nothingStarted: isStopped ? .waiting : .failed, failure, wasStopped: isStopped)
     }
 
     /// Decides from the gate's own files what happened. What the AI says
     /// about it doesn't count.
     private func settle(_ kind: AfterMeetingItem.Kind, of recordingID: UUID, _ attempt: UUID, _ plan: Plan,
-                        finished: Bool, nothingStarted: AfterMeetingItem.State, _ failure: Error? = nil) {
+                        finished: Bool, nothingStarted: AfterMeetingItem.State, _ failure: Error? = nil,
+                        wasStopped: Bool = false) {
         let folder = attemptFolder(attempt)
-        let started = ToolGate.close(folder)
+        // A program that is slow to end may still ask after it was stopped. The
+        // gate was closed by then, so that call was refused.
+        let started = ToolGate.close(folder) && !wasStopped
         let saved: Bool
         if !started {
             saved = change(kind, of: recordingID, to: nothingStarted, nothingStarted == .waiting ? nil : problem(failure, kind))
@@ -183,10 +215,19 @@ final class AfterMeetingRunner: ObservableObject {
             saved = change(kind, of: recordingID, to: .maybe, Self.maybeText(kind))
         }
         // The folder holds the message, so it goes as soon as the recording
-        // remembers the outcome.
-        if saved { try? FileManager.default.removeItem(at: folder) }
+        // remembers the outcome, or is gone itself.
+        if saved || recording(recordingID) == nil { try? FileManager.default.removeItem(at: folder) }
         let state = recording(recordingID)?.afterMeeting.first { $0.kind == kind }?.state
         log.log("\(kind.rawValue, privacy: .public) \(state?.rawValue ?? "gone", privacy: .public)")
+    }
+
+    /// Messages of recordings that were deleted while Mila was sending them.
+    private func removeLeftovers() {
+        let known = Set(store.recordings.flatMap(\.afterMeeting).compactMap(\.attempt).map(\.uuidString))
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        where UUID(uuidString: name) != nil && !known.contains(name) {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+        }
     }
 
     // MARK: Plans

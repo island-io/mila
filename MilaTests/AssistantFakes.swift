@@ -23,6 +23,8 @@ final class FakeClaude: AssistantProgram {
     var signIn = "claude.ai"
     var onSignIn: ((FakeClaude, String) -> Void)?
     var beforeRun: (() async -> Void)?
+    /// The server got the call, and Claude hasn't noted it yet.
+    var afterCall: (() -> Void)?
 
     /// Every call that really reached a server.
     private(set) var received: [Call] = []
@@ -66,6 +68,7 @@ final class FakeClaude: AssistantProgram {
             events.append(["type": "assistant", "message": ["content": [["type": "tool_use", "id": id, "name": attempt.tool]]]])
             if allowed {
                 received.append(Call(tool: attempt.tool, input: input))
+                afterCall?()
                 if diesAfterCall { throw LLMRunnerError.timedOut(seconds: 1) }
                 _ = try hook(hooks["PostToolUse"], attempt.tool, input)
             }

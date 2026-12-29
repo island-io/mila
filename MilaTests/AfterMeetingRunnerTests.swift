@@ -340,6 +340,71 @@ final class AfterMeetingRunnerTests: XCTestCase {
         XCTAssertEqual(item(id, .slack)?.state, .failed)
     }
 
+    // MARK: Deleted while it is being sent
+
+    func test_deleting_stops_a_send_that_has_not_gone_out() async throws {
+        settings.slackOn = true
+        for forGood in [false, true] {
+            let id = record()
+            claude.beforeRun = { [unowned self] in
+                store.softDelete(store.recordings.first { $0.id == id }!)
+                if forGood { store.permanentlyDelete(store.recordings.first { $0.id == id }!) }
+            }
+            await runner.run(id)
+            XCTAssertTrue(claude.received(Fixture.slackSend).isEmpty, "for good: \(forGood)")
+            XCTAssertEqual(item(id, .slack)?.state, forGood ? nil : .waiting)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: attempts.path), [], "the message doesn't stay on disk")
+        }
+    }
+
+    func test_deleting_ends_the_program_instead_of_waiting_for_it() async {
+        settings.slackOn = true
+        let id = record()
+        var wasCancelled = false
+        claude.beforeRun = { [unowned self] in
+            store.softDelete(store.recordings.first { $0.id == id }!)
+            wasCancelled = Task.isCancelled
+        }
+        await runner.run(id)
+        XCTAssertTrue(wasCancelled)
+    }
+
+    func test_deleting_after_the_call_still_remembers_that_it_was_sent() async throws {
+        settings.slackOn = true
+        let id = record()
+        claude.afterCall = { [unowned self] in store.softDelete(store.recordings.first { $0.id == id }!) }
+        await runner.run(id)
+        store.restore(store.recordings.first { $0.id == id }!)
+        await runner.run(id)
+        XCTAssertEqual(item(id, .slack)?.state, .sent)
+        XCTAssertEqual(claude.received(Fixture.slackSend).count, 1)
+    }
+
+    func test_undoing_the_delete_sends_it_after_all() async {
+        settings.slackOn = true
+        let id = record()
+        claude.beforeRun = { [unowned self] in
+            claude.beforeRun = nil
+            store.softDelete(store.recordings.first { $0.id == id }!)
+        }
+        await runner.run(id)
+        XCTAssertTrue(claude.received(Fixture.slackSend).isEmpty)
+        store.restore(store.recordings.first { $0.id == id }!)
+        await until { self.item(id, .slack)?.state == .sent }
+        XCTAssertEqual(claude.received(Fixture.slackSend).count, 1)
+    }
+
+    func test_relaunch_removes_the_message_of_a_deleted_recording() async throws {
+        let id = record(), kept = record()
+        try interrupted(id, started: true, receipt: nil)
+        store.softDelete(store.recordings.first { $0.id == id }!)
+        store.permanentlyDelete(store.recordings.first { $0.id == id }!)
+        launch()
+        await runner.resume()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: attempts.path), [])
+        XCTAssertNotNil(store.recordings.first { $0.id == kept })
+    }
+
     // MARK: Something else
 
     func test_custom_uses_only_what_the_user_allowed() async {

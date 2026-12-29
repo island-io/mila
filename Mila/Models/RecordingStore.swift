@@ -92,6 +92,8 @@ final class RecordingStore: ObservableObject {
     /// and a subject lets more than one object listen. Moving a row to
     /// Recently Deleted does NOT emit: that is reversible.
     let permanentlyDeleted = PassthroughSubject<[UUID], Never>()
+    /// Recordings that just came back from "Recently Deleted".
+    let restored = PassthroughSubject<[UUID], Never>()
 
     private let fileManager = FileManager.default
     /// Writes `recordings.json` off the main actor; see `persist()`.
@@ -1961,6 +1963,7 @@ final class RecordingStore: ObservableObject {
         guard let idx = recordings.firstIndex(where: { $0.id == recording.id }) else { return }
         recordings[idx].deletedAt = nil
         persist()
+        restored.send([recording.id])
     }
 
     /// Bulk soft-delete for a multi-selection: one persist for the batch.
@@ -1987,15 +1990,16 @@ final class RecordingStore: ObservableObject {
     func restore(ids: Set<UUID>) -> Int {
         // A local copy, published once — see `assign(ids:toFolder:)`.
         var updated = recordings
-        var count = 0
+        var back: [UUID] = []
         for idx in updated.indices where ids.contains(updated[idx].id) && updated[idx].isTrashed {
             updated[idx].deletedAt = nil
-            count += 1
+            back.append(updated[idx].id)
         }
-        guard count > 0 else { return 0 }
+        guard !back.isEmpty else { return 0 }
         recordings = updated
         persist()
-        return count
+        restored.send(back)
+        return back.count
     }
 
     /// Remove the metadata + every on-disk file for a recording: the audio
