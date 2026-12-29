@@ -28,7 +28,7 @@ enum OpenAIRequestError: LocalizedError, Equatable {
         case .emptyOutput:
             return "The model returned no content."
         case .invalidEndpoint(let baseURL):
-            return "“\(baseURL)” is not a valid endpoint URL. Check the Base URL in Settings → AI (it must look like https://api.openai.com/v1)."
+            return "“\(baseURL)” isn't a valid address. Check the address in Settings → AI. It has to look like https://api.openai.com/v1."
         }
     }
 

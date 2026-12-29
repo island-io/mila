@@ -76,6 +76,10 @@ struct ConnectAIView: View {
                     Text(tool == .openaiCompatible ? "Checking your model" : "Looking for \(tool.assistantName) on this Mac")
                         .font(Theme.text)
                         .foregroundStyle(Theme.muted)
+                    // Not "Cancel": in Settings that one closes the sheet.
+                    Button("Stop") { connector.reset() }
+                        .buttonStyle(.milaPlain)
+                        .accessibilityIdentifier("ai.stopCheck")
                 }
             case .failed(let tool, let problem):
                 failure(tool, problem)
@@ -202,39 +206,9 @@ struct OtherModelFields: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SettingsField(label: "Service") {
-                SettingsMenu(label: "Service", value: isAntigravity ? "Antigravity" : endpoint.provider.menuName) {
-                    ForEach(OpenAIProvider.allCases) { service in
-                        Button(service.menuName) { choose(service) }
-                    }
-                    Divider()
-                    Button("Antigravity") { isAntigravity = true; connector.reset() }
-                }
-                .accessibilityIdentifier("ai.provider.preset")
-            }
-            if isAntigravity {
-                SettingsNote("Mila uses the Antigravity program (agy) on this Mac, with the account you signed in to there.")
-            } else {
-                SettingsField(label: "Address") {
-                    MilaTextField("https://api.openai.com/v1", text: $endpoint.address)
-                        .accessibilityLabel("Address")
-                        .accessibilityIdentifier("ai.provider.baseURL")
-                }
-                SettingsField(label: "Model") {
-                    MilaTextField(OpenAIProvider.openai.defaultModelName, text: $endpoint.model)
-                        .accessibilityLabel("Model")
-                        .accessibilityIdentifier("ai.provider.model")
-                }
-                SettingsField(label: "Key",
-                              note: "Kept in your Mac's Keychain. Leave empty for a model on this Mac.") {
-                    MilaTextField("Paste the key", text: $endpoint.key, isSecure: true)
-                        .accessibilityLabel("Key")
-                        .accessibilityIdentifier("ai.provider.apiKey")
-                }
-                if !endpoint.address.isEmpty, !OpenAILocality.isLocal(baseURL: endpoint.address) {
-                    SettingsNote("This isn't on your Mac, so the text of your recordings is sent there. Audio never is.")
-                }
-            }
+            Group { fields }
+                // What is checked is what gets saved.
+                .disabled(connector.isChecking)
             Button("Connect") {
                 connector.connect(isAntigravity ? .agy : .openaiCompatible, settings: settings, endpoint: endpoint)
             }
@@ -244,6 +218,43 @@ struct OtherModelFields: View {
             if isChanged { SettingsNote("Mila keeps using the model you had until this one is connected.") }
         }
         .onAppear { isAntigravity = settings.tool == .agy }
+    }
+
+    @ViewBuilder
+    private var fields: some View {
+        SettingsField(label: "Service") {
+            SettingsMenu(label: "Service", value: isAntigravity ? "Antigravity" : endpoint.provider.menuName) {
+                ForEach(OpenAIProvider.allCases) { service in
+                    Button(service.menuName) { choose(service) }
+                }
+                Divider()
+                Button("Antigravity") { isAntigravity = true; connector.reset() }
+            }
+            .accessibilityIdentifier("ai.provider.preset")
+        }
+        if isAntigravity {
+            SettingsNote("Mila uses the Antigravity program (agy) on this Mac, with the account you signed in to there.")
+        } else {
+            SettingsField(label: "Address") {
+                MilaTextField("https://api.openai.com/v1", text: $endpoint.address)
+                    .accessibilityLabel("Address")
+                    .accessibilityIdentifier("ai.provider.baseURL")
+            }
+            SettingsField(label: "Model") {
+                MilaTextField(OpenAIProvider.openai.defaultModelName, text: $endpoint.model)
+                    .accessibilityLabel("Model")
+                    .accessibilityIdentifier("ai.provider.model")
+            }
+            SettingsField(label: "Key",
+                          note: "Kept in your Mac's Keychain. Leave empty for a model on this Mac.") {
+                MilaTextField("Paste the key", text: $endpoint.key, isSecure: true)
+                    .accessibilityLabel("Key")
+                    .accessibilityIdentifier("ai.provider.apiKey")
+            }
+            if !endpoint.address.isEmpty, !OpenAILocality.isLocal(baseURL: endpoint.address) {
+                SettingsNote("This isn't on your Mac, so the text of your recordings is sent there. Audio never is.")
+            }
+        }
     }
 
     private var isChanged: Bool {

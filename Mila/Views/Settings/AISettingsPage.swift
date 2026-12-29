@@ -432,13 +432,13 @@ private struct LLMTestResultView: View {
             if result.didLaunch {
                 let outputLabel = "What came back"
                 let diagLabel = "Messages from the program"
-                if !result.stdout.isEmpty {
+                if !trimmed(result.stdout).isEmpty {
                     labeledBlock(outputLabel, text: result.stdout, copyable: true)
                 }
                 if !trimmed(result.stderr).isEmpty {
                     labeledBlock(diagLabel, text: result.stderr, copyable: true)
                 }
-                if result.stdout.isEmpty && trimmed(result.stderr).isEmpty {
+                if trimmed(result.stdout).isEmpty && trimmed(result.stderr).isEmpty {
                     SettingsNote("Nothing came back.")
                 }
             }
@@ -469,7 +469,7 @@ private struct LLMTestResultView: View {
 
     @ViewBuilder
     private var icon: some View {
-        if result.succeeded {
+        if result.works {
             MilaIcon.check.view(size: 16).foregroundStyle(Theme.accent)
         } else {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
@@ -477,7 +477,8 @@ private struct LLMTestResultView: View {
     }
 
     private var statusText: String {
-        if result.succeeded { return "It works" }
+        if result.works { return "It works" }
+        if result.succeeded { return "The answer was empty" }
         if result.timedOut {
             return isHTTP ? "The server didn't answer in time"
                           : "The program didn't answer in time"

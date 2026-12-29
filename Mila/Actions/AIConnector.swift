@@ -79,7 +79,7 @@ final class AIConnector: ObservableObject {
             let result = await ask(tool, settings, endpoint)
             // Whoever left the page has not said yes to this AI.
             guard !Task.isCancelled, let self else { return }
-            if result.succeeded, !result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if result.works {
                 if tool == .openaiCompatible { settings.endpoint = endpoint }
                 settings.tool = tool
                 // Also for the AI that was there already: connecting it is

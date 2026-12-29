@@ -69,14 +69,14 @@ enum LLMRunnerError: LocalizedError {
         case .toolDisabled:
             return "No LLM is configured in Settings → AI."
         case .executableNotFound(let name):
-            return "Could not find \(name) on PATH. Install it or set the full path in Settings → AI."
+            return "Could not find \(name) on PATH. Install it, or say where it is in Settings → AI, under Advanced."
         case .launchFailed(let err):
             return "Could not launch the LLM CLI: \(err.localizedDescription)"
         case .nonZeroExit(let code, let stderr):
             let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             return "LLM CLI exited with status \(code). \(trimmed)"
         case .timedOut(let seconds):
-            return "LLM CLI did not respond within \(seconds)s. If it's running an agentic task (e.g. calendar lookup), raise the timeout in Settings → AI."
+            return "LLM CLI did not respond within \(seconds)s. If it's running an agentic task (e.g. calendar lookup), make “Give up after” longer in Settings → AI, under Advanced."
         case .emptyOutput:
             return "LLM CLI returned no output. Check the prompt or your CLI's auth."
         case .cancelled:
@@ -202,6 +202,10 @@ struct LLMTestResult: Equatable {
     /// (`httpStatus != nil`). False for pure setup failures (no tool selected,
     /// executable not found, transport couldn't connect).
     var didLaunch: Bool { exitCode != nil || httpStatus != nil }
+
+    /// It ran without an error and said something. An AI that answers with
+    /// nothing gives no names and no summaries.
+    var works: Bool { succeeded && !stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 }
 
 /// Spawns the configured `claude` or `cursor-agent` binary with the user's
@@ -771,7 +775,7 @@ enum LLMRunner {
         guard !trimmedBase.isEmpty else {
             return LLMTestResult(
                 setupError: LLMRunnerError.toolDisabled.errorDescription
-                    ?? "No OpenAI endpoint is configured in Settings → AI.")
+                    ?? "The model has no address yet. Add it in Settings → AI.")
         }
         // `makeRequest` throws `invalidEndpoint` for a malformed base URL
         // (issue celarent7/mila#1). `diagnose` never throws, so surface it as

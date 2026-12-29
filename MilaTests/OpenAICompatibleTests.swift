@@ -557,7 +557,7 @@ final class OpenAIRequestBuilderTests: XCTestCase {
             apiKey: "k", jsonMode: false, transport: nil)
         XCTAssertFalse(result.didLaunch, "An invalid endpoint must not count as a launch")
         XCTAssertNotNil(result.setupError)
-        XCTAssertTrue(result.setupError?.contains("not a valid endpoint URL") ?? false,
+        XCTAssertTrue(result.setupError?.contains("isn't a valid address") ?? false,
                       "setupError should name the invalid endpoint: \(result.setupError ?? "")")
     }
 
@@ -642,17 +642,27 @@ final class OpenAIProviderTests: XCTestCase {
         XCTAssertEqual(s.openAIProvider, .openai)
     }
 
-    /// AC-PRESET-04 — a user-customized base URL survives a preset change.
-    func test_selectingPreset_doesNotOverwriteCustomBaseURL() {
-        let s = makeSettings()
-        s.openAIBaseURL = "https://my-hosted.example/v1"
-        s.openAIModelName = "my-model"
-        s.endpoint.choose(.groq)
-        XCTAssertEqual(s.openAIBaseURL, "https://my-hosted.example/v1",
-                       "A custom base URL must not be overwritten by a preset")
-        XCTAssertEqual(s.openAIModelName, "my-model",
-                       "A custom model must not be overwritten by a preset")
-        XCTAssertEqual(s.openAIProvider, .groq)
+    /// A key pasted for the new service would go to the old server otherwise.
+    func test_selectingPreset_replacesAnAddressTheUserTyped() {
+        for (old, address) in [(OpenAIProvider.custom, "https://my-hosted.example/v1"),
+                               (.openai, "https://proxy.example/v1")] {
+            var endpoint = ModelEndpoint(provider: old, address: address, model: "my-model", key: "mine")
+            endpoint.choose(.groq)
+            XCTAssertEqual(endpoint, ModelEndpoint(provider: .groq, address: OpenAIProvider.groq.baseURL,
+                                                   model: OpenAIProvider.groq.defaultModelName))
+        }
+    }
+
+    func test_yourOwnServer_startsWithoutTheServicesAddressAndKey() {
+        var endpoint = ModelEndpoint(provider: .openai, address: OpenAIProvider.openai.baseURL,
+                                     model: "gpt-test", key: "sk-test-not-real")
+        endpoint.choose(.custom)
+        XCTAssertEqual(endpoint, ModelEndpoint())
+        endpoint.address = "https://my-hosted.example/v1"
+        endpoint.key = "mine"
+        let typed = endpoint
+        endpoint.choose(.custom)
+        XCTAssertEqual(endpoint, typed, "picking the same one again changes nothing")
     }
 
     /// AC-PRESET-04 — switching presets replaces the *previous* preset's
@@ -675,11 +685,6 @@ final class OpenAIProviderTests: XCTestCase {
         XCTAssertEqual(endpoint.key, "sk-test-not-real")
         endpoint.choose(.groq)
         XCTAssertEqual(endpoint.key, "")
-        endpoint.address = "https://my-hosted.example/v1"
-        endpoint.key = "mine"
-        endpoint.choose(.openrouter)
-        XCTAssertEqual(endpoint.address, "https://my-hosted.example/v1")
-        XCTAssertEqual(endpoint.key, "mine", "the address didn't change")
     }
 
     /// AC-PRESET-05 — OpenAI fields survive a settings re-creation (same defaults).

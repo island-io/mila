@@ -252,18 +252,12 @@ struct ModelEndpoint: Equatable {
     var model = ""
     var key = ""
 
-    /// Fills in what `service` needs. An address or model the user typed
-    /// stays. A key is never sent to another address than it was typed for.
+    /// Another service starts over with its own address and model and no
+    /// key, whatever was typed before: a key pasted for one service must
+    /// never go to the address of another.
     mutating func choose(_ service: OpenAIProvider) {
-        if address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || address == provider.baseURL {
-            if address != service.baseURL { key = "" }
-            address = service.baseURL
-        }
-        if model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || [provider.defaultModelName, provider.oldDefaultModelName].contains(model) {
-            model = service.defaultModelName
-        }
-        provider = service
+        if service == provider, service == .custom || address == service.baseURL { return }
+        self = ModelEndpoint(provider: service, address: service.baseURL, model: service.defaultModelName)
     }
 }
 
