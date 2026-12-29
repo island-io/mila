@@ -16,13 +16,15 @@ final class ToastCenter: ObservableObject {
     /// Long enough to read one line and reach for Undo.
     var duration: Duration = .milliseconds(6500)
 
-    func show(_ text: String, icon: MilaIcon = .check, undo: (@MainActor () -> Void)? = nil) {
+    @discardableResult
+    func show(_ text: String, icon: MilaIcon = .check, undo: (@MainActor () -> Void)? = nil) -> UUID {
         let toast = Toast(text: text, icon: icon, undo: undo)
         toasts.append(toast)
         Task { [weak self, duration] in
             try? await Task.sleep(for: duration)
             self?.dismiss(toast.id)
         }
+        return toast.id
     }
 
     func undo(_ toast: Toast) {
@@ -31,7 +33,8 @@ final class ToastCenter: ObservableObject {
         toast.undo?()
     }
 
-    private func dismiss(_ id: UUID) {
+    /// Also for one whose Undo has nothing left to do.
+    func dismiss(_ id: UUID) {
         toasts.removeAll { $0.id == id }
     }
 }

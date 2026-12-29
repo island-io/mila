@@ -181,7 +181,7 @@ struct SetupView: View {
         HStack(spacing: 10) {
             HStack {
                 if step != .welcome {
-                    Button("Back") { guide.back() }
+                    Button("Back") { guide.click { guide.back() } }
                         .buttonStyle(.milaPlain)
                         .accessibilityIdentifier("setup.back")
                 }
@@ -199,15 +199,17 @@ struct SetupView: View {
             .accessibilityLabel(Text("Step \(position + 1) of \(guide.steps.count)"))
             HStack(spacing: 10) {
                 if step == .welcome, guide.isUpgrade {
-                    Button("Skip for now") { guide.finish() }
+                    Button("Skip for now") { guide.click { guide.finish() } }
                         .buttonStyle(.milaPlain)
                         .accessibilityIdentifier("setup.leave")
                 }
                 if step == .ai, !llm.isConfigured {
                     Button("Use Mila without AI") {
-                        connector.reset()
-                        llm.keepAIOff()
-                        guide.skipToEnd()
+                        guide.click {
+                            connector.reset()
+                            llm.keepAIOff()
+                            guide.skipToEnd()
+                        }
                     }
                     .buttonStyle(.milaPlain)
                     .accessibilityIdentifier("setup.withoutAI")
@@ -215,37 +217,39 @@ struct SetupView: View {
                 // No Return key for these two: they have to be meant.
                 if step == .ai, llm.asksAboutAutomaticAI {
                     Button("Keep AI off") {
-                        connector.reset()
-                        llm.keepAIOff()
-                        // Nor does Home have to offer it.
-                        hidesAICard = true
-                        guide.skipToEnd()
+                        guide.click {
+                            connector.reset()
+                            llm.keepAIOff()
+                            // Nor does Home have to offer it.
+                            hidesAICard = true
+                            guide.skipToEnd()
+                        }
                     }
                     .buttonStyle(.milaPlain)
                     .accessibilityIdentifier("setup.ai.keepOff")
                     Button("Turn it on") {
-                        guard !guide.isDoubleClick() else { return }
-                        llm.turnOnAutomaticAI()
-                        guide.next()
+                        guide.click {
+                            llm.turnOnAutomaticAI()
+                            guide.next()
+                        }
                     }
                     .buttonStyle(.milaPrimary)
                     .disabled(connector.isChecking)
                     .accessibilityIdentifier("setup.ai.turnOn")
                 } else if step == .folders, let count = sorter.offer {
                     Button("Not now") {
-                        sorter.endOffer()
-                        guide.next()
+                        guide.click {
+                            sorter.endOffer()
+                            guide.next()
+                        }
                     }
                     .buttonStyle(.milaPlain)
                     .accessibilityIdentifier("setup.folders.notNow")
-                    Button("Sort \(count) recordings") {
-                        guard !guide.isDoubleClick() else { return }
-                        sorter.start(.unfiled)
-                    }
+                    Button("Sort \(count) recordings") { guide.click { sorter.start(.unfiled) } }
                     .buttonStyle(.milaPrimary)
                     .accessibilityIdentifier("setup.folders.sort")
                 } else {
-                    Button(nextTitle) { guide.next() }
+                    Button(nextTitle) { guide.click { guide.next() } }
                         .buttonStyle(.milaPrimary)
                         .keyboardShortcut(.defaultAction)
                         .disabled(step == .ai && (!llm.isConfigured || connector.isChecking))
@@ -333,9 +337,8 @@ private struct WelcomeStep: View {
             }
         } else if !guide.isUpgrade || models.downloads[model.name] != nil {
             // Someone who already used Mila can have deleted it.
-            let size = ByteCountFormatter.string(fromByteCount: Int64(model.sizeBytes), countStyle: .file)
             VStack(alignment: .leading, spacing: 9) {
-                Text("Downloading the speech model in the background, \(size)")
+                Text("Downloading the speech model in the background, \(model.downloadSize)")
                     .font(Theme.text)
                     .foregroundStyle(Theme.muted)
                 ProgressView(value: models.downloads[model.name] ?? 0)

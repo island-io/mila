@@ -249,6 +249,15 @@ final class FolderSorterTests: XCTestCase {
         XCTAssertEqual(reopened.recordings.first { $0.id == one }?.folder, "Work")
     }
 
+    /// Undone on a page: the message in the corner can't undo it again.
+    func test_the_message_goes_when_its_undo_has_nothing_left_to_do() async {
+        add("Design talk")
+        await sort(.unfiled)
+        XCTAssertEqual(toasts.toasts.count, 1)
+        sorter.undo()
+        XCTAssertEqual(toasts.toasts.count, 0)
+    }
+
     /// Moved from Work to Design, deleted there, and then Design was emptied.
     func test_undo_puts_a_deleted_one_back_where_it_was_first() async throws {
         let deleted = add("Design draft", in: "Work")

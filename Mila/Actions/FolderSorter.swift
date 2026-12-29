@@ -113,6 +113,8 @@ final class FolderSorter: ObservableObject {
     private var isRecording = false
     /// When a sort last began or ended.
     private var changedAt = Date.distantPast
+    /// "Sorted 40 recordings", with its Undo.
+    private var doneToast: UUID?
     private var cancellables: Set<AnyCancellable> = []
 
     init(store: RecordingStore, llm: LLMSettings, liveAI: LiveAISettings, toasts: ToastCenter,
@@ -234,6 +236,7 @@ final class FolderSorter: ObservableObject {
         }
         changedAt = Date()
         endOffer()
+        doneToast.map(toasts.dismiss)
         outcome = nil
         show(.running(done: 0, total: chosen.count))
         sorterLog.log("started \(scope.rawValue, privacy: .public) with \(chosen.count, privacy: .public)")
@@ -288,6 +291,7 @@ final class FolderSorter: ObservableObject {
         store.refile(back, removing: job.made)
         let moved = Set(back.map(\.id))
         history.moved(job.history.filter { moved.contains($0.key) })
+        doneToast.map(toasts.dismiss)
         forget()
     }
 
@@ -569,7 +573,7 @@ final class FolderSorter: ObservableObject {
             guard self?.job?.id == job.id else { return }
             self?.undo()
         }
-        toasts.show(outcome.text, icon: .folder, undo: outcome.sorted > 0 ? undo : nil)
+        doneToast = toasts.show(outcome.text, icon: .folder, undo: outcome.sorted > 0 ? undo : nil)
     }
 
     /// Folders this sort took the last recording out of. Ones that were empty

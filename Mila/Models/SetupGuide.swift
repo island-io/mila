@@ -103,7 +103,13 @@ final class SetupGuide: ObservableObject {
     /// A double click on "Continue" must not also answer the question that
     /// comes up under the pointer.
     func isDoubleClick(at now: Date = Date()) -> Bool {
-        now.timeIntervalSince(shownAt) < NSEvent.doubleClickInterval
+        now.timeIntervalSince(shownAt) < NSEvent.doubleClickInterval || sorter?.isDoubleClick(at: now) == true
+    }
+
+    /// What every button at the bottom of setup goes through: another one
+    /// comes up in its place.
+    func click(at now: Date = Date(), _ action: () -> Void) {
+        if !isDoubleClick(at: now) { action() }
     }
 
     private var asksAboutFolders: Bool { isUpgrade && (sorter?.offer != nil || sorter?.isActive == true) }

@@ -121,6 +121,27 @@ final class SetupGuideTests: XCTestCase {
         guide.next()
         XCTAssertTrue(guide.isDoubleClick())
         XCTAssertFalse(guide.isDoubleClick(at: Date().addingTimeInterval(NSEvent.doubleClickInterval + 0.01)))
+        guide.click { guide.next() }
+        XCTAssertEqual(guide.step, .ai)
+        guide.click(at: Date().addingTimeInterval(1)) { guide.next() }
+        XCTAssertNotEqual(guide.step, .ai)
+    }
+
+    /// "Continue" comes up where "Sort" was.
+    func test_a_double_click_on_sort_does_not_continue() async {
+        addRecordings(5)
+        llm.tool = .claude
+        let sorter = sorter()
+        let guide = guide(isNewUser: false, sorter: sorter)
+        guide.open(at: .folders)
+        let later = Date().addingTimeInterval(1)
+        XCTAssertFalse(guide.isDoubleClick(at: later))
+        try? await Task.sleep(for: .seconds(NSEvent.doubleClickInterval + 0.05))
+        guide.click { sorter.start(.unfiled) }
+        XCTAssertTrue(sorter.isActive)
+        guide.click { guide.next() }
+        XCTAssertEqual(guide.step, .folders)
+        sorter.stop()
     }
 
     /// Setup is hidden while a recording runs, and Home has its own way in.
@@ -330,6 +351,13 @@ final class SetupGuideTests: XCTestCase {
             guard case .failed(.claude, _) = connector.state else { return XCTFail("\(connector.state)") }
             XCTAssertEqual(settings.tool, .gemini)
         }
+    }
+
+    /// "Check what Mila sends" said "It works" for an empty answer.
+    func test_an_empty_answer_does_not_work() {
+        XCTAssertTrue(LLMTestResult(succeeded: true, exitCode: 0, stdout: "OK").works)
+        XCTAssertFalse(LLMTestResult(succeeded: true, exitCode: 0, stdout: " \n").works)
+        XCTAssertFalse(LLMTestResult(succeeded: false, exitCode: 1, stdout: "OK").works)
     }
 
     func test_another_model_is_stored_only_when_it_answers() async {
