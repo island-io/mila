@@ -69,6 +69,25 @@ final class QuickActionsControllerTests: XCTestCase {
         XCTAssertFalse(controller.isRecording)
         XCTAssertTrue(service.lastError?.contains("Storage limit") == true)
 
+        // The microphone is blocked: the message about it must not end up
+        // behind the meeting.
+        storage.limitBytes = .max
+        controller.microphonePermissionOverride = { false }
+        await controller.joinAndRecord { opened += 1 }
+        XCTAssertEqual(opened, 0)
+        XCTAssertFalse(controller.isRecording)
+
+        controller.microphonePermissionOverride = { true }
+        session.mic.bringUpOverride = { }
+        session.system.bringUpOverride = { }
+        await controller.joinAndRecord {
+            opened += 1
+            XCTAssertTrue(controller.isRecording)
+        }
+        XCTAssertEqual(opened, 1)
+        _ = await session.stop()
+        opened = 0
+
         // A recording that is already running is neither stopped nor doubled.
         await controller.startFakeRecordingForTesting(outputURL: store.freshAudioURL(suggestedName: "Join"))
         await controller.joinAndRecord { opened += 1 }

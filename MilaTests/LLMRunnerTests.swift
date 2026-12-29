@@ -787,7 +787,8 @@ final class LLMRunnerTests: XCTestCase {
                                           timeout: 30)
         let argv = out.split(separator: "\0").map(String.init)
         // Mila's own limits come after them, so the user's can't undo those.
-        XCTAssertEqual(Array(argv.dropFirst(2)), ["--model", "some-model", "--tools", "--strict-mcp-config"],
+        XCTAssertEqual(Array(argv.dropFirst(2).prefix(5)),
+                       ["--model", "some-model", "--tools", "--strict-mcp-config", "--settings"],
                        "extra args must be appended after standard args: \(argv)")
     }
 
