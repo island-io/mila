@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 /// Holds the drawing of the running recording and those of past ones, so a
 /// drawing keeps going when the user looks at another page.
@@ -17,6 +18,7 @@ final class VisualsHub: ObservableObject {
     private let llm: LLMSettings
     private let liveAI: LiveAISettings
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var linesRemoved: AnyCancellable?
 
     init(store: RecordingStore, transcriber: LiveTranscriber, transcription: TranscriptionService,
          session: RecordingSession, language: RecordingLanguageSettings, llm: LLMSettings, liveAI: LiveAISettings) {
@@ -40,6 +42,8 @@ final class VisualsHub: ObservableObject {
                             speaker: segment.speaker?.displaySpeakerName(names: names, language: code), text: segment.text)
             }
         }
+        transcriber.onSegmentRemoved = { [weak live] in live?.linesRemoved(from: $0) }
+        linesRemoved = store.transcriptLinesRemoved.sink { [weak self] in self?.past[$0]?.linesRemoved() }
         closeMicrophoneWhenAway()
     }
 

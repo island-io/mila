@@ -98,6 +98,35 @@ final class LiveTalkTests: XCTestCase {
         XCTAssertTrue(transcriber.talkRanges.isEmpty)
     }
 
+    /// The open drawing would otherwise save the slides again.
+    func test_a_deleted_line_reaches_the_drawing_on_screen() async throws {
+        let defaults = UserDefaults(suiteName: "LiveTalkTests.hub")!
+        defaults.removePersistentDomain(forName: "LiveTalkTests.hub")
+        let hub = VisualsHub(store: store, transcriber: transcriber, transcription: service, session: RecordingSession(),
+                             language: RecordingLanguageSettings(defaults: defaults),
+                             llm: LLMSettings(defaults: defaults, apiKeyKeychainKey: "LiveTalkTests"),
+                             liveAI: LiveAISettings(defaults: defaults))
+        let lines = [TranscriptSegment(start: 0, end: 1, text: "keep"), TranscriptSegment(start: 2, end: 3, text: "remove")]
+        let slide = Slide(id: "s1", kind: .text, title: "T", text: "remove")
+        let recording = Recording(title: "Call", source: .microphone, audioFileName: "call.wav", status: .completed,
+                                  segments: lines, fullText: "keep remove",
+                                  visuals: VisualBoard(versions: [.init(slides: [slide], note: "n")]))
+        store.add(recording)
+        let past = hub.controller(for: recording)
+        XCTAssertNotNil(store.deleteSegments([lines[1].id], recordingID: recording.id))
+        XCTAssertFalse(past.hasSlides)
+
+        await engine.setDefaultCanned(lines)
+        transcriber.start(language: "en")
+        transcriber.ingest([Float](repeating: 0.3, count: 32_000)[...])
+        await transcriber.transcribeNow()
+        hub.live.draw()
+        await hub.live.settle()
+        guard case .failed = hub.live.state else { return XCTFail("no AI is connected: \(hub.live.state)") }
+        transcriber.removeSegment(id: try XCTUnwrap(transcriber.segments.last).id)
+        XCTAssertEqual(hub.live.state, .idle)
+    }
+
     /// Transcribing the recording again reads the file, which still has the words.
     func test_transcribing_again_leaves_the_talk_out() async throws {
         let url = store.freshAudioURL(suggestedName: "Talk")

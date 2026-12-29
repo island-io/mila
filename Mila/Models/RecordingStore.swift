@@ -70,6 +70,9 @@ final class RecordingStore: ObservableObject {
     /// (`bugbot-rules/deleted-data-stays-deleted.md`).
     var onTranscriptLinesRemoved: ((Recording) -> Void)?
 
+    /// The same moment, for an open drawing of that recording.
+    let transcriptLinesRemoved = PassthroughSubject<UUID, Never>()
+
     /// Emits the ids of recordings that were just permanently deleted, from
     /// every removal primitive — `permanentlyDelete(_:)`,
     /// `permanentlyDelete(ids:)` and `emptyTrash()` (which goes through the
@@ -1521,6 +1524,8 @@ final class RecordingStore: ObservableObject {
         // whose quoted evidence was among the lines just removed, go with
         // them — a deleted line must not live on as a suggestion's quote.
         edited.speakerNameSuggestions = edited.speakerNameSuggestionsSurvivingEdit
+        // Nothing says which line a slide came from, so the slides go too.
+        edited.visuals = edited.visuals?.talksOnly(from: 0)
         // `update` reports whether BOTH the `.txt` sidecar and
         // recordings.json landed. The sidecar is what mila-mcp reads first
         // (`MilaStoreReader.transcriptText`), so a write that failed there
@@ -1537,6 +1542,7 @@ final class RecordingStore: ObservableObject {
             \(live.segments.count, privacy: .public) → \(stored.segments.count, privacy: .public) segments
             """)
         onTranscriptLinesRemoved?(stored)
+        transcriptLinesRemoved.send(recordingID)
         // Not a success when recordings.json did not take it: the caller then
         // skips what follows a saved edit (the audio cut, the summary
         // refresh), and the user has already been told through `trimNotice`.

@@ -101,8 +101,17 @@ struct VisualBoard: Codable, Hashable {
         versions[versions.count - 1].note = note
     }
 
-    /// The part of this board that goes with audio cut from `start` on: the
-    /// drawings describe the whole conversation and stay with the first part.
+    /// Drops every drawing that covers the line starting at `start`, so what
+    /// the user deleted doesn't stay on a slide. nil drops all of them.
+    mutating func forgetDrawings(covering start: Double?) {
+        versions.removeAll { version in
+            guard let start, let covered = version.coveredUntil else { return true }
+            return covered >= start
+        }
+    }
+
+    /// What was said to Mila from `start` on, without the drawings: those
+    /// describe the whole conversation.
     func talksOnly(from start: Double) -> VisualBoard? {
         let moved = talks.filter { $0.end > start }
             .map { TalkRange(start: max(0, $0.start - start), end: $0.end - start) }

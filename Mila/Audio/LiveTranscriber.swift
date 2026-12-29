@@ -519,8 +519,12 @@ final class LiveTranscriber: ObservableObject {
         deletedRanges.append((start: seg.startSeconds, end: seg.endSeconds))
         segments.remove(at: idx)
         fullText = segments.map(\.text).joined(separator: " ")
+        onSegmentRemoved?(seg.startSeconds)
         liveLog.log("LiveTranscriber.removeSegment start=\(seg.startSeconds, privacy: .public) end=\(seg.endSeconds, privacy: .public) remaining=\(self.segments.count, privacy: .public)")
     }
+
+    /// Told the start time of a line the user deleted, for what was made from it.
+    var onSegmentRemoved: ((Double) -> Void)?
 
     /// Whether the user deleted at least one line from THIS recording's live
     /// transcript (reset by `start()` along with `deletedRanges`).

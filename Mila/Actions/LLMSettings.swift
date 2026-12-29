@@ -256,7 +256,7 @@ final class LLMSettings: ObservableObject {
             // Another AI has its own limit, and picking one is an answer to
             // the notice.
             noteSuccess()
-            turnOnAutomaticAI()
+            if tool == .none { keepAIOff() } else { turnOnAutomaticAI() }
         }
     }
 
@@ -318,15 +318,18 @@ final class LLMSettings: ObservableObject {
     /// Recordings from before it are left alone.
     private(set) var automaticSince: Date?
 
+    /// Answers the notice, or connects the first AI after summaries were off.
     func turnOnAutomaticAI(now: Date = Date()) {
-        guard needsAutomaticAINotice else { return }
+        guard needsAutomaticAINotice || defaults.bool(forKey: Keys.summariesWereOff) else { return }
         automaticSince = now
         defaults.set(now.timeIntervalSince1970, forKey: Keys.automaticSince)
+        defaults.removeObject(forKey: Keys.summariesWereOff)
         clearNotice()
     }
 
     func keepAIOff() {
         guard needsAutomaticAINotice else { return }
+        defaults.set(true, forKey: Keys.summariesWereOff)
         clearNotice()
         tool = .none
     }
@@ -632,8 +635,8 @@ final class LLMSettings: ObservableObject {
     /// whether the user has to be told first, because they had summaries off.
     private static func migrateSwitches(in defaults: UserDefaults) -> Bool {
         let hasAI = LLMTool(rawValue: defaults.string(forKey: Keys.tool) ?? "") ?? .none != .none
-        if hasAI, defaults.object(forKey: Keys.oldSummarySwitch) as? Bool == false {
-            defaults.set(true, forKey: Keys.automaticAINotice)
+        if defaults.object(forKey: Keys.oldSummarySwitch) as? Bool == false {
+            defaults.set(true, forKey: hasAI ? Keys.automaticAINotice : Keys.summariesWereOff)
         }
         for key in Keys.oldSwitches { defaults.removeObject(forKey: key) }
         return defaults.bool(forKey: Keys.automaticAINotice)
@@ -677,6 +680,9 @@ final class LLMSettings: ObservableObject {
         static let summaryContextFile = "llm.summary.contextFile"
         static let automaticAINotice = "llm.automaticAINotice.pending"
         static let automaticSince = "llm.automatic.since"
+        /// No AI is connected, and summaries were off before. Connecting one
+        /// must not send the recordings there already are.
+        static let summariesWereOff = "llm.automatic.summariesWereOff"
         static let oldSummarySwitch = "llm.summary.enabled"
         static let oldSwitches = [oldSummarySwitch, "llm.name.enabled", "llm.action.enabled",
                                   "llm.action.prompt", "llm.action.transcriptByPath",

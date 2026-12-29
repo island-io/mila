@@ -298,6 +298,25 @@ final class VisualsController: ObservableObject {
 
     private var talks: [TalkRange] { isLive ? capture.talks : board.talks }
 
+    // MARK: Deleted lines
+
+    /// The user deleted a line that started at `start`, or, with nil, any lines
+    /// of a saved recording, whose times can differ from those drawn live.
+    /// Drawings that cover them go, and so does an answer still on its way.
+    func linesRemoved(from start: Double? = nil) {
+        let wasDrawing = state == .drawing, count = board.versions.count
+        board.forgetDrawings(covering: start)
+        if !isListening || board.isEmpty {
+            stop()
+            capture.cancel()
+            state = .idle
+            again = nil
+        }
+        board.talks = talks
+        if board.versions.count != count { viewed = nil }
+        if wasDrawing { draw() }
+    }
+
     // MARK: A recording starts and ends
 
     /// Forgets everything, for the next recording.

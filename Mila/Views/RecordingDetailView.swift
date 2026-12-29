@@ -1137,6 +1137,9 @@ struct RecordingDetailView: View {
                 ? "The AI summary and action items will be regenerated from what remains."
                 : "The AI summary and action items are not updated and may still mention what was removed.")
         }
+        if recording.visuals?.isEmpty == false {
+            parts.append("The visuals are removed too, and you can draw them again.")
+        }
         parts.append("This can't be undone.")
         return parts.joined(separator: " ")
     }

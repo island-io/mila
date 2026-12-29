@@ -66,6 +66,65 @@ final class VisualsControllerTests: XCTestCase {
         XCTAssertTrue(done(), what)
     }
 
+    // MARK: Deleted lines
+
+    func test_a_deleted_line_takes_only_the_drawings_that_cover_it() async {
+        let visuals = make()
+        ai.answers = [answer("500"), answer("700")]
+        visuals.draw(); await visuals.settle()
+        lines.append(.init(start: 65, speaker: nil, text: "Make it 700"))
+        visuals.draw(); await visuals.settle()
+        XCTAssertEqual(visuals.board.versions.count, 2)
+
+        visuals.linesRemoved(from: 90)
+        XCTAssertEqual(limit(visuals), "Over 700?", "not drawn yet")
+        visuals.linesRemoved(from: 65)
+        XCTAssertEqual(limit(visuals), "Over 500?")
+        visuals.linesRemoved(from: 1)
+        XCTAssertFalse(visuals.hasSlides)
+        XCTAssertNil(visuals.finish())
+    }
+
+    func test_a_drawing_under_way_starts_again_without_the_deleted_line() async {
+        let visuals = make()
+        lines.append(.init(start: 65, speaker: nil, text: "My salary"))
+        ai.answers = [answer("salary"), answer("500")]
+        ai.waits = true
+        visuals.draw()
+        await wait("asked") { ai.gate != nil }
+        let first = ai.gate
+        ai.gate = nil
+        lines.removeLast()
+        visuals.linesRemoved(from: 65)
+        XCTAssertEqual(visuals.state, .drawing)
+        await wait("asked again") { ai.gate != nil }
+        first?.resume()
+        ai.open()
+        await visuals.settle()
+        XCTAssertEqual(limit(visuals), "Over 500?")
+        XCTAssertEqual(visuals.board.versions.count, 1)
+        XCTAssertFalse(ai.asked[1].transcript.contains("salary"))
+    }
+
+    func test_deleting_lines_of_a_saved_recording_drops_its_drawings_and_a_change_under_way() async {
+        let visuals = make(isLive: false)
+        var saved: [VisualBoard] = []
+        visuals.onChange = { saved.append($0) }
+        ai.answers = [answer("500"), answer("700")]
+        visuals.draw(); await visuals.settle()
+        ai.waits = true
+        talk.words = "Make it 700"
+        visuals.startTalking(); await visuals.settle()
+        visuals.finishTalking()
+        await wait("asked") { ai.gate != nil }
+        visuals.linesRemoved()
+        XCTAssertEqual(visuals.state, .idle)
+        ai.open()
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertFalse(visuals.hasSlides)
+        XCTAssertEqual(saved.count, 1, "the late answer isn't saved")
+    }
+
     // MARK: Drawing
 
     func test_draws_and_counts_only_new_lines() async {

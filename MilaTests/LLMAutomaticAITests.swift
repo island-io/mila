@@ -100,6 +100,31 @@ final class LLMAutomaticAITests: XCTestCase {
         XCTAssertEqual(sent, ["new"])
     }
 
+    /// Whoever had summaries off and connects an AI later must not have the
+    /// whole library sent.
+    func test_connecting_later_leaves_old_recordings_alone() {
+        // Had an AI and answered "Keep AI off", chose no AI in Settings, or never had one.
+        for (tool, answer) in [("claude", { $0.keepAIOff() }), ("claude", { $0.tool = .none }), ("none", { _ in })]
+            as [(String, (LLMSettings) -> Void)] {
+            UserDefaults().removePersistentDomain(forName: suite)
+            defaults.set(tool, forKey: "llm.tool")
+            defaults.set(false, forKey: "llm.summary.enabled")
+            answer(settings())
+            let llm = settings()
+            XCTAssertNil(llm.automaticSince)
+            let before = Date()
+            llm.tool = .gemini
+            XCTAssertTrue(llm.runsByItself)
+            for llm in [llm, settings()] {
+                XCTAssertGreaterThanOrEqual(llm.automaticSince ?? .distantPast, before.addingTimeInterval(-0.001), tool)
+            }
+            let since = llm.automaticSince
+            llm.tool = .none
+            llm.tool = .claude
+            XCTAssertEqual(llm.automaticSince, since, "only the first one counts")
+        }
+    }
+
     // MARK: - Usage limit
 
     func test_only_a_usage_limit_pauses() {

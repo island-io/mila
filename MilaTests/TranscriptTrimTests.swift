@@ -210,6 +210,26 @@ final class TranscriptTrimTests: XCTestCase {
         XCTAssertEqual(selection.deletionTarget(forContextClickOn: ids[3]), [ids[3]])
     }
 
+    /// A slide can hold what was in the deleted line.
+    func test_deleted_lines_take_the_slides_with_them() throws {
+        let store = RecordingStore(rootDirectory: tempRoot)
+        let segs = fourLines()
+        var rec = recording(segments: segs)
+        let talks = [TalkRange(start: 1, end: 2)]
+        rec.visuals = VisualBoard(versions: [.init(slides: [Slide(id: "s1", kind: .text, title: "T", text: "three")],
+                                                   note: "n")], talks: talks)
+        store.add(rec)
+        var told: [UUID] = []
+        let sink = store.transcriptLinesRemoved.sink { told.append($0) }
+        defer { sink.cancel() }
+
+        _ = try XCTUnwrap(store.deleteSegments([segs[2].id], recordingID: rec.id))
+
+        XCTAssertEqual(store.recordings.first?.visuals, VisualBoard(talks: talks), "what was said to Mila stays out")
+        XCTAssertEqual(RecordingStore(rootDirectory: tempRoot).recordings.first?.visuals, VisualBoard(talks: talks))
+        XCTAssertEqual(told, [rec.id])
+    }
+
     // MARK: - RecordingStore.deleteSegments
 
     func test_delete_rewrites_every_copy_of_the_transcript() throws {
