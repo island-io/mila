@@ -70,7 +70,7 @@ When the file carries voice profiles, the sheet lists one row per shared
 speaker:
 
 - Mila compares each shared voice with your own profiles (cosine
-  similarity, using your threshold from Settings → Live AI). The closest
+  similarity, using your threshold from Settings → Speakers). The closest
   match above the threshold is suggested as **Merge into "…"**, with the
   match percentage. A same-name profile whose voice scores low is still
   suggested, flagged in orange so you look twice. A speaker that matches

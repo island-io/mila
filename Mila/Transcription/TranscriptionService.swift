@@ -77,8 +77,8 @@ final class TranscriptionService: ObservableObject {
     /// main-actor run as the `store.update` that flips the row to
     /// `.completed`. The gap between those two is the window issue #211
     /// describes: the recording already reads as finished, its labels are
-    /// still the live diarizer's over-segmented ones, and a "Send to Claude"
-    /// fired in that gap ships them to the CLI — silently and permanently,
+    /// still the live diarizer's over-segmented ones, and a summary
+    /// started in that gap sends them to the AI — silently and permanently,
     /// since nothing reconciles the CLI's answer once the good labels land.
     ///
     /// A set, not a single id, because the tail is id-keyed: the user can
@@ -148,7 +148,7 @@ final class TranscriptionService: ObservableObject {
     /// Shown when capture produced no samples at all — the microphone's
     /// problem, surfaced as the microphone's problem. See the guard in
     /// `transcribeOnceSegments`.
-    static let noAudioCapturedMessage = "No audio was captured, so there was nothing to transcribe. Check System Settings ▸ Privacy & Security ▸ Microphone, and that the input selected in Settings ▸ Audio Input isn't muted, disconnected, or in use by another app."
+    static let noAudioCapturedMessage = "No audio was captured, so there was nothing to transcribe. Check System Settings ▸ Privacy & Security ▸ Microphone, and that the input selected in Settings ▸ Recording isn't muted, disconnected, or in use by another app."
 
     private let engine: any TranscribingEngine
     /// Decodes a recording for a batch pass. A seam so tests can stop, rename
@@ -967,7 +967,7 @@ final class TranscriptionService: ObservableObject {
     func probeRemoteBackendIfActive() async {
         guard !cancellation.isStopped, remoteSettings.isActive else { return }
         guard remoteSettings.isConfigured else {
-            lastError = "Remote transcription is selected but not configured. Open Settings → Models to set the endpoint and API key."
+            lastError = "Remote transcription is selected but not configured. Open Settings → Recording to set the endpoint and API key."
             return
         }
         await remoteSettings.testConnection()
@@ -977,7 +977,7 @@ final class TranscriptionService: ObservableObject {
         // already moved past.
         if cancellation.isStopped || Task.isCancelled { return }
         if case .failed(let message) = remoteSettings.testStatus {
-            lastError = "Remote transcription server check failed: \(message) Your audio is still being recorded — fix the endpoint or API key in Settings → Models, then re-transcribe."
+            lastError = "Remote transcription server check failed: \(message) Your audio is still being recorded — fix the endpoint or API key in Settings → Recording, then re-transcribe."
         }
     }
 
@@ -1554,7 +1554,7 @@ final class TranscriptionService: ObservableObject {
     /// see `withPolledCancellation`). Idempotent — repeated calls are a no-op.
     ///
     /// An id that is neither queued nor active is flagged ahead of time, so a
-    /// run enqueued after the cancel — the rename sheet's Discard can land
+    /// run enqueued after the cancel — the save dialog's Discard can land
     /// while `stopRecording` is still finalizing — is skipped. A QUEUED id is
     /// not flagged: dropping it is the whole cancel, and a flag nothing
     /// consumes would silently swallow the recording's next Transcribe (e.g.
@@ -1578,7 +1578,7 @@ final class TranscriptionService: ObservableObject {
     /// queue or aborted mid-pass, as the Queue's Remove does, so whisper and
     /// the diarizer don't go on working on audio that is gone. Called for
     /// every `RecordingStore.permanentlyDeleted` (see `init`); a caller that
-    /// cancels first (Remove, the rename sheet's Discard) makes this a no-op.
+    /// cancels first (Remove, the save dialog's Discard) makes this a no-op.
     ///
     /// Unlike `cancel(recordingID:)`, an id with nothing queued or running is
     /// left alone rather than flagged ahead of time: nothing would consume
@@ -1702,7 +1702,7 @@ final class TranscriptionService: ObservableObject {
                            isCancelled: @escaping @Sendable () -> Bool) async throws
         -> (samples: [Float], peak: Float, url: URL) {
         var url = store.audioURL(for: recording)
-        let audio: (samples: [Float], peak: Float)
+        var audio: (samples: [Float], peak: Float)
         do {
             audio = try await loadRecordingAudio(url, isCancelled)
         } catch {
@@ -1711,6 +1711,7 @@ final class TranscriptionService: ObservableObject {
             url = current
             audio = try await loadRecordingAudio(url, isCancelled)
         }
+        TalkRange.silence(recording.visuals?.talks ?? [], in: &audio.samples)
         return (audio.samples, audio.peak, url)
     }
 
@@ -1799,7 +1800,7 @@ final class TranscriptionService: ObservableObject {
             // or the transcript comes back with Hebrew words spliced in.
             guard remoteSettings.isConfigured,
                   var config = remoteSettings.currentConfig(for: working.language) else {
-                let reason = "Remote transcription is selected but not configured. Open Settings → Models to set the endpoint and API key."
+                let reason = "Remote transcription is selected but not configured. Open Settings → Recording to set the endpoint and API key."
                 lastError = reason
                 markFailed(recording, reason: reason)
                 return
@@ -1817,7 +1818,7 @@ final class TranscriptionService: ObservableObject {
         } else {
             guard let model = modelManager.model(for: working.language) else {
                 lastError = "No model selected."
-                markFailed(recording, reason: "No transcription model is selected. Choose one in Settings → Models.")
+                markFailed(recording, reason: "No transcription model is selected. Choose one in Settings → Recording.")
                 return
             }
             guard modelManager.isInstalled(model) else {
@@ -1828,7 +1829,7 @@ final class TranscriptionService: ObservableObject {
                 // recovery there is (#264).
                 let declined = modelManager.isDeclined(model)
                 let reason = declined
-                    ? "\(model.displayName) was deleted. Download it again in Settings → Models."
+                    ? "\(model.displayName) was deleted. Download it again in Settings → Recording."
                     : "Whisper model is still downloading. Try again once it's ready."
                 lastError = reason
                 serviceLog.log("skipped: model \(model.name, privacy: .public) not installed yet (declined=\(declined, privacy: .public))")
@@ -2331,7 +2332,7 @@ final class TranscriptionService: ObservableObject {
                 Task { await store.compressRecordingAudio(id: compressID) }
             }
         } catch is CancellationError {
-            // The user hit Cancel mid-run. The rename sheet's coordinator is
+            // The user hit Cancel mid-run. The save dialog's coordinator is
             // also going to hard-delete the recording from the store — don't
             // race with that by writing a `.failed` status, and don't surface
             // a scary error banner for what was a user-initiated action.

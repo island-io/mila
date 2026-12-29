@@ -14,13 +14,13 @@ data, and it needs a second opt-in of its own (below).
 ## Turn it on first
 
 **MCP access is off by default.** Enable it in Mila under **Settings →
-Storage → "Allow MCP access to transcriptions"**. Until you do, every tool
+General → "Let other AI apps read recordings"**. Until you do, every tool
 call is refused with a message pointing back at that toggle, and the
 setting takes effect immediately — turning it off cuts access to an
 already-running Claude session without restarting anything.
 
 **Saving files is a separate opt-in, also off by default.** Beneath the
-first toggle, **"Also allow saving transcripts to files"** lets
+first toggle, **"Also let them save transcripts as files"** lets
 `save_transcript` create files. Turning on read access — including
 having turned it on before `save_transcript` existed — does not turn this
 on, and turning read access off turns it off too. While it is off,
@@ -41,7 +41,7 @@ you.
 ## Setup (once)
 
 The helper lives inside the app bundle, so its path depends on where
-Mila is installed. **Settings ▸ Storage shows the exact command for
+Mila is installed. **Settings → General shows the exact command for
 your install, with a Copy button** — use that rather than retyping the
 examples below, which assume `/Applications/Mila.app` and will not start
 the helper if Mila lives anywhere else (a dev build, `~/Applications`, a
@@ -80,7 +80,7 @@ cp -R skills/mila-meetings ~/.claude/skills/
 |---|---|
 | `list_recordings` | List/filter recordings — by speaker display name, title/app/folder text, source, date range; sortable by date/duration/title. A row whose transcription the user stopped to run later carries `transcription_stopped: true` (its `status` reads `failed`, but nothing failed). |
 | `get_transcript` | One recording's full speaker-named transcript + summary + action items. Omit `id` for the latest completed recording. Trashed recordings are not reachable, by id or otherwise. `format: "srt"` returns SubRip subtitles instead (one timed cue per segment, speaker names as cue prefixes — byte-identical to the app's **Export Subtitles (.srt)**); it is refused for recordings that have no timed segments, and `max_chars` then drops whole cues rather than cutting one. Each action item carries a `source` — `voice_command` (the speaker dictated it out loud) or `inferred` (Live AI derived it from the conversation). Those are not the same claim, so a client should not present the second as the first. |
-| `save_transcript` | Writes one recording's complete transcript (`text` or `srt`) to a file and replies with `saved_to` / `bytes` instead of the text. The only tool that writes: it needs the separate "Also allow saving transcripts to files" opt-in, and is kept separate from `get_transcript` so a client asks for permission to use it on its own. See [Saving to a file](#saving-to-a-file-save_transcript). |
+| `save_transcript` | Writes one recording's complete transcript (`text` or `srt`) to a file and replies with `saved_to` / `bytes` instead of the text. The only tool that writes: it needs the separate "Also let them save transcripts as files" opt-in, and is kept separate from `get_transcript` so a client asks for permission to use it on its own. See [Saving to a file](#saving-to-a-file-save_transcript). |
 | `search_transcripts` | Full-text search over titles + transcripts with context snippets; relevance or date sort. |
 | `get_live_transcript` | The in-progress recording's transcript, with a polling cursor for cheap deltas. |
 

@@ -86,7 +86,7 @@ actor ObsidianGitSyncer {
         // reach a git argument list at all.
         guard Self.isValidBranch(branch) else {
             return "\"\(branch)\" is not a valid git branch name. "
-                + "Change it in Settings ▸ Storage."
+                + "Change it in Settings → After meetings."
         }
 
         // Locate the repo toplevel from the vault dir. Doubles as the

@@ -143,7 +143,7 @@ extension Recording {
     /// language, speaker names) and drops what is tied to the original row's
     /// identity or history: the Voice Memos id (the importer dedups on it),
     /// re-transcription state, and the AI summary, which describes the whole
-    /// original. Live-AI action items stamped past `newStart` move with their
+    /// original. Action items stamped past `newStart` move with their
     /// lines; untranscribed spans past it move too, clipped and shifted.
     ///
     /// A Voice Memo's folder origin (`voiceMemoFolderUUID`) is KEPT while its
@@ -192,6 +192,11 @@ extension Recording {
         copy.summary = nil
         copy.voiceMemoUniqueID = nil
         copy.retranscriptionPriorState = nil
+        // The first part keeps both. Mila sends and files only what it
+        // recorded itself, once.
+        copy.afterMeeting = []
+        copy.pendingOrganizing = nil
+        copy.visuals = visuals?.talksOnly(from: newStart)
         if let items = actionItems {
             copy.actionItems = items
                 .filter { $0.timestampSeconds > newStart }

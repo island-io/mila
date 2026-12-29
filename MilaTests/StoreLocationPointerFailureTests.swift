@@ -15,7 +15,7 @@ import MilaKit
 ///
 /// The relocation itself is NOT rolled back, deliberately: the user's choice
 /// is persisted upstream (`storage.setDirectory(url)` runs before
-/// `relocateRecordings` in `StorageSettingsTab`, and `MilaApp.init` re-applies
+/// `relocateRecordings` in `StorageSettingsPage`, and `MilaApp.init` re-applies
 /// it on every launch), so a rollback inside the store would not converge —
 /// it would leave the store pointing one way and the persisted preference the
 /// other, and the next launch would relocate again anyway. Instead the

@@ -236,7 +236,7 @@ final class UpdaterViewModel: NSObject, ObservableObject,
             code: 1,
             userInfo: [NSLocalizedDescriptionKey:
                 "\(updateItem.displayVersionString) is a pre-release build. "
-                + "Enable “Receive beta versions” in Settings ▸ General to install betas."]
+                + "Enable “Get test versions” in Settings ▸ General to install betas."]
         )
     }
 
@@ -341,6 +341,9 @@ struct MilaApp: App {
     @StateObject private var inputLevelMonitor: InputLevelMonitor
     @StateObject private var llmSettings: LLMSettings
     @StateObject private var postRecording: PostRecordingCoordinator
+    @StateObject private var toasts: ToastCenter
+    @StateObject private var setup: SetupGuide
+    @StateObject private var organizer: RecordingOrganizer
     @StateObject private var diarizationSettings: DiarizationSettings
     @StateObject private var remoteTranscriptionSettings: RemoteTranscriptionSettings
     @StateObject private var speechChunkingSettings: SpeechChunkingSettings
@@ -355,7 +358,6 @@ struct MilaApp: App {
     @StateObject private var liveAISettings: LiveAISettings
     @StateObject private var liveTranscriber: LiveTranscriber
     @StateObject private var liveSpeakerDiarizer: LiveSpeakerDiarizer
-    @StateObject private var liveAISession: LiveAISession
     /// Generates a one-shot LLM summary for every finished recording
     /// whenever the user's LLM CLI is configured (Live AI mode no
     /// longer gates this). Held as a `@StateObject` so it survives
@@ -371,6 +373,10 @@ struct MilaApp: App {
     /// the Settings scene renders it and `LLMRunner` runs against what it
     /// installed; a second instance would mean two views of one install.
     @StateObject private var claudeSetupSettings: ClaudeSetupSettings
+    @StateObject private var toolConnections: ToolConnections
+    @StateObject private var calendarEvents: CalendarEvents
+    @StateObject private var afterMeetingSettings: AfterMeetingSettings
+    @StateObject private var afterMeetingRunner: AfterMeetingRunner
     @StateObject private var obsidianExporter: ObsidianExporter
     @StateObject private var voiceMemosSettings: VoiceMemosSettings
     @StateObject private var voiceMemosImporter: VoiceMemosImporter
@@ -390,6 +396,9 @@ struct MilaApp: App {
     /// tools (mila-mcp). Not observed by any view; held as a StateObject
     /// purely so it survives SwiftUI re-inits like the other singletons.
     @StateObject private var liveSidecarWriter: LiveTranscriptSidecarWriter
+    /// The drawings of the running recording and of past ones (#476).
+    /// Publishes nothing; views observe the controllers it holds.
+    @StateObject private var visuals: VisualsHub
     @StateObject private var updater = UpdaterViewModel()
     /// Opt-in switch for cross-recording voice recognition (off by default).
     @StateObject private var voiceRecognitionSettings: VoiceRecognitionSettings
@@ -403,6 +412,9 @@ struct MilaApp: App {
         // storage-settings instance owns the security-scoped bookmark
         // resolution; we apply any user override by calling
         // `relocateRecordings(to:)` once both are constructed.
+        // Read before anything below writes its first setting.
+        let ranBefore = UserDefaults.standard
+            .persistentDomain(forName: Bundle.main.bundleIdentifier ?? "")?.isEmpty == false
         let store = RecordingStore()
         let storage = RecordingStorageSettings()
         if let custom = storage.customDirectory {
@@ -465,7 +477,8 @@ struct MilaApp: App {
         let inputMonitor = InputLevelMonitor()
         inputMonitor.preferredUID = audioSettings.preferredUID
         let llm = LLMSettings()
-        let coordinator = PostRecordingCoordinator(store: store, transcription: svc, llm: llm)
+        let coordinator = PostRecordingCoordinator(store: store, transcription: svc)
+        let toasts = ToastCenter()
         let actions = QuickActionsController(session: session,
                                              store: store,
                                              transcription: svc,
@@ -504,6 +517,7 @@ struct MilaApp: App {
             )
             : .live
         let liveAI = LiveAISettings(capabilities: liveAICapabilities, managed: managedSettings)
+        llm.adoptModel(from: liveAI)
         let liveTrans = LiveTranscriber(transcription: svc)
         // Dictation gets its OWN LiveTranscriber instance so triggering
         // a dictation overlay while a meeting recording is in flight
@@ -528,7 +542,7 @@ struct MilaApp: App {
         } else if CommandLine.arguments.contains("--ui-test-recording-lang-he") {
             langSettings.current = .hebrew
         }
-        // Force the "All Transcriptions" sidebar section EXPANDED when seeding
+        // Force the "All recordings" sidebar list EXPANDED when seeding
         // a recording for UI tests. `sidebar.allTranscriptions.expanded` is
         // @AppStorage-backed and is NOT reset by `--ui-test-clean-store` (that
         // only swaps the recordings store), so its value leaks across runs and
@@ -577,12 +591,41 @@ struct MilaApp: App {
                 .log("seeded \(liveTrans.segments.count, privacy: .public) Hebrew segments for UI test")
         }
         let liveDiar = LiveSpeakerDiarizer()
-        let liveSession = LiveAISession(llmSettings: llm, liveAISettings: liveAI)
         let speakerIdentity = SpeakerIdentitySettings()
         let summarizer = RecordingSummarizer(store: store,
                                              llmSettings: llm,
                                              liveAISettings: liveAI,
                                              myName: { [speakerIdentity] in speakerIdentity.resolvedName })
+        let isTestRun = CommandLine.arguments.contains { $0 == "--uitests" || $0.hasPrefix("--ui-test") }
+            || NSClassFromString("XCTestCase") != nil
+        let setup = SetupGuide(isNewUser: !ranBefore && store.recordings.isEmpty && !isTestRun,
+                               canUseTools: { [llm] in llm.isConfigured && llm.tool.canUseTools })
+        #if DEBUG
+        if CommandLine.arguments.contains("--ui-test-show-setup") { setup.open(at: .welcome) }
+        #endif
+        // The calendar, Slack and Gmail through the user's own Claude.
+        let afterMeeting = AfterMeetingSettings()
+        let connections = ToolConnections(program: ClaudeProgram(settings: llm),
+                                          assistantName: { llm.tool.assistantName },
+                                          openURL: { NSWorkspace.shared.open($0) })
+        let calendarEvents = CalendarEvents(connections: connections)
+        connections.onChange = { [weak afterMeeting, weak calendarEvents] service, isConnected in
+            afterMeeting?.connectionChanged(service, connected: isConnected)
+            guard service == .calendar else { return }
+            calendarEvents?.forget()
+            Task { await calendarEvents?.refreshIfNeeded() }
+        }
+        let afterMeetingRunner = AfterMeetingRunner(store: store, settings: afterMeeting,
+                                                    connections: connections, calendar: calendarEvents)
+        // One that still has to be named waits for `onSettled`.
+        afterMeetingRunner.isSettled = { $0.pendingOrganizing.map(\.isGivenUp) ?? true }
+        afterMeetingRunner.onSent = { [weak toasts] in toasts?.show($0) }
+        // Names and files a new recording after its summary (#504, #505).
+        let organizer = RecordingOrganizer(store: store, llm: llm, liveAI: liveAI, toasts: toasts)
+        organizer.isWaitingForUser = { [weak coordinator] in coordinator?.isOpen(for: $0) ?? false }
+        organizer.writeSummary = { [weak summarizer] in summarizer?.regenerate($0) }
+        organizer.eventTitle = { [weak calendarEvents] in await calendarEvents?.title(for: $0) }
+        coordinator.onSaved = { [weak organizer] in organizer?.userSaved() }
         // Speaker-name SUGGESTIONS (issue #348): "Your name" for the one voice
         // on a mic-only recording, and names the transcript states, offered
         // for one-click accept. Runs once per fresh completion, after that
@@ -626,7 +669,7 @@ struct MilaApp: App {
         store.onStoreLocationDiscoverabilityChanged = { [weak mcpAccess] in
             mcpAccess?.refreshMirror()
         }
-        // Settings → AI Provider → "Set up Claude" (issue #271). `openURL` is
+        // Settings → AI → "Set up Claude" (issue #271). `openURL` is
         // injected rather than reached for inside the model: that keeps AppKit
         // out of the settings layer, and it is the seam the tests use to prove
         // the guided login never opens a browser under test.
@@ -634,15 +677,24 @@ struct MilaApp: App {
             NSWorkspace.shared.open(url)
         })
         let obsidian = ObsidianExporter(settings: obsidianSettings)
-        // Write the note once the summary state is final. Gated on `pending`
-        // so a launch-time backfill sweep never re-files the back-catalogue.
-        summarizer.onSummaryFinished = { [weak obsidian, weak nameSuggester] rec in
-            // First, and independent of Obsidian: a no-op unless a fresh
-            // completion marked this recording (never for backfill).
+        summarizer.onSummaryFinished = { [weak organizer, weak nameSuggester] rec in
+            // A no-op unless a fresh completion marked this recording (never
+            // for backfill).
             nameSuggester?.suggestIfPending(rec)
+            organizer?.summaryFinished(rec)
+        }
+        // Write the note once the summary, name and folder are final. Gated
+        // on `pending` so a launch-time backfill sweep never re-files the
+        // back-catalogue.
+        organizer.onSettled = { [weak obsidian, weak afterMeetingRunner] rec in
+            Task { await afterMeetingRunner?.run(rec.id) }
             guard let obsidian, obsidian.isPending(rec.id) else { return }
             obsidian.export(rec)
             obsidian.clearPending(rec.id)
+        }
+        // What an earlier launch didn't finish still has its note to write.
+        for rec in store.recordings where rec.pendingOrganizing?.attempts == 0 && rec.status == .completed && !rec.isTrashed {
+            if obsidianSettings.enabled, obsidianSettings.vaultURL != nil { obsidian.markPending(rec.id) }
         }
         // Wire the post-transcription summary hook. Fires for every
         // recording that the queue successfully completes — the
@@ -674,7 +726,8 @@ struct MilaApp: App {
         store.isTranscriptEditBlocked = { [weak svc] id in
             svc?.isAwaitingSpeakerFinalization(id) ?? false
         }
-        svc.onTranscriptionCompleted = { [weak summarizer, weak llm, weak obsidianSettings, weak obsidian, weak sidecarWriter, weak nameSuggester] rec, wasRetranscription in
+        summarizer.isAwaitingSpeakers = { [weak svc] in svc?.isAwaitingSpeakerFinalization($0) ?? false }
+        svc.onTranscriptionCompleted = { [weak summarizer, weak llm, weak obsidianSettings, weak obsidian, weak sidecarWriter, weak nameSuggester, weak organizer] rec, wasRetranscription in
             // Speaker-name suggestions for this pass's (re-keyed) speakers,
             // once the summary attempt below settles. With no summarizer
             // there is no settle signal to wait for, so run them now rather
@@ -697,17 +750,14 @@ struct MilaApp: App {
             let obsidianOn = (obsidianSettings?.enabled == true) && (obsidianSettings?.vaultURL != nil)
             if wasRetranscription {
                 // `regenerate` bypasses the "already has a summary" gate by
-                // design (it's also the manual on-demand path), so it does
-                // NOT consult `summaryEnabled` itself. Guard the AUTOMATIC
-                // re-transcription trigger here so a transcript-only user
-                // doesn't get a summary regenerated behind their back.
-                guard llm?.summaryEnabled ?? true else {
-                    // No summary will be regenerated — export immediately with
-                    // the transcript fallback (no summarizer hook to wait for).
-                    if obsidianOn { obsidian?.export(rec) }
-                    // No summarizer hook here either, so settle the pending
-                    // speaker-name suggestions now.
+                // design (it's also the manual on-demand path), so whether the
+                // AI may run by itself is checked here.
+                guard llm?.runsByItself ?? false else {
+                    // No summary will be regenerated, so no hook will fire:
+                    // go on to what follows it now.
+                    if obsidianOn { obsidian?.markPending(rec.id) }
                     nameSuggester?.suggestIfPending(rec)
+                    organizer?.summaryFinished(rec)
                     return
                 }
                 if obsidianOn { obsidian?.markPending(rec.id) }
@@ -861,13 +911,13 @@ struct MilaApp: App {
 
         // The summary the callback above starts waits, bounded, for the
         // names this match writes and (when its prompt uses `{{TITLE}}`) for
-        // the auto-title job, so neither arrives mid-call and makes it run
+        // the recording's name, so neither arrives mid-call and makes it run
         // twice. The match is registered in the same synchronous turn as the
         // summary request, before the summary's task body can run. See
         // `RecordingSummarizer.awaitAutomaticUpdates`.
-        summarizer.awaitAutomaticUpdates = { [weak offlineEmbedder, weak coordinator] recordingID, includingTitle in
+        summarizer.awaitAutomaticUpdates = { [weak offlineEmbedder, weak organizer] recordingID, includingTitle in
             var waited = await offlineEmbedder?.awaitMatch(for: recordingID) ?? false
-            if includingTitle, await coordinator?.awaitAutoTitle(for: recordingID) ?? false {
+            if includingTitle, await organizer?.nameBeforeSummary(recordingID) ?? false {
                 waited = true
             }
             return waited
@@ -887,10 +937,10 @@ struct MilaApp: App {
         // rename sheet when Live AI was running.
         actions.llmSettings = llm
         actions.liveAISettings = liveAI
-        actions.liveAISession = liveSession
         actions.liveTranscriber = liveTrans
         actions.liveDiarizer = liveDiar
         actions.summarizer = summarizer
+        actions.toasts = toasts
         actions.storageSettings = storage
         actions.obsidianSettings = obsidianSettings
         actions.obsidianExporter = obsidian
@@ -914,6 +964,7 @@ struct MilaApp: App {
             remote: remoteSettings,
             language: langSettings,
             liveAI: liveAI,
+            llm: llm,
             diarization: diarSettings,
             meetingDetection: meetingSettings,
             managed: managedSettings
@@ -950,6 +1001,9 @@ struct MilaApp: App {
         _inputLevelMonitor = StateObject(wrappedValue: inputMonitor)
         _llmSettings = StateObject(wrappedValue: llm)
         _postRecording = StateObject(wrappedValue: coordinator)
+        _toasts = StateObject(wrappedValue: toasts)
+        _setup = StateObject(wrappedValue: setup)
+        _organizer = StateObject(wrappedValue: organizer)
         _meetingDetectionSettings = StateObject(wrappedValue: meetingSettings)
         _meetingDetector = StateObject(wrappedValue: detector)
         _meetingPrompt = StateObject(wrappedValue: promptCoordinator)
@@ -958,11 +1012,14 @@ struct MilaApp: App {
         _liveAISettings = StateObject(wrappedValue: liveAI)
         _liveTranscriber = StateObject(wrappedValue: liveTrans)
         _liveSpeakerDiarizer = StateObject(wrappedValue: liveDiar)
-        _liveAISession = StateObject(wrappedValue: liveSession)
         _recordingSummarizer = StateObject(wrappedValue: summarizer)
         _obsidianVaultSettings = StateObject(wrappedValue: obsidianSettings)
         _mcpAccessSettings = StateObject(wrappedValue: mcpAccess)
         _claudeSetupSettings = StateObject(wrappedValue: claudeSetup)
+        _toolConnections = StateObject(wrappedValue: connections)
+        _calendarEvents = StateObject(wrappedValue: calendarEvents)
+        _afterMeetingSettings = StateObject(wrappedValue: afterMeeting)
+        _afterMeetingRunner = StateObject(wrappedValue: afterMeetingRunner)
         _obsidianExporter = StateObject(wrappedValue: obsidian)
         // Voice Memos (iPhone) folder integration. Settings are opt-in and
         // default-off; the importer wires up its FSEvents watcher + initial
@@ -980,6 +1037,12 @@ struct MilaApp: App {
         _configImporter = StateObject(wrappedValue: configImporter)
         _shareImporter = StateObject(wrappedValue: shareImporter)
         _liveSidecarWriter = StateObject(wrappedValue: sidecarWriter)
+        let visuals = VisualsHub(store: store, transcriber: liveTrans, transcription: svc, session: session,
+                                 language: langSettings, llm: llm, liveAI: liveAI)
+        actions.visuals = visuals
+        actions.calendar = calendarEvents
+        actions.afterMeetings = afterMeetingRunner
+        _visuals = StateObject(wrappedValue: visuals)
         let dictationController = DictationController(store: store,
                                                       transcription: svc,
                                                       hotkeySettings: hotkeys,
@@ -1044,6 +1107,10 @@ struct MilaApp: App {
                 .of("inputLevelMonitor", inputMonitor),
                 .of("llmSettings", llm),
                 .of("postRecording", coordinator),
+                .of("toasts", toasts),
+                .of("setup", setup),
+                .of("organizer", organizer),
+                .of("visuals", visuals),
                 .of("meetingDetectionSettings", meetingSettings),
                 .of("meetingDetector", detector),
                 .of("meetingPrompt", promptCoordinator),
@@ -1052,11 +1119,14 @@ struct MilaApp: App {
                 .of("liveAISettings", liveAI),
                 .of("liveTranscriber", liveTrans),
                 .of("liveSpeakerDiarizer", liveDiar),
-                .of("liveAISession", liveSession),
                 .of("recordingSummarizer", summarizer),
                 .of("obsidianVaultSettings", obsidianSettings),
                 .of("mcpAccessSettings", mcpAccess),
                 .of("claudeSetupSettings", claudeSetup),
+                .of("toolConnections", connections),
+                .of("calendarEvents", calendarEvents),
+                .of("afterMeetingSettings", afterMeeting),
+                .of("afterMeetingRunner", afterMeetingRunner),
                 .of("obsidianExporter", obsidian),
                 .of("voiceMemosSettings", vmSettings),
                 .of("voiceMemosImporter", vmImporter),
@@ -1094,13 +1164,16 @@ struct MilaApp: App {
                 .environmentObject(inputLevelMonitor.meter)
                 .environmentObject(llmSettings)
                 .environmentObject(postRecording)
+                .environmentObject(toasts)
+                .environmentObject(setup)
+                .environmentObject(organizer)
                 .environmentObject(diarizationSettings)
                 .environmentObject(remoteTranscriptionSettings)
                 .environmentObject(speechChunkingSettings)
                 .environmentObject(liveAISettings)
                 .environmentObject(liveTranscriber)
+                .environmentObject(visuals)
                 .environmentObject(liveSpeakerDiarizer)
-                .environmentObject(liveAISession)
                 .environmentObject(updater)
                 .frame(minWidth: 1000, minHeight: 640)
                 .task { ensureDefaultModelsInstalled() }
@@ -1131,7 +1204,12 @@ struct MilaApp: App {
                 }
                 .task { await injectFixtureWavIfRequested() }
                 .task { await runFinalizeRegressionIfRequested() }
-                .task { recordingSummarizer.backfillIfNeeded() }
+                .task {
+                    recordingSummarizer.backfillIfNeeded()
+                    organizer.resume()
+                    await afterMeetingRunner.resume()
+                }
+                .task { await calendarEvents.refreshIfNeeded() }
                 .task { voiceMemosImporter.start() }
                 .environmentObject(recordingSummarizer)
                 .environmentObject(meetingDetectionSettings)
@@ -1153,7 +1231,7 @@ struct MilaApp: App {
                     )
                 }
                 .alert(
-                    "Couldn't import configuration",
+                    "Couldn't open the settings file",
                     isPresented: Binding(
                         get: { configImporter.errorMessage != nil },
                         set: { if !$0 { configImporter.errorMessage = nil } }
@@ -1189,12 +1267,17 @@ struct MilaApp: App {
                 .environmentObject(obsidianVaultSettings)
                 .environmentObject(mcpAccessSettings)
                 .environmentObject(claudeSetupSettings)
+                .environmentObject(toolConnections)
+                .environmentObject(calendarEvents)
+                .environmentObject(afterMeetingSettings)
+                .environmentObject(afterMeetingRunner)
                 .environmentObject(obsidianExporter)
                 // Register ONLY this window with the resident controller:
                 // X hides it (keeping the recording and view state alive)
                 // instead of destroying it. Settings/panels are untouched.
                 .background(MenuBarMainWindowBridge(controller: appDelegate.menuBarWindow))
                 .environment(\.menuBarWindow, appDelegate.menuBarWindow)
+                .tint(Theme.accent)
         }
         .commands {
             CommandGroup(after: .appInfo) {
@@ -1220,6 +1303,9 @@ struct MilaApp: App {
                     Task { await actions.openFiles() }
                 }
                 .keyboardShortcut("o", modifiers: .command)
+                Button("Subtitle a Video…") {
+                    Task { await actions.subtitleVideo() }
+                }
                 // Separate from "Open Audio File…" on purpose: that path
                 // re-transcribes whatever it is given, this one imports a
                 // colleague's transcript as-is.
@@ -1288,6 +1374,10 @@ struct MilaApp: App {
                 .environmentObject(obsidianVaultSettings)
                 .environmentObject(mcpAccessSettings)
                 .environmentObject(claudeSetupSettings)
+                .environmentObject(toolConnections)
+                .environmentObject(calendarEvents)
+                .environmentObject(afterMeetingSettings)
+                .environmentObject(afterMeetingRunner)
                 .environmentObject(obsidianExporter)
                 // The live-transcription toggle lives here, and this window
                 // can be open while the main window is closed (whose own
@@ -1297,6 +1387,7 @@ struct MilaApp: App {
                 .onChange(of: needsWarmLocalModel, initial: true) { _, _ in
                     syncLocalModelRetention()
                 }
+                .tint(Theme.accent)
         }
         // Settings used to be pinned to 700×560 by a rigid `.frame` inside
         // `SettingsView`; since #177 it is a resizable sidebar window whose
@@ -1449,7 +1540,7 @@ struct MilaApp: App {
     /// is present, kicks off a fake recording (no AVAudioEngine) and
     /// pumps the WAV's samples through `session.onLiveSamples` at the
     /// real-time 16kHz rate. The rest of the pipeline (VAD →
-    /// transcriber → diarizer → LiveAISession) runs exactly as in
+    /// transcriber → diarizer) runs exactly as in
     /// production because they all observe `session.state` / get
     /// wired by `wireLiveAIPipeline`'s `.recording` branch.
     ///
@@ -1491,8 +1582,8 @@ struct MilaApp: App {
         // Start through QuickActionsController, NOT session directly. Routing
         // via `startFakeRecordingForTesting` sets `activeJob = .recording` so
         // `actions.isRecording` flips true — which is what
-        // `ContentView.shouldShowLiveAIRecordingView` keys off to swap Home
-        // for `LiveAIRecordingView`. Calling `session.startFakeForTesting`
+        // `ContentView.shouldShowLivePage` keys off to swap Home
+        // for `LiveRecordingView`. Calling `session.startFakeForTesting`
         // alone only moves `session.state` to `.recording` (enough to wire the
         // live transcriber via `wireLiveAIPipeline`), but leaves `activeJob ==
         // .none`, so the app stays on Home and the `liveTranscript.*` a11y
@@ -1834,9 +1925,7 @@ struct MilaApp: App {
     private func wireLiveAIPipeline() async {
         let transcriber = liveTranscriber
         let diarizer = liveSpeakerDiarizer
-        let aiSession = liveAISession
         let aiSettings = liveAISettings
-        let llmSettingsRef = llmSettings
         let diarSettings = diarizationSettings
         let langSettings = languageSettings
         let sessionRef = session
@@ -1846,9 +1935,9 @@ struct MilaApp: App {
         // `stopRecording` (Stop-button path).
         let actionsRef: QuickActionsController? = actions
         let sidecarWriter = liveSidecarWriter
+        let visualsRef = visuals
 
         var feedTask: Task<Void, Never>?
-        var aiEnabledCancellable: AnyCancellable?
 
         // Neural-VAD gate, loaded lazily once and reused across
         // recordings (this loop is long-lived). The bundled Silero
@@ -1931,15 +2020,6 @@ struct MilaApp: App {
                 diarizer.stop()
                 diarizer.reset()
                 sessionRef.onLiveSamples = nil
-                // Also clear LiveAISession so its rolling `summary`
-                // and `actionItems` from a previous override-enabled
-                // recording don't leak onto this gated capture.
-                // `stopRecording` reads aiSession.summary /
-                // actionItems unconditionally; without this reset,
-                // a previous Live AI session's output would attach
-                // to a recording that never ran the LLM loop.
-                // Cursor flagged on c95d2bb.
-                aiSession.cancel()
                 // Still surface the recording to external pollers
                 // (mila-mcp): they get an honest "recording, but no
                 // live text" status instead of silence.
@@ -1952,11 +2032,12 @@ struct MilaApp: App {
             // external tools (mila-mcp) can follow the meeting; the
             // feed loop below streams content into it.
             sidecarWriter.begin(title: nil, source: nil, liveAvailable: true)
+            visualsRef.startLive()
             // Live transcription runs on every recording — it's how
             // the recording UI shows the live transcript pane even
             // when AI mode is off. Apply the user's tick-interval
             // setting before start() so the running loop picks it
-            // up (default 5s, settable in Settings → AI Features).
+            // up (default 5s, settable in Settings → AI).
             transcriber.chunkSeconds = aiSettings.chunkSeconds
             transcriber.useVAD = aiSettings.useVAD
             // Attach the neural-VAD speech gate (drops noise-only
@@ -1999,14 +2080,6 @@ struct MilaApp: App {
                 // the ArraySlice on some Swift-concurrency edge.
                 transcriber?.ingest(samples)
             }
-            // NOTE: the Live AI session is reset deterministically at
-            // record-start in QuickActionsController (`liveAISession?.start()`),
-            // NOT here. Driving the reset off this async `.recording`
-            // observer risked the transition being coalesced under load,
-            // leaving the previous recording's session live so its first
-            // tick `--resume`d the prior meeting → cross-recording bleed.
-            // By the time this runs, the session has already been freshly
-            // started for this recording.
             diarizer.reset()
             // Seed the embedding pool with known voices only when the
             // user opted in. `seedEntries()` refuses on its own too, and
@@ -2028,43 +2101,11 @@ struct MilaApp: App {
             Task.detached(priority: .userInitiated) { [diarizer, diarSettings] in
                 await diarizer.start(diarization: diarSettings, session: diarSession)
             }
-            // Watch for off→on transitions on the Live AI toggle.
-            // The feed loop only kicks when new segments land, so
-            // a user who toggles Live AI on mid-recording would
-            // otherwise wait up to one chunk before the LLM sees
-            // anything. Mirror the feed-loop's gate here so an
-            // immediate feed runs the moment the toggle flips.
-            aiEnabledCancellable?.cancel()
-            aiEnabledCancellable = aiSettings.enabledPublisher
-                .dropFirst()
-                .filter { $0 }
-                .sink { [weak transcriber, weak aiSession] _ in
-                    guard llmSettingsRef.isConfigured else { return }
-                    if let text = transcriber?.formattedTranscript, !text.isEmpty {
-                        // User just flipped Live AI on — bypass the
-                        // min-interval floor for instant feedback.
-                        aiSession?.feed(transcript: text, immediate: true)
-                    }
-                }
-
             feedTask?.cancel()
-            feedTask = Task { @MainActor [weak transcriber, weak diarizer, weak aiSession, weak sidecarWriter, aiSettings, llmSettingsRef] in
-                var lastFed = ""
-                // Mirrors `LiveTranscriber.deletionCount`, which resets to
-                // 0 in `start()` — and this task is rebuilt per recording,
-                // so both sides start from 0 together.
-                var lastDeletionCount = 0
+            feedTask = Task { @MainActor [weak transcriber, weak diarizer, weak sidecarWriter] in
                 guard let transcriber else { return }
                 for await _ in transcriber.$segments.values {
                     if Task.isCancelled { break }
-                    // Recompute each tick — Live AI is whatever
-                    // the toggle currently says. Recording started
-                    // with it off + flipped on → ticks fire from
-                    // now on. Recording started with it on +
-                    // flipped off → ticks stop; the LLM session
-                    // preserves whatever it has produced so far.
-                    let aiActive = aiSettings.enabled && llmSettingsRef.isConfigured
-                        && !llmSettingsRef.liveAIDisabledByRemoteOpenAI
                     // Speaker labels are a transcription feature,
                     // not an LLM feature — apply them whenever the
                     // diarizer has produced intervals, regardless
@@ -2081,38 +2122,6 @@ struct MilaApp: App {
                     }
                     sidecarWriter?.update(segments: liveSegments,
                                           speakerNames: transcriber.speakerNames)
-                    // A per-line delete removes text the LLM session may
-                    // already have been sent, and every tick after the
-                    // first is `claude --resume`, which carries the whole
-                    // earlier conversation — so the session has to be
-                    // ABANDONED, not merely re-prompted (issue #239).
-                    //
-                    // Checked outside the `aiActive` gate on purpose: a
-                    // deletion made while Live AI is toggled off must still
-                    // invalidate the session that produced the summary the
-                    // user is looking at, because toggling back on resumes
-                    // that same conversation.
-                    let deletions = transcriber.deletionCount
-                    if deletions != lastDeletionCount {
-                        lastDeletionCount = deletions
-                        aiSession?.noteTranscriptEdited()
-                    }
-                    if aiActive {
-                        let text = transcriber.formattedTranscript
-                        // Deliberately no `!text.isEmpty` guard. `lastFed`
-                        // starts empty too, so the only way to reach
-                        // `feed("")` is a transition from non-empty to
-                        // empty — the user deleting the last remaining
-                        // line. That has to land, or `latestTranscript`
-                        // keeps the pre-deletion text and the stop-time
-                        // final tick summarises what was just removed.
-                        // Past that point it costs nothing: `scheduleKick`
-                        // returns early on an empty transcript.
-                        if text != lastFed {
-                            lastFed = text
-                            aiSession?.feed(transcript: text)
-                        }
-                    }
                 }
             }
             if let held {
@@ -2133,7 +2142,7 @@ struct MilaApp: App {
         //    it arrives here as an event instead, in order with the rest.
         // `@Published` emits on willSet, so a `.drainReleased` event is
         // processed only after the flag's `didSet` (`releaseLivePipeline()`:
-        // singletons cleared, Live AI session started) has run.
+        // singletons cleared) has run.
         enum PipelineEvent {
             case state(RecordingSession.State)
             case drainReleased
@@ -2191,7 +2200,7 @@ struct MilaApp: App {
                 // Recording started while the PREVIOUS recording's Stop is
                 // still draining the live pipeline (issue #356 — a new
                 // recording no longer waits for that drain). The transcriber,
-                // diarizer, Live AI session and sidecar all still belong to
+                // diarizer and sidecar all still belong to
                 // the drain, which is reading them to save the last meeting:
                 // wiring them now would reset that meeting's transcript under
                 // it. Hold this recording's live audio instead; the
@@ -2225,7 +2234,7 @@ struct MilaApp: App {
                 // `.stopping`, calling write() (and onLiveSamples) one or
                 // two more times. We need `onLiveSamples` and the
                 // transcriber to remain live so the last chunk lands in the
-                // live pane and produces a final Live AI update. Cleanup
+                // live pane. Cleanup
                 // happens when state lands at `.idle`.
                 break
             case .idle:
@@ -2236,12 +2245,10 @@ struct MilaApp: App {
                 deferredHold = nil
                 feedTask?.cancel()
                 feedTask = nil
-                aiEnabledCancellable?.cancel()
-                aiEnabledCancellable = nil
                 // Coordination with QuickActionsController.stopRecording:
                 // when the user hits the Stop button, stopRecording
                 // sets `isFinalizingRecording = true` and runs an
-                // inline drain (transcribeNow + LLM feed +
+                // inline drain (transcribeNow +
                 // diarizer.awaitPending + applySpeakerLabels) so it
                 // can snapshot final state, write the saved
                 // Recording, and only THEN tear down the live
@@ -2271,16 +2278,6 @@ struct MilaApp: App {
                     // it into the live pane and the saved Live AI
                     // snapshot.
                     await transcriber.transcribeNow()
-                    // Same idea for the LLM: if new segments just
-                    // landed and Live AI is on, push one final feed.
-                    if aiSettings.enabled && llmSettingsRef.isConfigured {
-                        let text = transcriber.formattedTranscript
-                        if !text.isEmpty {
-                            // Final teardown flush — bypass the floor so
-                            // the saved snapshot covers up to stop.
-                            aiSession.feed(transcript: text, immediate: true)
-                        }
-                    }
                     _ = transcriber.stop()
                     // Drain the diarizer's chained background work
                     // BEFORE killing the daemon. The daemon stays
@@ -2290,39 +2287,12 @@ struct MilaApp: App {
                     // utterance would lose its speaker label.
                     await diarizer.awaitPending()
                     diarizer.stop()
-                    // This branch owns the whole teardown, so kill the Live
-                    // AI session with the rest of it: otherwise a tick
-                    // deferred by the min-interval floor can still wake and
-                    // spawn a `claude` child while the app is tearing down
-                    // AVAudioEngine (CodeRabbit on #113). Safe to clear
-                    // `summary` / `actionItems` here — the paths that
-                    // reach this branch are `cancelAll()` at app
-                    // termination, which by design does NOT flush a WAV or
-                    // assemble a Recording (the orphan WAV is recovered on
-                    // next launch instead), and a start abandoned by sleep /
-                    // lock while it was still `.starting` (#321), which
-                    // discards its WAV — so there is no snapshot to protect.
-                    // The abandoned start keeps `activeJob` at `.starting`
-                    // until this drain has cleared `onLiveSamples`, so it
-                    // cannot overlap the next recording's start. Sleep and
-                    // screen-lock of an ACTIVE recording both route through
-                    // `stopRecording`, which owns finalize and cancels the
-                    // session itself once its snapshot is stored.
-                    aiSession.cancel()
                     // Close the live sidecar with no handoff id — this
                     // teardown path (sleep/lock/quit/cancelAll) has no
                     // saved Recording yet; the Stop-button path closes
                     // it from stopRecording with the real id instead.
                     sidecarWriter.finish(recordingID: nil)
                 }
-                // Note: no aiSession.cancel() out here, outside the branch
-                // above — this handler fires during `session.stop()`,
-                // BEFORE QuickActionsController has read .summary /
-                // .actionItems for the saved Recording, and `cancel()`
-                // clears both. When `stopRecording` owns finalize it
-                // cancels the session itself, after its snapshot is
-                // safely in the store; it's the only path that knows
-                // when that is.
                 sessionRef.onLiveSamples = nil
             }
         }
@@ -3103,7 +3073,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     nonisolated static func isChromeExempt(identifier: String?, isPanel: Bool) -> Bool {
         if isPanel { return true }
         guard let identifier else { return false }
-        return identifier.lowercased().contains("settings")
+        return identifier.lowercased().contains("settings") || identifier == PresentWindow.windowID
     }
 
     /// Apply Mila's window chrome tweaks to a single NSWindow. Strips
@@ -3126,6 +3096,11 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         // separator style.
         DispatchQueue.main.async {
             window.titlebarSeparatorStyle = .none
+            // The toolbar shows the window's own color, so match the page.
+            window.backgroundColor = Theme.backgroundNSColor
+            // Every page has its own heading; the title stays set for the
+            // Window menu and VoiceOver.
+            window.titleVisibility = .hidden
             window.toolbar?.showsBaselineSeparator = false
             // (Tried `setAutorecalculatesContentBorderThickness` here
             // too — it only works on the deprecated "textured" window
@@ -3147,7 +3122,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Locate the NSSplitView under `view` and switch every
+    /// Locate the NSSplitView under `view`, hide its divider line and switch every
     /// NSVisualEffectView in its sidebar pane to `.withinWindow`
     /// blending. Restricting the walk to the sidebar pane (the first
     /// arranged subview of the split view) is what makes this safe to
@@ -3156,6 +3131,12 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         if let split = view as? NSSplitView,
            let sidebar = split.arrangedSubviews.first {
             applyWithinWindowBlending(to: sidebar)
+            // The sidebar card has its own border, so the line AppKit draws
+            // beside it is one too many. There is no public way to turn it
+            // off; if the class is renamed the line comes back, nothing else.
+            for line in split.subviews where line.className == "NSSplitDividerView" {
+                line.alphaValue = 0
+            }
             return
         }
         for sub in view.subviews {

@@ -80,6 +80,9 @@ final class ClaudeSetupSettings: ObservableObject {
     @Published private(set) var isInstalled: Bool = false
     @Published private(set) var installedVersion: String?
     @Published private(set) var hasToken: Bool = false
+    /// Goes up when a sign-in is finished, also one that replaces an expired
+    /// sign-in, where `hasToken` stays true.
+    @Published private(set) var signIns = 0
 
     /// Where a non-managed `claude` was found, if anywhere — the same search
     /// `LLMRunner` performs minus the managed copy. Drives `.usingSystemCLI`,
@@ -407,6 +410,7 @@ final class ClaudeSetupSettings: ObservableObject {
             return
         }
         hasToken = true
+        signIns += 1
         // A fresh credential has not been proven to work yet — the Test button
         // is what turns "Signed in" into "Signed in and working".
         clearVerification()

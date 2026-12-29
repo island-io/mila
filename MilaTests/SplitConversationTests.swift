@@ -88,6 +88,20 @@ final class SplitConversationTests: XCTestCase {
         XCTAssertNil(second.summary)
     }
 
+    /// Only the first part is sent and filed, or guests get two emails.
+    func test_second_part_has_nothing_left_to_send() throws {
+        let segs = fourLines()
+        var rec = recording(segments: segs)
+        rec.afterMeeting = [AfterMeetingItem(kind: .gmail, date: Date()),
+                            AfterMeetingItem(kind: .slack, state: .sent, date: Date())]
+        rec.pendingOrganizing = PendingOrganizing(defaultTitle: "Call", wantsName: true, wantsFolder: true)
+        let second = try XCTUnwrap(rec.splittingOff(from: segs[2].id, newStart: 4, audioFileName: "p2.wav", duration: 4))
+        XCTAssertEqual(second.afterMeeting, [])
+        XCTAssertNil(second.pendingOrganizing)
+        let first = try XCTUnwrap(rec.keepingConversation(before: segs[2].id, cut: 4))
+        XCTAssertEqual(first.afterMeeting, rec.afterMeeting)
+    }
+
     func test_part_titles_count_up_instead_of_stacking() {
         XCTAssertEqual(Recording.nextPartTitle(after: "Call"), "Call (part 2)")
         XCTAssertEqual(Recording.nextPartTitle(after: "Call (part 2)"), "Call (part 3)")

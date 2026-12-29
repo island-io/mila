@@ -57,8 +57,7 @@ final class FinalizeSpeakerPassTests: XCTestCase {
             languageSettings: RecordingLanguageSettings(
                 defaults: UserDefaults(suiteName: "\(Self.suite).language")!),
             postRecording: PostRecordingCoordinator(
-                store: store, transcription: transcription,
-                llm: LLMSettings(defaults: UserDefaults(suiteName: "\(Self.suite).llm")!)))
+                store: store, transcription: transcription))
         controller.audioReturnPollInterval = .milliseconds(20)
         let liveSettings = LiveAISettings(defaults: UserDefaults(suiteName: "\(Self.suite).live")!)
         liveSettings.enabled = false

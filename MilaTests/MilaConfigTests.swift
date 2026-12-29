@@ -97,6 +97,7 @@ final class MilaConfigImporterTests: XCTestCase {
         let remote: RemoteTranscriptionSettings
         let language: RecordingLanguageSettings
         let liveAI: LiveAISettings
+        let llm: LLMSettings
         let diarization: DiarizationSettings
         let meetingDetection: MeetingDetectionSettings
         let keychainKey: String
@@ -112,15 +113,17 @@ final class MilaConfigImporterTests: XCTestCase {
         let remote = RemoteTranscriptionSettings(defaults: suite, apiKeyKeychainKey: keychainKey)
         let language = RecordingLanguageSettings(defaults: suite)
         let liveAI = LiveAISettings(defaults: suite)
+        let llm = LLMSettings(defaults: suite, apiKeyKeychainKey: keychainKey)
         let diarization = DiarizationSettings(defaults: suite)
         let meetingDetection = MeetingDetectionSettings(defaults: suite)
         let importer = MilaConfigImporter(remote: remote,
                                           language: language,
                                           liveAI: liveAI,
+                                          llm: llm,
                                           diarization: diarization,
                                           meetingDetection: meetingDetection)
         return Harness(importer: importer, remote: remote, language: language,
-                       liveAI: liveAI, diarization: diarization,
+                       liveAI: liveAI, llm: llm, diarization: diarization,
                        meetingDetection: meetingDetection, keychainKey: keychainKey)
     }
 
@@ -186,7 +189,7 @@ final class MilaConfigImporterTests: XCTestCase {
         ))
         XCTAssertEqual(h.language.current, .english)
         XCTAssertTrue(h.liveAI.enabled)
-        XCTAssertEqual(h.liveAI.model, "claude")
+        XCTAssertEqual(h.llm.modelName, "claude", "where Settings shows it")
         XCTAssertTrue(h.diarization.isEnabled)
         XCTAssertFalse(h.meetingDetection.enabled)
     }

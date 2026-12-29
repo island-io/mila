@@ -164,7 +164,7 @@ public struct MCPAccessDisabledError: LocalizedError, CustomStringConvertible {
     public var errorDescription: String? {
         """
         Mila's MCP access is turned off. Enable it in Mila under \
-        Settings → Storage → "Allow MCP access to transcriptions". \
+        Settings → General → "Let other AI apps read recordings". \
         It is off by default so that recordings are never exposed to an \
         assistant without you asking for it.
         """
@@ -181,8 +181,8 @@ public struct MCPFileExportDisabledError: LocalizedError, CustomStringConvertibl
         """
         Saving transcripts to files is turned off for Mila's MCP access. \
         Reading transcripts still works; to let an assistant write files, \
-        enable "Also allow saving transcripts to files" in Mila under \
-        Settings → Storage, beneath "Allow MCP access to transcriptions". \
+        enable "Also let them save transcripts as files" in Mila under \
+        Settings → General, beneath "Let other AI apps read recordings". \
         It is off by default, separately from read access, so that allowing \
         an assistant to read your recordings never also lets it write files.
         """

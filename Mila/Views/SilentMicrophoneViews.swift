@@ -8,57 +8,18 @@ import SwiftUI
 // clears the moment a real sample arrives — so none of them needs dismissing
 // to go away once the user opens the lid.
 
-/// Inline warning on the recording screen: the live transcript pane and Home.
+/// Inline warning on the recording screen: the live transcript and Home.
 ///
 /// A leaf, because it observes `RecordingMeters`, which publishes at audio
-/// cadence; only this view re-renders for those ticks, and it renders nothing
-/// while the microphone is fine.
+/// cadence. Renders nothing while the microphone is fine.
 struct SilentMicrophoneBanner: View {
-    enum Style {
-        /// Full-width strip under the live recording header, like the
-        /// connection banner beside it.
-        case strip
-        /// Rounded card, for Home's centred column.
-        case card
-    }
-
-    var style: Style = .strip
     @EnvironmentObject private var meters: RecordingMeters
 
     var body: some View {
         if let warning = meters.silentMicrophone {
-            switch style {
-            case .strip:
-                content(warning)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.red.opacity(0.12))
-            case .card:
-                content(warning)
-                    .padding(12)
-                    .frame(maxWidth: 420, alignment: .leading)
-                    .background(Color.red.opacity(0.12),
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
+            RecordingNotice(icon: "mic.slash", title: warning.title, message: warning.message)
+                .accessibilityIdentifier("recording.silentMicrophone")
         }
-    }
-
-    private func content(_ warning: SilentMicrophoneWarning) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: "mic.slash.fill")
-                .foregroundStyle(.red)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(warning.title)
-                    .font(.caption.weight(.semibold))
-                Text(warning.message)
-                    .font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("recording.silentMicrophone")
     }
 }
 
@@ -69,8 +30,8 @@ struct SilentMicrophoneIndicator: View {
 
     var body: some View {
         if let warning = meters.silentMicrophone {
-            Image(systemName: "mic.slash.fill")
-                .foregroundStyle(.red)
+            Image(systemName: "mic.slash")
+                .foregroundStyle(Theme.red)
                 .help("\(warning.title). \(warning.message)")
                 .accessibilityLabel(warning.title)
                 .accessibilityIdentifier("recordingChip.silentMicrophone")
@@ -209,62 +170,42 @@ private struct SilentMicrophonePanelView: View {
     let onKeepRecording: () -> Void
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            ZStack(alignment: .bottomTrailing) {
-                Image(nsImage: NSApp.applicationIconImage ?? NSImage())
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 36, height: 36)
-                    .cornerRadius(8)
-                Image(systemName: "mic.slash.circle.fill")
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, .red)
-                    .font(.system(size: 16))
-                    .offset(x: 4, y: 4)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(warning.title)
-                    .font(.callout.weight(.semibold))
-                Text(warning.message)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 8) {
-                    Button(action: onKeepRecording) {
-                        Text("Keep recording")
-                            .font(.callout.weight(.medium))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .accessibilityIdentifier("silentMicrophonePanel.keepRecording")
-
-                    Button(action: onStop) {
-                        Text("Stop recording")
-                            .font(.callout)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .accessibilityIdentifier("silentMicrophonePanel.stop")
-                }
-                .padding(.top, 4)
-            }
+        RecordingPanelCard(title: warning.title, message: warning.message) {
+            Button("Keep recording", action: onKeepRecording)
+                .buttonStyle(.milaPrimary)
+                .accessibilityIdentifier("silentMicrophonePanel.keepRecording")
+            Button("Stop recording", action: onStop)
+                .buttonStyle(.milaNormal)
+                .accessibilityIdentifier("silentMicrophonePanel.stop")
         }
-        .padding(16)
-        .frame(width: 360, alignment: .leading)
-        .background(
-            ZStack {
-                Rectangle().fill(.thickMaterial)
-                Rectangle().fill(Color(NSColor.windowBackgroundColor).opacity(0.55))
-            }
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-        )
-        .shadow(color: .black.opacity(0.18), radius: 14, y: 4)
-        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("silentMicrophonePanel")
+    }
+}
+
+/// The card in a panel that floats over other apps.
+struct RecordingPanelCard<Actions: View>: View {
+    let title: String
+    let message: String
+    @ViewBuilder var actions: Actions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Theme.ink)
+            Text(message)
+                .font(Theme.small)
+                .foregroundStyle(Theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) { actions }.padding(.top, 10)
+        }
+        .padding(18)
+        .frame(width: 360, alignment: .leading)
+        .background {
+            RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous)
+                .fill(Theme.background)
+                .strokeBorder(Theme.line)
+        }
+        .accessibilityElement(children: .contain)
     }
 }

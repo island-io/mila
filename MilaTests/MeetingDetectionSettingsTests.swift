@@ -61,6 +61,47 @@ final class MeetingDetectionSettingsTests: XCTestCase {
         XCTAssertEqual(seen, ["true auto", "true off", "false off"])
     }
 
+    // MARK: - Detection off altogether
+
+    private let apps = ["us.zoom.xos", "meet.google.com", "com.microsoft.teams2"]
+
+    /// Settings has no separate on/off switch: with detection off, every app
+    /// shows Off.
+    func test_with_detection_off_every_app_is_off() {
+        let s = MeetingDetectionSettings(defaults: freshDefaults())
+        s.setMode(.auto, forBundleID: apps[0])
+        XCTAssertEqual(apps.map(s.effectiveMode), [.auto, .ask, .ask])
+        s.enabled = false
+        XCTAssertEqual(apps.map(s.effectiveMode), [.off, .off, .off])
+    }
+
+    func test_choosing_a_mode_turns_detection_on_for_that_app_only() {
+        let defaults = freshDefaults()
+        let s = MeetingDetectionSettings(defaults: defaults)
+        s.enabled = false
+        s.chooseMode(.off, forBundleID: apps[0], among: apps)
+        XCTAssertFalse(s.enabled, "Off is what it already was")
+
+        s.chooseMode(.ask, forBundleID: apps[1], among: apps)
+        for s in [s, MeetingDetectionSettings(defaults: defaults)] {
+            XCTAssertTrue(s.enabled)
+            XCTAssertEqual(apps.map(s.effectiveMode), [.off, .ask, .off])
+        }
+        s.chooseMode(.auto, forBundleID: apps[2], among: apps)
+        XCTAssertEqual(apps.map(s.effectiveMode), [.off, .ask, .auto], "the others keep theirs")
+    }
+
+    func test_a_profile_that_turns_detection_off_cannot_be_overruled() {
+        for managed in [ManagedSettings(meetingDetectionEnabled: false), .init(meetingAppModesLocked: true)] {
+            let defaults = freshDefaults()
+            defaults.set(false, forKey: "meetingDetection.enabled")
+            let s = MeetingDetectionSettings(defaults: defaults, managed: managed)
+            s.chooseMode(.auto, forBundleID: apps[0], among: apps)
+            XCTAssertFalse(s.enabled)
+            XCTAssertEqual(apps.map(s.effectiveMode), [.off, .off, .off])
+        }
+    }
+
     // MARK: - A configuration profile
 
     /// Forcing Mila's own key is no choice the user made, so it can't turn on

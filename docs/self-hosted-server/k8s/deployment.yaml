@@ -107,7 +107,7 @@ spec:
           # English audio and it returns English speech with Hebrew words
           # spliced in, no matter what `language` the client sends. The turbo
           # build covers English (and everything else); Mila picks per recording
-          # language via Settings → Models → "English model". Drop the second id
+          # language via Settings → Recording → "English model". Drop the second id
           # if you only ever transcribe Hebrew. STT_MODEL_TTL=-1 keeps both
           # resident — ~1.6 GB VRAM each, comfortable on a 16 GB T4.
           lifecycle:

@@ -62,9 +62,7 @@ import Foundation
 /// | caller | what bounds it | concurrent children |
 /// |---|---|---|
 /// | `RecordingSummarizer` backfill / regeneration | `maxConcurrent = 2`, with `backfillQueue` holding the rest — added so a 20-recording catch-up sweep does not fork 20 `claude -p` processes | 2 |
-/// | `LiveAISession` ticks | one `inFlight` Task, with coalescing | 1 |
-/// | `PostRecordingCoordinator` | one in-flight handle | 1 |
-/// | `RenameRecordingSheet` "Suggest" | one modal sheet, guarded by `isFetchingName` | 1 |
+/// | `RecordingOrganizer` | one recording at a time | 1 |
 /// | `LLMSettings.diagnose` (Settings → Test) | one Settings panel, user-driven | 1 |
 /// | `ProcessGitCommandRunner` via `ObsidianGitSyncer` | an `actor`, and `sync` issues its commands sequentially | 1 |
 /// | `SpeakerDiarizer.runPython` via `SubprocessRunner` | `diarize` runs on the serial transcription queue; `embedSpeakers` runs once per finished pass or user rename (`OfflineVoiceEmbedder`); health check and installs are user-driven from Settings | a few |
@@ -85,7 +83,7 @@ import Foundation
 /// The other kind of caller blocks on an audio DEVICE rather than a child:
 /// `MicrophoneRecorder` and `InputLevelMonitor` run their `AVAudioEngine`
 /// bring-up and teardown here (#436). Each one is started by a user action —
-/// a Record click, a dictation press, a restart of the Settings → Audio level
+/// a Record click, a dictation press, a restart of the Settings → Recording level
 /// meter (switching the input, reopening the pane, a recording ending) — or
 /// by a recording's own recovery: a rebuild after a stall or a configuration
 /// change, one at a time per recording and throttled. There is no fixed

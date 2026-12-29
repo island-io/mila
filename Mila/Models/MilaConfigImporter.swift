@@ -50,6 +50,7 @@ final class MilaConfigImporter: ObservableObject {
     private let remote: RemoteTranscriptionSettings
     private let language: RecordingLanguageSettings
     private let liveAI: LiveAISettings
+    private let llm: LLMSettings
     private let diarization: DiarizationSettings
     private let meetingDetection: MeetingDetectionSettings
     /// The configuration profile's locked fields — the same snapshot
@@ -61,12 +62,14 @@ final class MilaConfigImporter: ObservableObject {
     init(remote: RemoteTranscriptionSettings,
          language: RecordingLanguageSettings,
          liveAI: LiveAISettings,
+         llm: LLMSettings,
          diarization: DiarizationSettings,
          meetingDetection: MeetingDetectionSettings,
          managed: ManagedSettings = .empty) {
         self.remote = remote
         self.language = language
         self.liveAI = liveAI
+        self.llm = llm
         self.diarization = diarization
         self.meetingDetection = meetingDetection
         self.managed = managed
@@ -168,10 +171,9 @@ final class MilaConfigImporter: ObservableObject {
             }
         }
         if let live = config.liveAI {
-            if let enabled = live.enabled, enabled != liveAI.enabled {
-                out.append(.init(label: ManagedField.liveAIEnabled.label, value: enabled ? "On" : "Off"))
-            }
-            if let model = live.model, model != liveAI.model {
+            // `enabled` isn't listed: only a configuration profile's counts now
+            // (`LiveAISettings.allowsVisuals`).
+            if let model = live.model, model != llm.modelName {
                 out.append(.init(label: ManagedField.liveAIModel.label, value: model))
             }
         }
@@ -235,7 +237,7 @@ final class MilaConfigImporter: ObservableObject {
         }
         if let live = config.liveAI {
             if let enabled = live.enabled { liveAI.enabled = enabled }
-            if let model = live.model { liveAI.model = model }
+            if let model = live.model { llm.modelName = model }
         }
         if let d = config.diarization, let enabled = d.enabled {
             diarization.isEnabled = enabled

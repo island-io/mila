@@ -28,7 +28,7 @@ enum OpenAIRequestError: LocalizedError, Equatable {
         case .emptyOutput:
             return "The model returned no content."
         case .invalidEndpoint(let baseURL):
-            return "“\(baseURL)” is not a valid endpoint URL. Check the Base URL in Settings → AI Provider (it must look like https://api.openai.com/v1)."
+            return "“\(baseURL)” is not a valid endpoint URL. Check the Base URL in Settings → AI (it must look like https://api.openai.com/v1)."
         }
     }
 
@@ -61,7 +61,7 @@ enum OpenAIRequestError: LocalizedError, Equatable {
     /// those numbers names anything. `.emptyOutput` carries nothing and passes
     /// through unchanged.
     ///
-    /// `errorDescription` is untouched on purpose — the Settings → AI Provider
+    /// `errorDescription` is untouched on purpose — the Settings → AI
     /// test panel and the post-recording banner are surfaces the user opened
     /// themselves, and there the server's own words are the whole value.
     /// (CodeRabbit; issues #193 / #213, CWE-532.)
@@ -76,7 +76,7 @@ enum OpenAIRequestError: LocalizedError, Equatable {
         case .emptyOutput:
             return errorDescription ?? "\(self)"
         case .invalidEndpoint:
-            return "Configured Base URL is not a valid endpoint URL (URL withheld — it can carry a token); check Settings → AI Provider"
+            return "Configured Base URL is not a valid endpoint URL (URL withheld — it can carry a token); check Settings → AI"
         }
     }
 }

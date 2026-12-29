@@ -91,26 +91,15 @@ enum LLMTool: String, CaseIterable, Identifiable, Codable {
         }
     }
 
-    /// Whether this tool runs on the user's machine and can therefore open a
-    /// file we name in the prompt. Gates `TranscriptDelivery.reference`
-    /// (issue #179).
-    ///
-    /// True for all four CLIs: each is an agentic coding tool whose whole
-    /// premise is reading the local filesystem. cursor-agent and gemini are
-    /// launched with workspace trust granted in argv (`cursor-agent -f`,
-    /// `gemini --skip-trust`) so a read in the sandbox cwd doesn't stall on a
-    /// prompt Mila would never see. `agy` gets no trust flag: in `-p` mode it
-    /// ran headless from Mila's sandbox dir when it was added (#380).
-    ///
-    /// False for `.openaiCompatible` — a remote HTTP endpoint has no filesystem
-    /// — and for `.none`, which runs nothing. This is the "must never apply to
-    /// the OpenAI-compatible provider" constraint from #179, expressed once
-    /// here so the Settings UI and `LLMRunner.effectiveDelivery` cannot drift
-    /// apart on it.
-    var readsLocalFiles: Bool {
+    /// The name to use in a sentence.
+    var assistantName: String {
         switch self {
-        case .claude, .cursor, .gemini, .agy: return true
-        case .none, .openaiCompatible:        return false
+        case .none:             return "AI"
+        case .claude:           return "Claude"
+        case .cursor:           return "Cursor"
+        case .gemini:           return "Gemini"
+        case .agy:              return "Antigravity"
+        case .openaiCompatible: return "Your model"
         }
     }
 
@@ -221,20 +210,53 @@ enum LLMSession: Equatable {
     case resume(UUID)
 }
 
-/// User-configurable prompts + tool selection for the LLM integration. The
-/// "name" prompt is sent right after a recording transcribes so the user can
-/// accept / reject a suggested title; the "action" prompt is what the user
-/// pipes their transcript into for things like "summarize and email this".
+/// Service, address, model and key of "Another model".
+struct ModelEndpoint: Equatable {
+    var provider: OpenAIProvider = .custom
+    var address = ""
+    var model = ""
+    var key = ""
+
+    /// Fills in what `service` needs. An address or model the user typed
+    /// stays. A key is never sent to another address than it was typed for.
+    mutating func choose(_ service: OpenAIProvider) {
+        if address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || address == provider.baseURL {
+            if address != service.baseURL { key = "" }
+            address = service.baseURL
+        }
+        if model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model == provider.defaultModelName {
+            model = service.defaultModelName
+        }
+        provider = service
+    }
+}
+
+/// Which AI Mila is connected to, and how it is asked.
+///
+/// There is one choice: connected or not (#503). Connected means Mila
+/// summarizes, names and files every new recording by itself, so callers
+/// that work without being asked check `runsByItself`, and things the user
+/// clicked check `isConfigured`.
 @MainActor
 final class LLMSettings: ObservableObject {
     @Published var tool: LLMTool {
         didSet {
             guard tool != oldValue else { return }
             defaults.set(tool.rawValue, forKey: Keys.tool)
+            // They belong to the program they were typed for.
+            executablePath = ""
+            extraArgs = ""
+            // A `.milaconfig` can name a Claude model before anything is
+            // connected.
+            if !(oldValue == .none && tool == .claude) { modelName = "" }
             // Defer the Keychain read until the user actually selects the
             // OpenAI tool — local/CLI-only users never trigger the macOS
             // Keychain prompt. Mirrors `RemoteTranscriptionSettings.backend`.
             if tool == .openaiCompatible { loadOpenAIAPIKeyIfNeeded() }
+            // Another AI has its own limit, and picking one is an answer to
+            // the notice.
+            noteSuccess()
+            turnOnAutomaticAI()
         }
     }
 
@@ -249,88 +271,21 @@ final class LLMSettings: ObservableObject {
         }
     }
 
-    @Published var nameGenerationEnabled: Bool {
-        didSet { defaults.set(nameGenerationEnabled, forKey: Keys.nameEnabled) }
-    }
-
     @Published var namePrompt: String {
         didSet { defaults.set(namePrompt, forKey: Keys.namePrompt) }
     }
 
-    @Published var postActionEnabled: Bool {
-        didSet { defaults.set(postActionEnabled, forKey: Keys.actionEnabled) }
-    }
-
-    @Published var postActionPrompt: String {
-        didSet { defaults.set(postActionPrompt, forKey: Keys.actionPrompt) }
-    }
-
-    /// Send-to-LLM action only: hand the CLI the recording's sidecar **paths**
-    /// instead of pasting the transcript into the prompt (issue #179).
-    ///
-    /// Off by default, deliberately. Inlining is the shape that works
-    /// everywhere, and reference delivery trades that for fidelity: the `.srt`
-    /// it points at is the only artifact carrying timestamps, and the CLI can
-    /// re-read and seek within a file it opened itself. The cost is a
-    /// dependency on the CLI actually performing the read — which is why this
-    /// governs the *action* and not title generation or the automatic summary.
-    /// Those two run unattended on every recording, so a tool that declines to
-    /// read the file would degrade them silently and permanently; the action is
-    /// user-triggered and its result is shown in a banner, where "it didn't
-    /// read the transcript" is immediately visible.
-    ///
-    /// Scoped per-feature rather than global for the same reason. See
-    /// `actionDeliversTranscriptByPath` for the readiness gate that pairs with
-    /// this switch (`.claude/rules/feature-gates.md`).
-    @Published var actionTranscriptByPath: Bool {
-        didSet {
-            guard actionTranscriptByPath != oldValue else { return }
-            defaults.set(actionTranscriptByPath, forKey: Keys.actionTranscriptByPath)
-        }
-    }
-
-    /// "Enabled AND usable": the user asked for path delivery *and* the
-    /// selected tool can actually read a local file. Per
-    /// `.claude/rules/feature-gates.md` the persisted switch on its own is not
-    /// a readiness signal — a user who turns this on and later switches to the
-    /// OpenAI-compatible endpoint must not start shipping paths to a remote
-    /// endpoint that cannot open them. Callers ask this, never
-    /// `actionTranscriptByPath`.
-    ///
-    /// The stored preference is left untouched by the gate so switching back to
-    /// a CLI restores the user's choice rather than silently losing it.
-    var actionDeliversTranscriptByPath: Bool {
-        actionTranscriptByPath && tool.readsLocalFiles
-    }
-
     /// Value `cliTimeout` falls back to when nothing is persisted, and the
-    /// value Settings → AI Provider's "Reset" restores. Named rather than
+    /// value Settings → AI's "Reset" restores. Named rather than
     /// repeated as a literal so the two can't drift apart.
     static let defaultTimeout: TimeInterval = 300
 
-    /// Maximum wall-clock seconds Mila allows a post-recording LLM call to
-    /// run before killing the subprocess. Applies to title generation, the
-    /// auto-summary, and the Send-action button. Live AI's per-tick timeouts
-    /// are tuned separately and are not affected by this setting.
+    /// The longest one call may take before Mila stops it.
     @Published var cliTimeout: TimeInterval {
         didSet {
             guard cliTimeout != oldValue else { return }
             defaults.set(cliTimeout, forKey: Keys.cliTimeout)
         }
-    }
-
-    /// Master switch for the AUTOMATIC post-recording summary
-    /// (`RecordingSummarizer`). When off, no summary is generated when a
-    /// recording finishes, on launch backfill, or on re-transcription —
-    /// the app behaves as a transcript-only tool. The explicit
-    /// "Regenerate summary" affordance still works on demand; this only
-    /// governs the automatic path.
-    ///
-    /// Defaults to ON (see init) so existing users keep their summaries
-    /// unless they opt out. Surfaced in the "Automatic summary" section of
-    /// Settings → AI Features, alongside the summary prompt it governs.
-    @Published var summaryEnabled: Bool {
-        didSet { defaults.set(summaryEnabled, forKey: Keys.summaryEnabled) }
     }
 
     /// Optional path to a text or Markdown file sent ahead of the summary
@@ -346,72 +301,126 @@ final class LLMSettings: ObservableObject {
         }
     }
 
-    /// Whether Mila asks the LLM, after a recording finishes, which unnamed
-    /// speakers state their own name in the transcript ("Hi, I'm Dana") and
-    /// offers those as one-click suggestions (`SpeakerNameSuggester`,
-    /// issue #348). Only ever SUGGESTS — nothing is renamed, and nothing
-    /// reaches a voice profile, until the user accepts.
-    ///
-    /// **Default: whatever `summaryEnabled` is.** The call sends the same
-    /// transcript to the same provider the automatic summary already does, so
-    /// a user who lets Mila send transcripts automatically gets it, and a user
-    /// who switched automatic sending off (auto-summary off) does not start
-    /// sending them because of an upgrade. Nothing is sent at all unless the
-    /// provider is configured (`isSpeakerNameSuggestionReady`). Until the user
-    /// touches this switch it reads the CURRENT auto-summary value — live, in
-    /// this session and after a relaunch alike; the first explicit flip is
-    /// persisted and wins from then on.
-    var speakerNameSuggestionsEnabled: Bool {
-        get { speakerNameSuggestionsChoice ?? summaryEnabled }
-        set {
-            speakerNameSuggestionsChoice = newValue
-            defaults.set(newValue, forKey: Keys.speakerNameSuggestionsEnabled)
+    // MARK: - Working by itself
+
+    /// Whether Mila may use the AI without being asked: after a recording,
+    /// and at launch for work that was left over.
+    var runsByItself: Bool {
+        isConfigured && !needsAutomaticAINotice && !isPaused
+    }
+
+    /// The user had automatic summaries switched off before the switches
+    /// went away. Nothing runs by itself until they have seen what changed
+    /// and chosen (`turnOnAutomaticAI` or `keepAIOff`).
+    @Published private(set) var needsAutomaticAINotice: Bool
+
+    /// For someone who had summaries off and then turned the AI on: when.
+    /// Recordings from before it are left alone.
+    private(set) var automaticSince: Date?
+
+    func turnOnAutomaticAI(now: Date = Date()) {
+        guard needsAutomaticAINotice else { return }
+        automaticSince = now
+        defaults.set(now.timeIntervalSince1970, forKey: Keys.automaticSince)
+        clearNotice()
+    }
+
+    func keepAIOff() {
+        guard needsAutomaticAINotice else { return }
+        clearNotice()
+        tool = .none
+    }
+
+    private func clearNotice() {
+        defaults.removeObject(forKey: Keys.automaticAINotice)
+        needsAutomaticAINotice = false
+    }
+
+    /// Set while the AI says its usage limit was reached. Mila stops asking
+    /// by itself until then instead of failing once per recording.
+    @Published private(set) var pausedUntil: Date?
+    private var pauseTask: Task<Void, Never>?
+
+    var isPaused: Bool { pausedUntil.map { $0 > Date() } ?? false }
+
+    /// Tells the settings how a call Mila made by itself went wrong.
+    func noteFailure(_ error: Error, pause: TimeInterval = 30 * 60) {
+        guard Self.isUsageLimit(error) else { return }
+        pausedUntil = Date().addingTimeInterval(pause)
+        pauseTask?.cancel()
+        pauseTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(pause))
+            guard !Task.isCancelled else { return }
+            self?.pausedUntil = nil
         }
     }
 
-    /// The user's explicit choice for `speakerNameSuggestionsEnabled`, or nil
-    /// while they have never touched the switch — in which case the effective
-    /// value is the CURRENT `summaryEnabled`, live, not a copy taken at
-    /// launch. `@Published` so a flip re-renders the switch; `summaryEnabled`
-    /// already publishes for the follow-along case.
-    @Published private var speakerNameSuggestionsChoice: Bool?
-
-    /// "Enabled AND ready" for speaker-name suggestions, per
-    /// `.claude/rules/feature-gates.md`: the switch is on and the provider
-    /// can actually be called. The one gate `SpeakerNameSuggester` consults.
-    var isSpeakerNameSuggestionReady: Bool {
-        speakerNameSuggestionsEnabled && isConfigured
+    /// An answer came back, so the limit is over.
+    func noteSuccess() {
+        guard pausedUntil != nil else { return }
+        pauseTask?.cancel()
+        pausedUntil = nil
     }
 
-    /// The model name a background call should pass for `tool`: the
-    /// OpenAI-compatible endpoint's own model name, or Live AI's model
-    /// override for a CLI. One definition for every caller that makes this
-    /// choice (`LiveAISession.kick`, `RecordingSummarizer`,
-    /// `SpeakerNameSuggester`) — sending a CLI model name such as
-    /// "claude-sonnet-4-6" to an OpenAI endpoint 404s (celarent7/mila#4).
-    nonisolated static func backgroundModelName(tool: LLMTool,
-                                                openAIModelName: String,
-                                                liveAIModel: String) -> String {
-        switch tool {
-        case .openaiCompatible:
-            return openAIModelName
-        case .gemini, .agy:
-            // Live AI's default model is a Claude model ID
-            // (`LiveAISettings.defaultModel`), which is not a name the gemini
-            // or agy CLI is documented to accept. Pass no model, so the CLI
-            // uses its own default, unless the user typed a model of their own.
-            return liveAIModel == LiveAISettings.defaultModel ? "" : liveAIModel
-        case .none, .claude, .cursor:
-            return liveAIModel
+    nonisolated static func isUsageLimit(_ error: Error) -> Bool {
+        switch error {
+        case OpenAIRequestError.server(let status, let message):
+            return status == 429 || AIConnector.saysLimitReached(message)
+        case LLMRunnerError.nonZeroExit(_, let output):
+            // The end only: a tool can print the whole prompt back first,
+            // and a meeting may well be about a quota.
+            return AIConnector.saysLimitReached(String(output.suffix(400)))
+        default:
+            return false
         }
     }
 
-    /// Free-text extra CLI arguments appended to EVERY post-recording
-    /// invocation (title suggestion, auto-summary, Send-action) as well as the
-    /// test panel run — lets the user pin a model or pass debug/permission
-    /// flags without us baking in a picker. Tokenized shell-style before being
-    /// passed to the CLI (see `extraArgsTokens`). Live AI is excluded: it pins
-    /// its own model and would clash with a user-supplied `--model`.
+    // MARK: - Model
+
+    /// What a call is for. Names and folders are easy, so they get a
+    /// cheaper model.
+    enum Job { case summary, short }
+
+    /// The model to ask for, or nil for the tool's own choice.
+    func model(for job: Job, liveAI: LiveAISettings) -> String? {
+        if tool == .openaiCompatible { return openAIModelName.isEmpty ? nil : openAIModelName }
+        if liveAI.isManaged(.liveAIModel) { return liveAI.model.isEmpty ? nil : liveAI.model }
+        if !modelName.isEmpty { return modelName }
+        guard tool == .claude, !extraArgsTokens.contains(where: { $0 == "--model" || $0.hasPrefix("--model=") })
+        else { return nil }
+        return job == .summary ? "sonnet" : "haiku"
+    }
+
+    /// Models used to be chosen in Live AI. Moves that choice here, where
+    /// Settings shows it. Call at launch.
+    func adoptModel(from liveAI: LiveAISettings) {
+        guard !liveAI.isManaged(.liveAIModel), !liveAI.model.isEmpty,
+              liveAI.model != LiveAISettings.defaultModel else { return }
+        if modelName.isEmpty { modelName = liveAI.model }
+        liveAI.model = LiveAISettings.defaultModel
+    }
+
+    // MARK: - Asking
+
+    /// What the user wrote about themselves and their work. Sent before every
+    /// prompt, so names and terms come out right.
+    @Published var aboutMe: String {
+        didSet {
+            guard aboutMe != oldValue else { return }
+            defaults.set(aboutMe, forKey: Keys.aboutMe)
+        }
+    }
+
+    /// The model the user picked. Empty means automatic, see `model(for:)`.
+    @Published var modelName: String {
+        didSet {
+            guard modelName != oldValue else { return }
+            defaults.set(modelName, forKey: Keys.modelName)
+        }
+    }
+
+    /// Extra arguments added every time Mila runs the tool, written as in a
+    /// shell (see `extraArgsTokens`).
     @Published var extraArgs: String {
         didSet {
             guard extraArgs != oldValue else { return }
@@ -461,34 +470,26 @@ final class LLMSettings: ObservableObject {
         }
     }
 
-    /// Apply a provider preset: fills the base URL + model fields only when
-    /// they are empty or still carry the *previous* preset's default, so a
-    /// user's custom value survives a preset change. The provider itself is
-    /// always updated (and persisted via `openAIProvider.didSet`).
-    ///
-    /// `previous` MUST be the provider value *before* this change. In the
-    /// Settings UI the `Picker` binding updates `openAIProvider` to the new
-    /// preset **before** `.onChange` fires, so `openAIProvider` is already
-    /// the new value by the time this runs — re-reading it here would
-    /// compare against the *new* preset and never overwrite the field, so
-    /// switching OpenAI→Groq would leave the endpoint pointed at OpenAI.
-    /// The Picker's `.onChange(old, new)` passes the real previous value
-    /// explicitly (issue celarent7/mila#2).
-    func applyPreset(_ newPreset: OpenAIProvider, previous: OpenAIProvider) {
-        openAIProvider = newPreset
-        if openAIBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || openAIBaseURL == previous.baseURL {
-            openAIBaseURL = newPreset.baseURL
+    /// "Another model" as it is used now. Settings edits a copy and stores it
+    /// only after the model answered.
+    var endpoint: ModelEndpoint {
+        get {
+            ModelEndpoint(provider: openAIProvider, address: openAIBaseURL,
+                          model: openAIModelName, key: openAIAPIKey)
         }
-        if openAIModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || openAIModelName == previous.defaultModelName {
-            openAIModelName = newPreset.defaultModelName
+        set {
+            // Else an emptied key would be read back from the Keychain.
+            loadOpenAIAPIKeyIfNeeded()
+            openAIProvider = newValue.provider
+            openAIBaseURL = newValue.address
+            openAIModelName = newValue.model
+            openAIAPIKey = newValue.key
         }
     }
 
     /// Whether a blank API key makes the configured endpoint unusable, so
-    /// `isConfigured` must report "not ready" rather than let auto-title /
-    /// auto-summary fire requests that are guaranteed to come back 401.
+    /// `isConfigured` must report "not ready" rather than let the summary and
+    /// the name fire requests that are guaranteed to come back 401.
     ///
     /// Mirrors `RemoteTranscriptionSettings.requiresAPIKey`: a *named hosted*
     /// preset (OpenAI, Groq, OpenRouter, DeepSeek, Ollama Cloud) always needs a
@@ -507,10 +508,9 @@ final class LLMSettings: ObservableObject {
         }
     }
 
-    /// Convenience the UI uses to decide whether to surface the rename /
-    /// run-action buttons at all. "Enabled AND ready" (per
+    /// Whether an AI is connected. "Enabled AND ready" (per
     /// `.claude/rules/feature-gates.md`): the OpenAI tool needs a non-blank
-    /// base URL AND a non-blank model name — without a model, auto-title/summary
+    /// base URL AND a non-blank model name — without a model, every call
     /// would launch HTTP requests guaranteed to fail (issue celarent7/mila#3/#4,
     /// CodeRabbit #3) — plus an API key whenever the selected provider is a
     /// named hosted one (see `requiresAPIKeyForReadiness`). Local/anonymous and
@@ -535,61 +535,25 @@ final class LLMSettings: ObservableObject {
     /// (executable path, extra args) render only when this is false.
     var isOpenAICompatible: Bool { tool == .openaiCompatible }
 
-    /// Label for the timeout row. Drops the "CLI" qualifier for the OpenAI
-    /// path, where the timeout bounds an HTTP request, not a process
-    /// (AC-UI-04).
-    var timeoutLabel: String { isOpenAICompatible ? "Timeout" : "CLI timeout" }
-
-    /// True when Live AI must NOT run for this tool (Phase 9, Option C).
-    /// Remote OpenAI-compatible endpoints re-bill the full transcript every
-    /// stateless tick with no prompt-cache discount, so Live AI is gated to
-    /// *local* endpoints only (localhost / loopback / `.local`). Local ones
-    /// are free and run the existing stateless `kick()` branch. Reuses the
-    /// Phase 8 `OpenAILocality.isLocal` host helper (same one the privacy
-    /// disclaimer uses) rather than duplicating the classification.
-    var liveAIDisabledByRemoteOpenAI: Bool {
-        guard tool == .openaiCompatible else { return false }
-        return !OpenAILocality.isLocal(baseURL: openAIBaseURL)
-    }
-
     // MARK: - Test / diagnostics
     //
-    // Backing state for the Settings → AI Provider "Test" panel. The transcript /
+    // Backing state for the Settings → AI "Test" panel. The transcript /
     // result here are an ephemeral scratch area for answering "why isn't my
     // LLM working?" — they're not persisted (the extra-args the test uses ARE
     // persisted; see `extraArgs` above). Kept on the app-lifetime settings
     // object (not view @State) so the result survives tab switches while the
     // Settings window is open.
 
-    /// Which configured prompt the test runs.
-    enum TestPromptKind: String, CaseIterable, Identifiable {
-        case name
-        case action
-        var id: String { rawValue }
-        var label: String {
-            switch self {
-            case .name:   return "Name suggestion"
-            case .action: return "Action"
-            }
-        }
-    }
-
-    @Published var testPromptKind: TestPromptKind = .name
     /// Editable transcript fed to the test run; prefilled with a short sample
     /// meeting so the button works on a fresh install with one click.
     @Published var testTranscript: String = LLMSettings.sampleTranscript
     @Published private(set) var isTesting = false
     @Published private(set) var lastTestResult: LLMTestResult?
 
-    /// The prompt the test will actually send, given the current selection.
-    var testPrompt: String {
-        testPromptKind == .name ? namePrompt : postActionPrompt
-    }
-
     /// Run the configured prompt against the sample transcript and stash the
     /// full result (command + streams + exit code) for the UI to render.
-    func runTest() async {
-        // A fast double-tap can enqueue two `Task { await runTest() }` calls
+    func runTest(liveAI: LiveAISettings) async {
+        // A fast double-tap can enqueue two `Task { await runTest(…) }` calls
         // before the button re-renders disabled — bail on the second so we
         // don't spawn duplicate subprocesses or let a late finisher overwrite
         // a newer result.
@@ -597,19 +561,13 @@ final class LLMSettings: ObservableObject {
         isTesting = true
         lastTestResult = nil
         defer { isTesting = false }
-        // Only the OpenAI path needs a model from settings (the CLIs pick their
-        // own); passing `openAIModelName` here lets the test panel exercise the
-        // exact endpoint+model the user configured without an executable path.
-        let model: String? = (tool == .openaiCompatible)
-            ? (openAIModelName.isEmpty ? nil : openAIModelName)
-            : nil
         let result = await LLMRunner.diagnose(
             tool: tool,
-            prompt: testPrompt,
+            prompt: namePrompt,
             transcript: testTranscript,
             extraArgs: extraArgsTokens,
             executablePathOverride: executablePath.isEmpty ? nil : executablePath,
-            model: model,
+            model: model(for: .short, liveAI: liveAI),
             // Use the same timeout real runs use so the test faithfully
             // reproduces production behaviour — including letting the user
             // confirm that raising the timeout fixes a slow agentic run.
@@ -650,25 +608,15 @@ final class LLMSettings: ObservableObject {
         let rawTool = defaults.string(forKey: Keys.tool) ?? LLMTool.none.rawValue
         self.tool = LLMTool(rawValue: rawTool) ?? .none
         self.executablePath = defaults.string(forKey: Keys.executablePath) ?? ""
-        self.nameGenerationEnabled = defaults.bool(forKey: Keys.nameEnabled)
         self.namePrompt = defaults.string(forKey: Keys.namePrompt) ?? Self.defaultNamePrompt
-        self.postActionEnabled = defaults.bool(forKey: Keys.actionEnabled)
-        self.postActionPrompt = defaults.string(forKey: Keys.actionPrompt) ?? Self.defaultActionPrompt
-        // Default-OFF, so a plain `bool` read is the right one here (unlike
-        // `summaryEnabled` below): "key absent" and "user said no" mean the
-        // same thing, and inlining must stay the behaviour nobody opted into.
-        self.actionTranscriptByPath = defaults.bool(forKey: Keys.actionTranscriptByPath)
-        // Default-on: a bare `defaults.bool` would read false for users who
-        // have never seen this key, silently disabling summaries for
-        // everyone on upgrade. Treat "key absent" as true.
-        self.summaryEnabled = (defaults.object(forKey: Keys.summaryEnabled) as? Bool) ?? true
         self.summaryContextFile = defaults.string(forKey: Keys.summaryContextFile) ?? ""
-        // Absent → nil → the switch follows auto-summary, live (see
-        // `speakerNameSuggestionsEnabled`).
-        self.speakerNameSuggestionsChoice =
-            defaults.object(forKey: Keys.speakerNameSuggestionsEnabled) as? Bool
         self.cliTimeout = (defaults.object(forKey: Keys.cliTimeout) as? Double) ?? Self.defaultTimeout
         self.extraArgs = defaults.string(forKey: Keys.extraArgs) ?? ""
+        self.aboutMe = defaults.string(forKey: Keys.aboutMe) ?? ""
+        self.modelName = defaults.string(forKey: Keys.modelName) ?? ""
+        self.needsAutomaticAINotice = Self.migrateSwitches(in: defaults)
+        self.automaticSince = (defaults.object(forKey: Keys.automaticSince) as? Double)
+            .map(Date.init(timeIntervalSince1970:))
 
         self.openAIProvider = OpenAIProvider(rawValue:
             defaults.string(forKey: Keys.openAIProvider) ?? "") ?? .custom
@@ -679,6 +627,21 @@ final class LLMSettings: ObservableObject {
         self.openAIAPIKey = ""
         if tool == .openaiCompatible { loadOpenAIAPIKeyIfNeeded() }
     }
+
+    /// The separate switches are gone (#503). Removes their keys, and returns
+    /// whether the user has to be told first, because they had summaries off.
+    private static func migrateSwitches(in defaults: UserDefaults) -> Bool {
+        let hasAI = LLMTool(rawValue: defaults.string(forKey: Keys.tool) ?? "") ?? .none != .none
+        if hasAI, defaults.object(forKey: Keys.oldSummarySwitch) as? Bool == false {
+            defaults.set(true, forKey: Keys.automaticAINotice)
+        }
+        for key in Keys.oldSwitches { defaults.removeObject(forKey: key) }
+        return defaults.bool(forKey: Keys.automaticAINotice)
+    }
+
+    /// Reads the stored key before the user edits it in "Another model".
+    /// Not done sooner, because reading the Keychain can show a prompt.
+    func loadStoredEndpointKey() { loadOpenAIAPIKeyIfNeeded() }
 
     /// Lazily read the OpenAI API key from the Keychain the first time the
     /// OpenAI tool becomes active. Idempotent (guarded by
@@ -706,34 +669,22 @@ final class LLMSettings: ObservableObject {
     /// genuinely has that integration wired up.
     static let defaultNamePrompt =
         "Read the transcript below and reply with a 3–6 word title for it. Respond with just the title — no quotes, no punctuation, no preamble."
-    static let defaultActionPrompt =
-        "Summarize the transcript below as bullet points."
-
-    /// Example pairs surfaced in the Settings UI as a "you could try…" hint.
-    static let nameExamples: [String] = [
-        "Read the transcript below and reply with a 3–6 word title — no quotes, no punctuation.",
-        "If you have my Mac calendar configured, use the title of the current event; otherwise summarise the transcript in 3–6 words.",
-        "Extract the most-mentioned topic from the transcript and use it as the title (3–6 words)."
-    ]
-    static let actionExamples: [String] = [
-        "Summarize this and email the summary to the meeting attendees.",
-        "Extract action items as a Markdown checklist and append to my daily note.",
-        "Translate this transcript to English and copy to my clipboard."
-    ]
 
     private enum Keys {
         static let tool = "llm.tool"
         static let executablePath = "llm.executablePath"
-        static let nameEnabled = "llm.name.enabled"
         static let namePrompt = "llm.name.prompt"
-        static let actionEnabled = "llm.action.enabled"
-        static let actionPrompt = "llm.action.prompt"
-        static let actionTranscriptByPath = "llm.action.transcriptByPath"
-        static let summaryEnabled = "llm.summary.enabled"
         static let summaryContextFile = "llm.summary.contextFile"
-        static let speakerNameSuggestionsEnabled = "llm.speakerNames.enabled"
+        static let automaticAINotice = "llm.automaticAINotice.pending"
+        static let automaticSince = "llm.automatic.since"
+        static let oldSummarySwitch = "llm.summary.enabled"
+        static let oldSwitches = [oldSummarySwitch, "llm.name.enabled", "llm.action.enabled",
+                                  "llm.action.prompt", "llm.action.transcriptByPath",
+                                  "llm.speakerNames.enabled"]
         static let cliTimeout = "llm.cli.timeout"
         static let extraArgs = "llm.extraArgs"
+        static let aboutMe = "llm.about"
+        static let modelName = "llm.model"
         static let openAIProvider = "llm.openai.provider"
         static let openAIBaseURL = "llm.openai.baseURL"
         static let openAIModelName = "llm.openai.modelName"

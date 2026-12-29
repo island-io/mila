@@ -107,7 +107,7 @@ final class MicrophoneRecorderTests: XCTestCase {
         let text = MicrophoneError.bringUpTimedOut(device: "AirPods 4", timeout: 12).localizedDescription
         XCTAssertTrue(text.contains("“AirPods 4”"), text)
         XCTAssertTrue(text.contains("12 seconds"), text)
-        XCTAssertTrue(text.contains("Settings → Audio"), text)
+        XCTAssertTrue(text.contains("Settings → Recording"), text)
         XCTAssertFalse(text.contains("MicrophoneError"), "fell back to Foundation's generic text: \(text)")
     }
 
@@ -119,7 +119,7 @@ final class MicrophoneRecorderTests: XCTestCase {
     func test_no_input_device_error_is_user_readable() {
         let text = MicrophoneError.noInputDevice.localizedDescription
         XCTAssertFalse(text.contains("MicrophoneError"), text)
-        XCTAssertTrue(text.contains("Settings → Audio"), text)
+        XCTAssertTrue(text.contains("Settings → Recording"), text)
     }
 
     /// The bug being prevented: even if the bring-up *thread* is wedged on

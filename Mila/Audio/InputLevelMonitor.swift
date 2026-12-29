@@ -21,7 +21,7 @@ final class InputLevelMonitor: ObservableObject {
     /// The level itself lives on its own `ObservableObject` — see
     /// `RecordingMeters` for the reasoning. This monitor is a `@StateObject`
     /// on `MilaApp`, and the tap publishes ~47 times a second while the
-    /// Settings → Audio meter is open; as a `@Published` property here each
+    /// Settings → Recording meter is open; as a `@Published` property here each
     /// tick re-evaluated the App `body` and re-diffed every scene. The
     /// `LevelMeterView` observes `meter`; the passthrough is for one-shot
     /// reads and does not subscribe.

@@ -4,14 +4,9 @@ import UniformTypeIdentifiers
 enum SidebarSelection: Hashable {
     case home
     case queue
-    /// Lower-priority entry points (Open Files / App Audio / Subtitle
-    /// Video) live behind a single "More" page so Home stays focused
-    /// on the one big Record button.
-    case more
     case category(HistoryCategory)
-    /// Catch-all view for recordings the user hasn't filed anywhere
-    /// yet — labelled "All Transcriptions" in the sidebar so users
-    /// immediately know it's the place to look for transcripts.
+    /// "All recordings": everything that isn't in the trash. A recording
+    /// dropped on it is taken out of its folder.
     case defaultFolder
     case folder(String)
     case recording(Recording.ID)
@@ -19,8 +14,7 @@ enum SidebarSelection: Hashable {
 
 extension SidebarSelection {
     /// Where the detail pane goes once the open recording is moved to the
-    /// trash: the folder it was filed in, or All Transcriptions (an unfiled
-    /// recording's row in the sidebar sits under it).
+    /// trash: the folder it was filed in, or All recordings.
     static func afterTrashing(_ recording: Recording, folders: [String]) -> SidebarSelection {
         if let folder = recording.folder, folders.contains(folder) {
             return .folder(folder)
@@ -68,110 +62,132 @@ struct SidebarView: View {
     /// open instead of silently no-op'ing and closing.
     @State private var renameError: String?
 
-    /// Whether the "All Transcriptions" section is expanded to show its
+    /// Whether the "All recordings" row is expanded to show its
     /// recordings inline. Persisted so the user's choice survives app
     /// launches (issue #28).
     @AppStorage("sidebar.allTranscriptions.expanded")
     private var allTranscriptionsExpanded = false
 
+    /// The row drawn as selected. While a recording is open that is the place
+    /// it is in, unless the recording has a row of its own here.
+    private func highlighted(in all: [Recording]) -> SidebarSelection? {
+        guard case .recording(let id) = selection, !allTranscriptionsExpanded,
+              let recording = all.first(where: { $0.id == id }) else { return selection }
+        return recording.folder.map(SidebarSelection.folder) ?? .defaultFolder
+    }
+
     var body: some View {
-        List(selection: $selection) {
-            Section {
-                Label("Home", systemImage: "house")
-                    .tag(SidebarSelection.home)
-                Label("Queue", systemImage: "list.bullet.rectangle")
-                    .tag(SidebarSelection.queue)
-                Label("More", systemImage: "ellipsis.circle")
-                    .tag(SidebarSelection.more)
-            }
+        let all = store.recordings(in: .transcriptions)
+        let shown = highlighted(in: all)
+        let folderCounts = Dictionary(grouping: all.compactMap(\.folder), by: { $0 }).mapValues(\.count)
+        let queued = all.count { $0.status == .running || $0.status == .pending }
 
-            Section("Folders") {
-                // "All Transcriptions" is a virtual folder for unfiled
-                // recordings (folder == nil). Lives under "Folders" but is
-                // labeled descriptively so first-time users know that's
-                // where their transcripts show up.
-                //
-                // It doubles as a collapsible section (issue #28): the
-                // disclosure triangle expands an inline list of the
-                // recordings so the user can jump straight to one without
-                // first landing on the all-recordings page. Tapping the
-                // row body still navigates to that page (tag ==
-                // .defaultFolder); only the triangle toggles expansion.
-                let unfiled = store.unfiledRecordings()
-                AllTranscriptionsRow(
-                    expanded: $allTranscriptionsExpanded,
-                    hasRecordings: !unfiled.isEmpty
-                ) { payload in
-                    if let ids = payload?.ids {
-                        store.assign(ids: Set(ids), toFolder: nil)
+        VStack(spacing: 0) {
+            List(selection: $selection) {
+                Section {
+                    SidebarLabel(icon: .home, title: "Home", isSelected: selection == .home)
+                        .tag(SidebarSelection.home)
+                        .sidebarRow(selected: selection == .home)
+                    // Only while there is something to see in it, or it is open.
+                    if queued > 0 || selection == .queue {
+                        SidebarLabel(icon: .wave, title: "Transcribing", count: queued,
+                                     isSelected: selection == .queue)
+                            .tag(SidebarSelection.queue)
+                            .sidebarRow(selected: selection == .queue)
+                            .accessibilityIdentifier("sidebar.queue")
                     }
-                }
-
-                if allTranscriptionsExpanded {
-                    ForEach(unfiled) { rec in
-                        RecordingSubRow(recording: rec, selection: $selection)
-                    }
-                }
-
-                ForEach(store.folders, id: \.self) { name in
-                    folderRow(label: name,
-                              systemImage: "folder",
-                              selection: .folder(name),
-                              identifier: "sidebar.folder.\(name)") { payload in
+                    // Doubles as a collapsible section (issue #28): the
+                    // disclosure triangle lists the recordings inline, so the
+                    // user can jump straight to one. Tapping the row itself
+                    // opens the full list; only the triangle toggles expansion.
+                    AllRecordingsRow(
+                        expanded: $allTranscriptionsExpanded,
+                        count: all.count,
+                        isSelected: shown == .defaultFolder
+                    ) { payload in
                         if let ids = payload?.ids {
-                            store.assign(ids: Set(ids), toFolder: name)
+                            store.assign(ids: Set(ids), toFolder: nil)
                         }
                     }
-                    .contextMenu {
-                        Button("Rename Folder…") {
-                            renameDraft = name
-                            renameError = nil
-                            renameTarget = name
+
+                    if allTranscriptionsExpanded {
+                        ForEach(all) { rec in
+                            RecordingSubRow(recording: rec, selection: $selection)
                         }
-                        Button("Delete Folder", role: .destructive) {
-                            store.deleteFolder(name)
-                            if case .folder(let sel) = selection, sel == name {
-                                selection = .defaultFolder
+                    }
+
+                    // A plain row, not a Section header: macOS paints sidebar
+                    // section headers as decorations and doesn't reliably
+                    // send clicks to a button inside one.
+                    HStack {
+                        Text("Folders")
+                            .font(Theme.small.weight(.medium))
+                        Spacer()
+                        Button {
+                            newFolderName = ""
+                            showingNewFolderSheet = true
+                        } label: {
+                            MilaIcon.plus.view(size: 15)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("New folder")
+                        .accessibilityLabel("New folder")
+                        .accessibilityIdentifier("sidebar.folders.new")
+                    }
+                    .foregroundStyle(Theme.muted)
+                    .padding(.top, 16)
+                    .padding(.leading, 2)
+                    .padding(.trailing, 4)
+                    .selectionDisabled()
+
+                    ForEach(store.folders, id: \.self) { name in
+                        folderRow(label: name,
+                                  count: folderCounts[name] ?? 0,
+                                  selection: .folder(name),
+                                  isSelected: shown == .folder(name),
+                                  identifier: "sidebar.folder.\(name)") { payload in
+                            if let ids = payload?.ids {
+                                store.assign(ids: Set(ids), toFolder: name)
+                            }
+                        }
+                        .contextMenu {
+                            Button("Rename Folder…") {
+                                renameDraft = name
+                                renameError = nil
+                                renameTarget = name
+                            }
+                            Button("Delete Folder", role: .destructive) {
+                                store.deleteFolder(name)
+                                if case .folder(let sel) = selection, sel == name {
+                                    selection = .defaultFolder
+                                }
                             }
                         }
                     }
                 }
+            }
+            .listStyle(.sidebar)
+            // (The sidebar's color used to drift to match whatever was
+            // behind the window because macOS draws it with a
+            // `.behindWindow`-blended NSVisualEffectView. The fix is in
+            // the AppDelegate's applyChrome — it walks the split view's
+            // sidebar pane and switches the visual-effect view to
+            // `.withinWindow` so the material no longer samples
+            // cross-app content. We don't slap a solid SwiftUI background
+            // here because that flattens the floating-card look that
+            // macOS Tahoe gives the sidebar.)
 
-                // The new-folder trigger lives as a plain List row instead of
-                // a Section-header button: SwiftUI's macOS sidebar paints
-                // section headers as decorations and does not route hit-tests
-                // there reliably (the XCUITest run on macos-15 could find the
-                // button by identifier but the click never produced a sheet).
-                Label("New Folder…", systemImage: "plus.circle")
-                    .foregroundStyle(.secondary)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        newFolderName = ""
-                        showingNewFolderSheet = true
-                    }
-                    .accessibilityIdentifier("sidebar.folders.new")
-            }
+            // Below the list rather than inset over it: an inset needs a
+            // background to hide the rows scrolling under it, and that shows
+            // as a darker box in the sidebar.
+            SidebarFooter(selection: $selection,
+                          trashCount: store.recordings(in: .recentlyDeleted).count)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
         }
-        .listStyle(.sidebar)
-        // (The sidebar's color used to drift to match whatever was
-        // behind the window because macOS draws it with a
-        // `.behindWindow`-blended NSVisualEffectView. The fix is in
-        // the AppDelegate's applyChrome — it walks the split view's
-        // sidebar pane and switches the visual-effect view to
-        // `.withinWindow` so the material no longer samples
-        // cross-app content. We don't slap a solid SwiftUI background
-        // here because that flattens the floating-card look that
-        // macOS Tahoe gives the sidebar.)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                Divider()
-                SidebarFooter(selection: $selection,
-                              trashCount: store.recordings(in: .recentlyDeleted).count)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-            }
-            .background(.bar)
-        }
+        .floatingSidebar()
         .sheet(isPresented: $showingNewFolderSheet) {
             FolderNameSheet(
                 title: "New Folder",
@@ -214,6 +230,59 @@ struct SidebarView: View {
     }
 }
 
+private extension View {
+    /// Solid green with white text when selected, a soft green while a
+    /// recording is dragged over it.
+    func sidebarRow(selected: Bool, targeted: Bool = false) -> some View {
+        // The list insets its rows a little less than the footer's.
+        padding(.leading, 2.5).padding(.trailing, 1)
+        .listRowBackground(
+            RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous)
+                .fill(selected ? Theme.fill : (targeted ? Theme.softFill : .clear))
+                .padding(.horizontal, 10)
+        )
+    }
+}
+
+/// Icon, name and count, the same in every sidebar row. Sets its own colors:
+/// a `Label` here takes the system's tint, which grays out with the window.
+private struct SidebarLabel<Accessory: View>: View {
+    let icon: MilaIcon
+    let title: String
+    var count = 0
+    var isSelected = false
+    @ViewBuilder var accessory: Accessory
+
+    var body: some View {
+        HStack(spacing: 9) {
+            icon.view()
+                .foregroundStyle(isSelected ? Color.white : Theme.muted)
+            Text(title)
+                .font(isSelected ? Theme.text.weight(.medium) : Theme.text)
+                .foregroundStyle(isSelected ? Color.white : Theme.ink)
+                .lineLimit(1)
+                .accessibilityValue(count > 0 ? "\(count)" : "")
+            Spacer(minLength: 0)
+            Group {
+                accessory
+                if count > 0 {
+                    Text("\(count)")
+                        .font(Theme.small.monospacedDigit())
+                        // Read as the name's value, not as a second element.
+                        .accessibilityHidden(true)
+                }
+            }
+            .foregroundStyle(isSelected ? Color.white : Theme.muted)
+        }
+    }
+}
+
+extension SidebarLabel where Accessory == EmptyView {
+    init(icon: MilaIcon, title: String, count: Int = 0, isSelected: Bool = false) {
+        self.init(icon: icon, title: title, count: count, isSelected: isSelected) { EmptyView() }
+    }
+}
+
 private struct FolderRenameTarget: Identifiable {
     let name: String
     var id: String { name }
@@ -229,13 +298,15 @@ extension SidebarView {
     /// a subtle background tint so the user gets feedback while dragging.
     @ViewBuilder
     func folderRow(label: String,
-                   systemImage: String,
+                   count: Int,
                    selection: SidebarSelection,
+                   isSelected: Bool,
                    identifier: String,
                    onDrop: @escaping (RecordingDragPayload?) -> Void) -> some View {
         FolderRow(label: label,
-                  systemImage: systemImage,
+                  count: count,
                   selection: selection,
+                  isSelected: isSelected,
                   identifier: identifier,
                   onDrop: onDrop)
     }
@@ -252,18 +323,16 @@ extension SidebarView {
 /// a sidebar.
 private struct FolderRow: View {
     let label: String
-    let systemImage: String
+    let count: Int
     let selection: SidebarSelection
+    let isSelected: Bool
     let identifier: String
     let onDrop: (RecordingDragPayload?) -> Void
 
     @State private var isTargeted = false
 
     var body: some View {
-        HStack(spacing: 6) {
-            Label(label, systemImage: systemImage)
-            Spacer(minLength: 0)
-        }
+        SidebarLabel(icon: .folder, title: label, count: count, isSelected: isSelected)
         .contentShape(Rectangle())
         .dropDestination(for: RecordingDragPayload.self) { items, _ in
             guard let first = items.first else { return false }
@@ -272,52 +341,47 @@ private struct FolderRow: View {
         } isTargeted: { isTargeted = $0 }
         .tag(selection)
         .accessibilityIdentifier(identifier)
-        .listRowBackground(
-            isTargeted
-                ? Color.accentColor.opacity(0.18)
-                : Color.clear
-        )
+        .sidebarRow(selected: isSelected, targeted: isTargeted)
     }
 }
 
-/// Header row for the collapsible "All Transcriptions" section (issue #28).
+/// Header row for the collapsible "All recordings" list (issue #28).
 ///
 /// Mirrors `FolderRow` (selectable + drop destination for unfiling a dragged
-/// recording) but prefixes a disclosure triangle that toggles the inline
+/// recording) but adds a disclosure triangle that toggles the inline
 /// recording list independently of selection. The triangle is a `.plain`
 /// Button so clicking it flips `expanded` without also selecting the row;
 /// clicking anywhere else on the row falls through to List selection and
 /// navigates to `.defaultFolder`, exactly as the old plain row did.
-private struct AllTranscriptionsRow: View {
+private struct AllRecordingsRow: View {
     @Binding var expanded: Bool
-    /// When there are no unfiled recordings the triangle is hidden (but its
-    /// space is kept) so the label stays aligned with the sibling folders.
-    let hasRecordings: Bool
+    let count: Int
+    let isSelected: Bool
     let onDrop: (RecordingDragPayload?) -> Void
 
     @State private var isTargeted = false
+    @State private var hovering = false
 
     var body: some View {
-        HStack(spacing: 6) {
+        SidebarLabel(icon: .tray, title: "All recordings", count: count, isSelected: isSelected) {
             Button {
                 withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
             } label: {
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.secondary)
-                    .rotationEffect(.degrees(expanded ? 90 : 0))
-                    .frame(width: 12, height: 12)
+                MilaIcon.chevronDown.view(size: 13)
+                    .rotationEffect(.degrees(expanded ? 0 : -90))
+                    .frame(width: 18, height: 18)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(!hasRecordings)
-            .opacity(hasRecordings ? 1 : 0)
+            // Always shown while open, so an open list can be closed; the
+            // rest of the time only on hover, to keep the row quiet.
+            .opacity(count > 0 && (hovering || expanded) ? 1 : 0)
+            .disabled(count == 0)
             .help(expanded ? "Hide recordings" : "Show recordings")
+            .accessibilityLabel(expanded ? "Hide recordings" : "Show recordings")
             .accessibilityIdentifier("sidebar.folder.default.disclosure")
-
-            Label("All Transcriptions", systemImage: "tray.full")
-            Spacer(minLength: 0)
         }
+        .onHover { hovering = $0 }
         .contentShape(Rectangle())
         .dropDestination(for: RecordingDragPayload.self) { items, _ in
             guard let first = items.first else { return false }
@@ -326,44 +390,44 @@ private struct AllTranscriptionsRow: View {
         } isTargeted: { isTargeted = $0 }
         .tag(SidebarSelection.defaultFolder)
         .accessibilityIdentifier("sidebar.folder.default")
-        .listRowBackground(
-            isTargeted
-                ? Color.accentColor.opacity(0.18)
-                : Color.clear
-        )
+        .sidebarRow(selected: isSelected, targeted: isTargeted)
     }
 }
 
-/// Inline sub-row shown under an expanded "All Transcriptions" (issue #28):
+/// Inline sub-row shown under an expanded "All recordings" (issue #28):
 /// the recording title as primary text with a smaller, gray timestamp
 /// beneath it. Tagged `.recording(id)` so List selection drives navigation
 /// straight to the transcript page, and `.draggable` so it can still be
 /// filed into a folder by dragging — same payload the history rows use.
 ///
 /// Carries the same per-recording `.recordingContextMenu` as the
-/// All Transcripts list so right-click works here too (issue #62): the menu
+/// recordings lists so right-click works here too (issue #62): the menu
 /// needs the shared `selection` binding to navigate away if the currently
 /// open recording is deleted from the row.
 private struct RecordingSubRow: View {
     let recording: Recording
     @Binding var selection: SidebarSelection?
 
+    private var isSelected: Bool { selection == .recording(recording.id) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(recording.title)
-                .font(.callout)
+                .font(Theme.small)
+                .foregroundStyle(isSelected ? Color.white : recording.isNameTemporary ? Theme.muted : Theme.ink)
                 .lineLimit(1)
             Text(recording.createdAt,
                  format: .dateTime.month().day().hour().minute())
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(isSelected ? Color.white.opacity(0.8) : Theme.muted)
         }
         // Indent so the sub-rows read as children of the section header
         // rather than peers of the folder rows.
-        .padding(.leading, 18)
+        .padding(.leading, 26)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .tag(SidebarSelection.recording(recording.id))
+        .sidebarRow(selected: isSelected)
         .draggable(RecordingDragPayload(id: recording.id))
         .recordingContextMenu(recording: recording, selection: $selection)
         .accessibilityIdentifier("sidebar.recording.\(recording.title)")
@@ -426,9 +490,10 @@ struct FolderNameSheet: View {
                 Spacer()
                 Button("Cancel", action: onCancel)
                     .keyboardShortcut(.cancelAction)
+                    .buttonStyle(.milaNormal)
                 Button(confirmLabel, action: onConfirm)
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.milaPrimary)
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityIdentifier("folder.name.confirm")
             }
@@ -447,6 +512,8 @@ private struct SidebarFooter: View {
     let trashCount: Int
 
     @EnvironmentObject private var store: RecordingStore
+    @EnvironmentObject private var llm: LLMSettings
+    @EnvironmentObject private var guide: SetupGuide
     @State private var trashTargeted = false
 
     var body: some View {
@@ -456,18 +523,17 @@ private struct SidebarFooter: View {
         // less-frequently-used row beneath it. The previous order
         // (Trash on top, Settings on bottom) put the destructive row
         // higher than the system row, which felt inverted.
-        VStack(alignment: .leading, spacing: 4) {
-            SettingsLink {
-                HStack(spacing: 8) {
-                    Image(systemName: "gear")
-                        .frame(width: 18)
-                    Text("Settings")
-                        .font(.callout)
-                    Spacer()
+        VStack(alignment: .leading, spacing: 0) {
+            if !llm.isConfigured {
+                Button { guide.open(at: .ai) } label: {
+                    SidebarLabel(icon: .star, title: "Connect AI").modifier(FooterRow())
                 }
-                .padding(.vertical, 4)
-                .padding(.horizontal, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("sidebar.connectAI")
+            }
+            SettingsLink {
+                SidebarLabel(icon: .gear, title: "Settings")
+                    .modifier(FooterRow())
             }
             // GUI tests open Settings through this row rather than through
             // `Cmd+,`: a synthesised menu-key event needs the app to be
@@ -475,41 +541,16 @@ private struct SidebarFooter: View {
             // click on a real element is not.
             .accessibilityIdentifier("sidebar.settings.link")
             .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
 
             Button {
                 selection = .category(.recentlyDeleted)
             } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "trash")
-                        .frame(width: 18)
-                    Text("Trash")
-                        .font(.callout)
-                    Spacer()
-                    if trashCount > 0 {
-                        Text("\(trashCount)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
-                    }
-                }
-                .padding(.vertical, 4)
-                .padding(.horizontal, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    trashTargeted
-                        ? Color.red.opacity(0.18)
-                        : (isSelectingTrash
-                           ? Color.accentColor.opacity(0.18)
-                           : Color.clear),
-                    in: RoundedRectangle(cornerRadius: 6)
-                )
-                .contentShape(Rectangle())
+                SidebarLabel(icon: .trash, title: "Trash", count: trashCount, isSelected: isSelectingTrash)
+                    .modifier(FooterRow(fill: isSelectingTrash
+                                        ? Theme.fill
+                                        : (trashTargeted ? Color.red.opacity(0.18) : nil)))
             }
             .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
             .accessibilityIdentifier("sidebar.trash")
             .dropDestination(for: RecordingDragPayload.self) { items, _ in
                 store.softDelete(ids: Set(items.flatMap(\.ids))) > 0
@@ -520,6 +561,22 @@ private struct SidebarFooter: View {
     private var isSelectingTrash: Bool {
         if case .category(.recentlyDeleted) = selection { return true }
         return false
+    }
+}
+
+/// The row shape the list above draws for itself: same height, inset and hover.
+private struct FooterRow: ViewModifier {
+    var fill: Color?
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 8)
+            .frame(height: 31)
+            .background(fill ?? (hovering ? Theme.hover : .clear),
+                        in: RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
     }
 }
 

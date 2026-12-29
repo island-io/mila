@@ -244,6 +244,15 @@ enum SummaryPromptContext {
         return body.isEmpty ? .empty : .ready(body)
     }
 
+    /// What the user wrote in "About you and your work", followed by their
+    /// context file. Nil when there is neither.
+    static func background(aboutMe: String, file: String?) -> String? {
+        let parts = [aboutMe, file ?? ""]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+    }
+
     /// Put the context ahead of the instructions, fenced by labels so the
     /// model can tell the user's background notes from the task itself. A
     /// nil or blank context returns `prompt` untouched, byte for byte.

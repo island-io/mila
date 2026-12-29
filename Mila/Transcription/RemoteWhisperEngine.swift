@@ -86,7 +86,7 @@ actor RemoteWhisperEngine: RemoteTranscribing {
         var errorDescription: String? {
             switch self {
             case .noAudioCaptured:
-                return "No audio was captured, so there was nothing to transcribe. Check that the input in Settings ▸ Audio Input is connected and not muted."
+                return "No audio was captured, so there was nothing to transcribe. Check that the input in Settings ▸ Recording is connected and not muted."
             case .http(let status, let body):
                 let detail = Self.shortMessage(from: body)
                 return "Remote server returned HTTP \(status)\(detail.map { ": \($0)" } ?? "")."

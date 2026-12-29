@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The "Summary language" submenu: Default (the global Settings → AI Features
+/// The "Summary language" submenu: Default (the global Settings → AI
 /// → Output language value) plus the two concrete languages, with a ✓ on
 /// whichever is in force for this recording. Picking an entry persists the
 /// choice on the recording AND regenerates its summary + action items right
@@ -11,7 +11,7 @@ import SwiftUI
 /// One view for every place the choice is offered — the recording's
 /// right-click menu (sidebar sub-rows + the All Transcripts list, via
 /// `RecordingContextMenu`) and the summary block's own context menu
-/// (`AIOverviewSection`, in the detail view and the rename sheet) — so the
+/// (`AIOverviewSection`, on the recording's page) — so the
 /// entries, labels and ✓ convention cannot drift between them. Same reason
 /// the shared recording context menu exists (issue #62).
 ///
@@ -40,7 +40,7 @@ struct SummaryLanguageMenu: View {
             .accessibilityIdentifier("summaryLanguage.default")
             Divider()
             ForEach(RecordingLanguage.allCases) { lang in
-                Button(label("\(lang.flagEmoji) \(lang.displayName)", selected: current == lang)) {
+                Button(label("\(lang.displayName)", selected: current == lang)) {
                     onPick(lang)
                 }
                 .accessibilityIdentifier("summaryLanguage.\(lang.rawValue)")

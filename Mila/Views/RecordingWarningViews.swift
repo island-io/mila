@@ -7,45 +7,16 @@ import SwiftUI
 // The first two read `RecordingMeters.recordingWarning`, like the
 // silent-microphone views they follow.
 
-/// Inline warning on the recording screen: the live transcript pane and Home.
+/// Inline warning on the recording screen: the live transcript and Home.
 struct RecordingWarningBanner: View {
-    var style: SilentMicrophoneBanner.Style = .strip
     @EnvironmentObject private var meters: RecordingMeters
 
     var body: some View {
         if let warning = meters.recordingWarning {
-            switch style {
-            case .strip:
-                content(warning)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.red.opacity(0.12))
-            case .card:
-                content(warning)
-                    .padding(12)
-                    .frame(maxWidth: 420, alignment: .leading)
-                    .background(Color.red.opacity(0.12),
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
+            RecordingNotice(icon: "externaldrive.badge.exclamationmark",
+                            title: warning.title, message: warning.message)
+                .accessibilityIdentifier("recording.saveWarning")
         }
-    }
-
-    private func content(_ warning: RecordingWarning) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: "externaldrive.badge.exclamationmark")
-                .foregroundStyle(.red)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(warning.title)
-                    .font(.caption.weight(.semibold))
-                Text(warning.message)
-                    .font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("recording.saveWarning")
     }
 }
 
@@ -56,7 +27,7 @@ struct RecordingWarningIndicator: View {
     var body: some View {
         if let warning = meters.recordingWarning {
             Image(systemName: "externaldrive.badge.exclamationmark")
-                .foregroundStyle(.red)
+                .foregroundStyle(Theme.red)
                 .help("\(warning.title). \(warning.message)")
                 .accessibilityLabel(warning.title)
                 .accessibilityIdentifier("recordingChip.saveWarning")
@@ -201,35 +172,16 @@ private struct RecordingWarningPanelView: View {
     let onStop: (() -> Void)?
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "externaldrive.badge.exclamationmark")
-                .font(.system(size: 28))
-                .foregroundStyle(.red)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.callout.weight(.semibold))
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 8) {
-                    Button(dismissTitle, action: onDismiss)
-                        .buttonStyle(.borderedProminent)
-                        .accessibilityIdentifier("recordingWarningPanel.dismiss")
-                    if let onStop {
-                        Button("Stop recording", action: onStop)
-                            .buttonStyle(.bordered)
-                            .accessibilityIdentifier("recordingWarningPanel.stop")
-                    }
-                }
-                .controlSize(.small)
-                .padding(.top, 4)
+        RecordingPanelCard(title: title, message: message) {
+            Button(dismissTitle, action: onDismiss)
+                .buttonStyle(.milaPrimary)
+                .accessibilityIdentifier("recordingWarningPanel.dismiss")
+            if let onStop {
+                Button("Stop recording", action: onStop)
+                    .buttonStyle(.milaNormal)
+                    .accessibilityIdentifier("recordingWarningPanel.stop")
             }
         }
-        .padding(16)
-        .frame(width: 360, alignment: .leading)
-        .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("recordingWarningPanel")
     }
 }

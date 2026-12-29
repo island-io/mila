@@ -5,7 +5,7 @@ Mila can offload transcription to any server that implements OpenAI's
 endpoint. This guide shows how to stand up such a server with an **[ivrit.ai](https://www.ivrit.ai/)**
 Hebrew model — but the same setup works for any Whisper model.
 
-Once it's running, point Mila at it under **Settings → Models → Backend → Remote API**.
+Once it's running, point Mila at it under **Settings → Recording → Transcribe on → A server**.
 
 ---
 
@@ -78,7 +78,7 @@ curl http://localhost:8000/v1/audio/transcriptions \
 
 ### 3. Point Mila at it
 
-In **Settings → Models**:
+In **Settings → Recording**:
 
 | Field      | Value                                          |
 |------------|------------------------------------------------|
@@ -102,7 +102,7 @@ SRT export + speaker diarization) keep working exactly as with the local engine.
 
 ## Option B — OpenAI's hosted Whisper API
 
-No server to run. In **Settings → Models**:
+No server to run. In **Settings → Recording**:
 
 | Field      | Value                          |
 |------------|--------------------------------|

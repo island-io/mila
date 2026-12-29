@@ -193,7 +193,7 @@ final class RecordingMultiSelectionTests: XCTestCase {
         rec.folder = "Work"
         XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: ["Work"]), .folder("Work"))
         XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: []), .defaultFolder,
-                       "a folder deleted meanwhile falls back to All Transcriptions")
+                       "a folder deleted meanwhile falls back to All recordings")
     }
 
     func test_an_empty_permanent_delete_request_is_ignored() {

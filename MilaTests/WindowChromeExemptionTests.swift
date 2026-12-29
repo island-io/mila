@@ -57,6 +57,11 @@ final class WindowChromeExemptionTests: XCTestCase {
         }
     }
 
+    /// The Present window has the drawing's own background (#476).
+    func test_the_present_window_is_exempt() {
+        XCTAssertTrue(MilaAppDelegate.isChromeExempt(identifier: PresentWindow.windowID, isPanel: false))
+    }
+
     // MARK: - Panels (the old "alert" arm)
 
     /// An `NSAlert`'s window is an `_NSAlertPanel` carrying an opaque AppKit

@@ -54,11 +54,9 @@ struct MenuBarMenuView: View {
         // without activating the app, leaving Settings behind the frontmost
         // app. Closing that window keeps its normal close behaviour because
         // only the main window is registered with the resident controller.
-        Button {
+        Button("Settings…") {
             NSApp.activate(ignoringOtherApps: true)
             openSettings()
-        } label: {
-            Label("Settings…", systemImage: "gearshape")
         }
         .accessibilityIdentifier("menuBar.settings")
 

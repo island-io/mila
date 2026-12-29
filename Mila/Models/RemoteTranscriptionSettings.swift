@@ -18,7 +18,7 @@ enum TranscriptionBackend: String, CaseIterable, Identifiable, Codable {
     var displayName: String {
         switch self {
         case .local:  return "On-device"
-        case .remote: return "Remote API"
+        case .remote: return "A server"
         }
     }
 }

@@ -95,10 +95,10 @@ enum ManagedField: String, CaseIterable, Sendable {
         case .englishModel: return "English model"
         case .apiKey: return "API key"
         case .recordingLanguage: return "Recording language"
-        case .liveAIEnabled: return "Live AI"
-        case .liveAIModel: return "Live AI model"
-        case .diarizationEnabled: return "Speaker diarization"
-        case .meetingDetectionEnabled: return "Meeting detection"
+        case .liveAIEnabled: return "Drawing conversations"
+        case .liveAIModel: return "AI model"
+        case .diarizationEnabled: return "Telling speakers apart"
+        case .meetingDetectionEnabled: return "Noticing meetings"
         }
     }
 

@@ -83,14 +83,14 @@ final class OrganizationUITests: XCTestCase {
     }
 
     /// Regression test for issue #62: right-clicking a transcript sub-row in
-    /// the expanded "All Transcriptions" sidebar section must surface the same
-    /// per-recording context menu as the All Transcripts list. The bug was
+    /// the expanded "All recordings" sidebar section must surface the same
+    /// per-recording context menu as the All recordings list. The bug was
     /// that `RecordingSubRow` had no `.contextMenu` attached at all, so
     /// right-click did nothing. Both lists now share `.recordingContextMenu`.
     func test_sidebar_transcript_subrow_shows_context_menu() {
         let app = launchApp()
 
-        // `--ui-test-seed-recording` pins the "All Transcriptions" section
+        // `--ui-test-seed-recording` pins the "All recordings" section
         // open (see `MilaApp.init`), so the seeded recording is reachable as
         // an inline sidebar sub-row without having to drive the disclosure
         // triangle.

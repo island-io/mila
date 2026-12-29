@@ -18,7 +18,7 @@ a `.milaconfig`) change them.
 
 Only the keys present in the profile are managed. Anything the profile leaves
 out stays under the user's control, so a profile that only sets the server URL
-does not touch anyone's language, Live AI or diarization choice.
+does not touch anyone's language, AI or diarization choice.
 
 The user's own values are kept underneath the managed ones. **Removing the
 profile restores whatever the user had before** — Mila never copies a managed
@@ -49,8 +49,8 @@ remoteTranscription        dictionary   the remote (OpenAI-compatible) transcrip
 └─ apiKey                  string       bearer token — read "Secrets" below first
 recordingLanguage          string       he or en (regional forms like en-US accepted)
 liveAI                     dictionary
-├─ enabled                 boolean      Live AI mode on/off
-└─ model                   string       model passed to the AI CLI for the live loop
+├─ enabled                 boolean      false = no drawings of conversations ("Visualize")
+└─ model                   string       model Mila asks the connected AI for
 diarization                dictionary
 └─ enabled                 boolean      speaker diarization on/off
 meetingDetection           dictionary
@@ -67,6 +67,9 @@ meetingDetection           dictionary
 
 Notes on individual keys:
 
+- `liveAI`: "Live AI" is the old name of the AI features used during a meeting.
+  What is left of it is drawing a conversation, only when someone clicks.
+  Summaries, names and folders are on for everyone who connects an AI.
 - `endpoint`: Mila appends `audio/transcriptions` to it.
 - `englishModel`: for servers whose main model is Hebrew-only (an ivrit.ai
   finetune, for example). An empty string means `model` handles every language.
@@ -171,10 +174,11 @@ just the keys:
 ## What users see
 
 - In **Settings**, each managed control is disabled and captioned **Managed by
-  your organization** (Models → backend, endpoint, model, English model, API
-  key; AI Features → Live AI and its model; Speakers → diarization; Meetings →
-  Detect meetings). A managed recording language disables the language
-  menus in the toolbar and in the meeting prompt.
+  your organization** (Recording → server, endpoint, model, English model, API
+  key; AI → model; Speakers → telling speakers apart; Recording → meetings). With
+  `liveAI.enabled` off, the Visualize button and tab don't appear. A managed
+  recording language disables the language menus in the toolbar and in the
+  meeting prompt.
 - Opening a `.milaconfig` still works for everything that isn't managed; the
   confirmation sheet lists the managed fields it will leave alone.
 - Profile changes take effect the **next time Mila launches**. Quit and reopen

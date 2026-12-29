@@ -143,4 +143,20 @@ final class SubprocessRunnerTests: XCTestCase {
         let all = try await children.value
         XCTAssertEqual(all.count, 16)
     }
+
+    /// Mila's own input can be open and silent, for example when it was
+    /// started from a script. A child that reads it would never finish.
+    func test_a_child_does_not_wait_for_milas_own_input() async throws {
+        let silent = Pipe()
+        let saved = dup(STDIN_FILENO)
+        dup2(silent.fileHandleForReading.fileDescriptor, STDIN_FILENO)
+        defer {
+            if saved >= 0 { dup2(saved, STDIN_FILENO); close(saved) } else { close(STDIN_FILENO) }
+        }
+        let result = try await SubprocessRunner.run(executable: URL(fileURLWithPath: "/bin/cat"), arguments: [],
+                                                    timeout: 3)
+        XCTAssertFalse(result.timedOut)
+        XCTAssertEqual(result.exitCode, 0)
+        withExtendedLifetime(silent) {}
+    }
 }

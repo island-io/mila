@@ -321,6 +321,12 @@ final class RecordingShareImporterTests: XCTestCase {
         let first = try XCTUnwrap(storeB.recordings.first)
         XCTAssertNotNil(storeB.createFolder("Clients"))
         storeB.assign(first, toFolder: "Clients")
+        // Only on this Mac: a shared file has no drawings and nothing sent.
+        var drawn = try XCTUnwrap(storeB.recordings.first)
+        drawn.visuals = VisualBoard(versions: [.init(slides: [], note: "First")])
+        storeB.update(drawn)
+        let sent = AfterMeetingItem(kind: .slack, state: .sent, date: Date(timeIntervalSince1970: 1_800_000_000))
+        storeB.setAfterMeeting([sent, AfterMeetingItem(kind: .gmail, date: Date())], recordingID: first.id)
 
         // The sender renames a speaker and the title, then shares again.
         storeA.rename(original, to: "Weekly sync (final)")
@@ -334,6 +340,8 @@ final class RecordingShareImporterTests: XCTestCase {
         XCTAssertEqual(after.title, "Weekly sync (final)")
         XCTAssertEqual(after.speakerNames["SPEAKER_01"], "Grace")
         XCTAssertEqual(after.folder, "Clients", "the receiver's filing wins")
+        XCTAssertEqual(after.visuals, drawn.visuals)
+        XCTAssertEqual(after.afterMeeting, [sent], "what was still waiting would send the other text")
         XCTAssertNotEqual(after.audioFileName, first.audioFileName)
 
         let names = recordingsDirectoryNames(storeB)

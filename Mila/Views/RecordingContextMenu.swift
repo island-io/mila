@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 /// The per-recording context menu (Rename / Move to Folder / Re-transcribe /
-/// Send to LLM / Export / Reveal / Delete) shared by the "All Transcripts"
+/// Export / Reveal / Delete) shared by the "All Transcripts"
 /// list rows (`HistoryListView`'s `HistoryRow`) and the sidebar's inline
 /// recording sub-rows (`SidebarView`'s `RecordingSubRow`).
 ///
@@ -13,7 +13,7 @@ import AppKit
 /// `.recordingContextMenu(recording:selection:)`.
 ///
 /// The modifier owns the sheet/dialog state each row needs (rename, new
-/// folder, send-to-LLM, permanent-delete confirmation), so callers only pass
+/// folder, permanent-delete confirmation), so callers only pass
 /// the recording and the shared `selection` binding (used to navigate away
 /// when the currently-selected recording is deleted).
 extension View {
@@ -42,11 +42,10 @@ private struct RecordingContextMenu: ViewModifier {
     @State private var shareSelection: SharedSpeakersExportSelection?
     @State private var promptForNewFolder = false
     @State private var newFolderDraft = ""
-    @State private var showingSendSheet = false
     /// Confirmation gate before "Delete Permanently" actually removes the
     /// files — unlike soft-delete there's no Trash to restore from, and
     /// accidental loss of recordings was the #1 user complaint (same
-    /// rationale as the rename sheet's Discard confirm).
+    /// rationale as the save dialog's Discard confirm).
     @State private var confirmingPermanentDelete = false
     /// The rows "New Folder…" files into: this one, or the whole bulk
     /// selection when the menu was opened on a checked row.
@@ -86,9 +85,6 @@ private struct RecordingContextMenu: ViewModifier {
                     },
                     onCancel: { promptForNewFolder = false }
                 )
-            }
-            .sheet(isPresented: $showingSendSheet) {
-                SendToLLMSheet(recording: recording)
             }
             .recordingShareSheet(selection: $shareSelection, recording: recording, store: store)
             .confirmationDialog("Delete “\(recording.title)” permanently?",
@@ -204,7 +200,7 @@ private struct RecordingContextMenu: ViewModifier {
                     transcription.deferTranscription(of: recording.id)
                 }
             }
-            Button("Re-transcribe (\(currentLang.flagEmoji) \(currentLang.displayName))") {
+            Button("Re-transcribe (\(currentLang.displayName))") {
                 // Route through the live-store chokepoint (same as the
                 // language-switch action) so we never enqueue a stale snapshot
                 // whose `.wav` a since-run compression already deleted.
@@ -214,17 +210,12 @@ private struct RecordingContextMenu: ViewModifier {
                 transcription.enqueue(prepared, isRetranscription: true)
             }
             .disabled(isBusy)
-            Button("Re-transcribe in \(currentLang.other.flagEmoji) \(currentLang.other.displayName)") {
+            Button("Re-transcribe in \(currentLang.other.displayName)") {
                 retranscribe(recording, in: currentLang.other)
             }
             .disabled(isBusy)
             if llm.isConfigured {
                 Divider()
-                Button("Send to \(llm.tool.displayName)…") {
-                    showingSendSheet = true
-                }
-                .disabled((recording.fullText.isEmpty && recording.segments.isEmpty)
-                          || transcription.hasUnfinishedTranscript(recording))
                 // Per-recording summary language. Picking one persists it on
                 // the live row and regenerates right away, so the user sees
                 // the summary + action items come back in that language

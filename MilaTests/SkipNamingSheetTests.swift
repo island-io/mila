@@ -10,7 +10,7 @@ import XCTest
 /// saved and opened, and nothing asks for a name.
 ///
 /// Every test goes through the real `stopRecording`. Only the microphone, the
-/// speech engine and the title provider are stand-ins. A full disk, a drive
+/// speech engine and the AI are stand-ins. A full disk, a drive
 /// that is gone and a new recording started during Stop are covered where
 /// those already have their tests (`RecordingWriteFailureStopTests`,
 /// `RecordWhileDrainingTests`).
@@ -26,16 +26,22 @@ final class SkipNamingSheetTests: XCTestCase {
     private var transcriber: LiveTranscriber!
     private var llm: LLMSettings!
     private var coordinator: PostRecordingCoordinator!
+    private var summarizer: RecordingSummarizer!
+    private var organizer: RecordingOrganizer!
     private var controller: QuickActionsController!
     private var suites: [String] = []
-    private var titleInputs: [String] = []
-    /// Set to hold the title provider's answer back.
+    /// The transcripts sent for a summary.
+    private var summaryInputs: [String] = []
+    /// How often the AI was asked for a name.
+    private var titleCalls = 0
+    /// Set to hold the name back.
     private var titleGate: AsyncStream<Void>?
 
     override func setUp() async throws {
         try await super.setUp()
         suites = []
-        titleInputs = []
+        summaryInputs = []
+        titleCalls = 0
         titleGate = nil
         tempRoot = TestSupport.makeTempRoot(label: "SkipNamingSheetTests")
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
@@ -63,15 +69,25 @@ final class SkipNamingSheetTests: XCTestCase {
         transcriber.windowSeconds = 10
         llm = LLMSettings(defaults: isolatedDefaults(), apiKeyKeychainKey: "SkipNamingSheetTests.\(UUID())")
         llm.tool = .claude
-        llm.nameGenerationEnabled = false
-        coordinator = PostRecordingCoordinator(
-            store: store, transcription: service, llm: llm,
-            runLLM: { [weak self] _, _, transcript, _, _, _, _, _, _, _, _, _, _, _ in
-                self?.titleInputs.append(transcript)
-                if let gate = self?.titleGate { for await _ in gate {} }
-                return "Generated Title"
+        coordinator = PostRecordingCoordinator(store: store, transcription: service)
+        summarizer = RecordingSummarizer(
+            store: store, llmSettings: llm, liveAISettings: live,
+            runLLM: { [weak self] _, _, transcript, _, _, _, _, _, _, _, _ in
+                self?.summaryInputs.append(transcript)
+                return "A summary."
             })
-        coordinator.transcriptWaitTimeout = 5
+        organizer = RecordingOrganizer(
+            store: store, llm: llm, liveAI: live, toasts: ToastCenter(), defaults: isolatedDefaults(),
+            runLLM: { [weak self] _ in
+                self?.titleCalls += 1
+                if let gate = self?.titleGate { for await _ in gate {} }
+                return #"{"name": "Generated Title"}"#
+            })
+        // As in `MilaApp.init`.
+        organizer.isWaitingForUser = { [weak coordinator] in coordinator?.isOpen(for: $0) ?? false }
+        coordinator.onSaved = { [weak organizer] in organizer?.userSaved() }
+        summarizer.onSummaryFinished = { [weak organizer] in organizer?.summaryFinished($0) }
+        service.onTranscriptionCompleted = { [weak summarizer] recording, _ in summarizer?.summarizeIfNeeded(recording) }
         controller = QuickActionsController(
             session: session, store: store, transcription: service,
             languageSettings: RecordingLanguageSettings(defaults: isolatedDefaults()),
@@ -79,12 +95,14 @@ final class SkipNamingSheetTests: XCTestCase {
         controller.storageSettings = storage
         controller.liveAISettings = live
         controller.liveTranscriber = transcriber
+        controller.llmSettings = llm
+        controller.summarizer = summarizer
     }
 
     override func tearDown() async throws {
         await controller.awaitFinalizeTails()
         await service.waitForIdle()
-        for id in coordinator.autoSuggestingIDs { coordinator.cancelLLMWork(for: id) }
+        await finishAIWork()
         transcriber.stop()
         for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
         if let tempRoot { try? FileManager.default.removeItem(at: tempRoot) }
@@ -123,7 +141,7 @@ final class SkipNamingSheetTests: XCTestCase {
                 } else {
                     XCTAssertEqual(coordinator.pending?.id, saved.id)
                     XCTAssertNil(controller.savedRecordingToOpen)
-                    coordinator.pending = nil
+                    coordinator.save(name: "")
                 }
 
                 await controller.awaitFinalizeTails()
@@ -171,10 +189,11 @@ final class SkipNamingSheetTests: XCTestCase {
         }
     }
 
-    /// Compares pictures: the two pages differ only in what Transcribe being
-    /// off changes.
+    /// Compares pictures: the page offers to transcribe, or says that the
+    /// transcript is on its way.
     func test_the_page_turns_transcribe_off_while_the_transcript_is_prepared() throws {
-        let recording = liveRecording("hello", status: .pending)
+        llm.tool = .none
+        let recording = liveRecording("", status: .pending)
         let ready = try picture(of: recording)
         XCTAssertEqual(ready, try picture(of: recording))
         service.beginPreparingTranscript(recording.id)
@@ -184,8 +203,10 @@ final class SkipNamingSheetTests: XCTestCase {
     /// Until Stop has finished with the live transcript, its speakers have no
     /// names yet, and merging or naming them would be overwritten.
     func test_the_page_hides_the_live_transcript_until_stop_has_finished_with_it() throws {
+        // Without an AI the page opens on the transcript.
+        llm.tool = .none
         func looksTheSame(_ status: TranscriptionStatus) throws -> Bool {
-            // As if there were no text at all: it can't be exported either.
+            // As if there were no text at all: it can't be copied either.
             let pictures = try ["hello", "goodbye", ""].map { text in
                 let recording = liveRecording(text, status: status)
                 service.beginPreparingTranscript(recording.id)
@@ -198,13 +219,40 @@ final class SkipNamingSheetTests: XCTestCase {
         XCTAssertFalse(try looksTheSame(.completed), "the text is shown")
     }
 
+    /// The summary is written once the speakers are known. A click before that
+    /// would keep one with the wrong speakers.
+    func test_the_page_offers_no_summary_until_the_speakers_are_known() throws {
+        let recording = liveRecording("hello", status: .completed)
+        let ready = try picture(of: recording)
+        XCTAssertEqual(ready, try picture(of: recording))
+        service.beginSpeakerFinalization(recording.id)
+        XCTAssertNotEqual(ready, try picture(of: recording))
+        service.endSpeakerFinalization(recording.id)
+        XCTAssertEqual(ready, try picture(of: recording))
+    }
+
+    func test_voiceover_finds_the_more_menu() {
+        setScreenReader(true)
+        defer { setScreenReader(false) }
+        let recording = liveRecording("hello", status: .completed)
+        let main = MainWindow(controller: controller, store: store,
+                              content: detailPage(RecordingDetailView(recording: recording)))
+        main.window.setContentSize(NSSize(width: 800, height: 300))
+        main.window.contentView?.layoutSubtreeIfNeeded()
+        func contains(_ identifier: String, _ element: AnyObject) -> Bool {
+            element.accessibilityIdentifier?() == identifier
+                || element.accessibilityChildren?()?.contains { contains(identifier, $0 as AnyObject) } ?? false
+        }
+        XCTAssertTrue(contains("detail.copyTranscript", main.window.contentView!))
+        XCTAssertTrue(contains("detail.more.menu", main.window.contentView!))
+    }
+
     /// Builds the right-click menu of a recording in a list, without showing it.
     func test_the_right_click_menu_offers_nothing_that_needs_the_finished_transcript() throws {
         let recording = liveRecording("hello", status: .running)
         func enabledItems() throws -> [String] {
             let row = Text("row").frame(width: 200, height: 200)
                 .recordingContextMenu(recording: recording, selection: .constant(.home))
-                .environmentObject(RecordingMultiSelection())
             let main = MainWindow(controller: controller, store: store, content: withPageObjects(row))
             let view = try XCTUnwrap(main.window.contentView)
             let click = try XCTUnwrap(NSEvent.mouseEvent(
@@ -212,11 +260,15 @@ final class SkipNamingSheetTests: XCTestCase {
                 windowNumber: main.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
             let menu = try XCTUnwrap(view.hitTest(NSPoint(x: 100, y: 100))?.menu(for: click))
             menu.update()
-            return ["Re-transcribe (", "Re-transcribe in", "Send to", "Export Subtitles"].filter { title in
-                menu.items.contains { $0.title.hasPrefix(title) && $0.isEnabled }
+            return ["Re-transcribe (", "Re-transcribe in", "Summary language", "Export Subtitles"].filter { title in
+                guard let item = menu.items.first(where: { $0.title.hasPrefix(title) }) else { return false }
+                // A submenu can always be opened. What counts is what's in it.
+                guard let submenu = item.submenu else { return item.isEnabled }
+                submenu.update()
+                return submenu.items.contains { !$0.isSeparatorItem && $0.isEnabled }
             }
         }
-        XCTAssertEqual(try enabledItems(), ["Re-transcribe (", "Re-transcribe in", "Send to", "Export Subtitles"])
+        XCTAssertEqual(try enabledItems(), ["Re-transcribe (", "Re-transcribe in", "Summary language", "Export Subtitles"])
         service.beginPreparingTranscript(recording.id)
         XCTAssertEqual(try enabledItems(), [])
     }
@@ -250,7 +302,7 @@ final class SkipNamingSheetTests: XCTestCase {
             await controller.stopRecording()
             XCTAssertEqual(coordinator.pending == nil, atStop)
             XCTAssertEqual(controller.takeSavedRecordingToOpen() != nil, atStop)
-            coordinator.pending = nil
+            coordinator.save(name: "")
         }
     }
 
@@ -258,7 +310,7 @@ final class SkipNamingSheetTests: XCTestCase {
         let old = Recording(title: "Older", source: .microphone, audioFileName: "older.wav",
                             status: .completed, fullText: "hello")
         store.add(old)
-        coordinator.present(old, titleWasUserProvided: true)
+        coordinator.present(old)
         storage.skipsNamingSheet = true
         let url = try await startRecording()
         await controller.stopRecording()
@@ -284,13 +336,11 @@ final class SkipNamingSheetTests: XCTestCase {
     /// offers to open it.
     func test_a_stop_for_sleep_keeps_its_own_alert() async throws {
         storage.skipsNamingSheet = true
-        llm.nameGenerationEnabled = true
         let url = try await startRecording()
         await controller.stopBecauseOfSleep()
         XCTAssertEqual(controller.sleepInterruption?.recordingID, row(for: url)?.id)
         XCTAssertNil(controller.savedRecordingToOpen)
         XCTAssertNil(coordinator.pending)
-        XCTAssertTrue(coordinator.autoSuggestingIDs.isEmpty)
     }
 
     /// Quit, or a crash, at the moment the recording is opened: the next
@@ -318,57 +368,54 @@ final class SkipNamingSheetTests: XCTestCase {
 
     // MARK: - Title
 
-    func test_the_suggested_title_waits_for_the_transcript() async throws {
+    /// Named without a dialog to wait for, but only once there is a transcript.
+    func test_the_ai_names_the_recording_after_its_transcript_is_ready() async throws {
         storage.skipsNamingSheet = true
-        llm.nameGenerationEnabled = true
         await stub.setDefaultDelay(0.3)
         let url = try await startRecording()
         await controller.stopRecording()
         let saved = try XCTUnwrap(row(for: url))
-        XCTAssertTrue(coordinator.autoSuggestingIDs.contains(saved.id))
-        XCTAssertTrue(titleInputs.isEmpty, "there is no transcript yet")
-        try await waitFor { self.coordinator.autoSuggestingIDs.isEmpty }
-        XCTAssertEqual(titleInputs.count, 1)
-        XCTAssertTrue(try XCTUnwrap(titleInputs.first).contains("stub"))
-        XCTAssertEqual(row(for: url)?.title, "Generated Title")
+        XCTAssertTrue(saved.isNameTemporary)
+        XCTAssertTrue(summaryInputs.isEmpty, "there is no transcript yet")
+        try await waitFor { self.row(for: url)?.title == "Generated Title" }
+        XCTAssertEqual(summaryInputs.count, 1)
+        XCTAssertTrue(try XCTUnwrap(summaryInputs.first).contains("stub"))
+        XCTAssertEqual(titleCalls, 1)
     }
 
     func test_a_title_typed_before_stop_is_kept() async throws {
         storage.skipsNamingSheet = true
-        llm.nameGenerationEnabled = true
         let url = try await startRecording()
         controller.nextRecordingTitle = "Weekly Sync"
         await controller.stopRecording()
-        XCTAssertTrue(coordinator.autoSuggestingIDs.isEmpty)
         await controller.awaitFinalizeTails()
         await service.waitForIdle()
-        XCTAssertTrue(titleInputs.isEmpty)
+        await finishAIWork()
         XCTAssertEqual(row(for: url)?.title, "Weekly Sync")
+        XCTAssertNil(row(for: url)?.pendingOrganizing, "asked for a folder only")
         XCTAssertEqual(controller.nextRecordingTitle, "", "not carried into the next recording")
     }
 
-    func test_a_late_suggestion_does_not_replace_a_title_typed_after_stop() async throws {
+    func test_a_late_name_does_not_replace_a_title_typed_after_stop() async throws {
         storage.skipsNamingSheet = true
-        llm.nameGenerationEnabled = true
         let (gate, answer) = AsyncStream<Void>.makeStream()
         titleGate = gate
         let url = try await startRecording()
         await controller.stopRecording()
-        try await waitFor { !self.titleInputs.isEmpty }
+        try await waitFor { self.titleCalls == 1 }
         store.rename(try XCTUnwrap(row(for: url)), to: "My title")
         answer.finish()
-        try await waitFor { self.coordinator.autoSuggestingIDs.isEmpty }
+        await finishAIWork()
         XCTAssertEqual(row(for: url)?.title, "My title")
     }
 
     /// Nothing deleted goes to the AI: there is no Discard here that stops the
-    /// title job, as there is in the naming sheet.
-    func test_a_recording_deleted_before_its_transcript_is_final_is_not_sent_for_a_title() async throws {
+    /// work, as there is in the save dialog.
+    func test_a_recording_deleted_before_its_transcript_is_final_is_not_sent_for_a_name() async throws {
         storage.skipsNamingSheet = true
-        llm.nameGenerationEnabled = true
         live.transcribeWhileRecording = true
         for isDeleted in [false, true] {
-            titleInputs = []
+            (summaryInputs, titleCalls) = ([], 0)
             let url = try await startRecording()
             transcriber.start(language: "en")
             await stub.setDefaultDelay(0.5)
@@ -379,25 +426,25 @@ final class SkipNamingSheetTests: XCTestCase {
             XCTAssertTrue(service.preparingTranscriptIDs.contains(saved.id), "the transcript isn't final yet")
             if isDeleted { store.softDelete(saved) }
             await stop.value
-            try await waitFor { self.coordinator.autoSuggestingIDs.isEmpty }
+            await controller.awaitFinalizeTails()
+            await finishAIWork()
             XCTAssertEqual(row(for: url)?.status, .completed)
             XCTAssertEqual(row(for: url)?.fullText.isEmpty, false)
-            XCTAssertEqual(titleInputs.count, isDeleted ? 0 : 1, "deleted: \(isDeleted)")
+            XCTAssertEqual(titleCalls, isDeleted ? 0 : 1, "deleted: \(isDeleted)")
         }
     }
 
     func test_a_recording_deleted_while_the_ai_answers_keeps_its_title() async throws {
         storage.skipsNamingSheet = true
-        llm.nameGenerationEnabled = true
         let (gate, answer) = AsyncStream<Void>.makeStream()
         titleGate = gate
         let url = try await startRecording()
         await controller.stopRecording()
-        try await waitFor { !self.titleInputs.isEmpty }
+        try await waitFor { self.titleCalls == 1 }
         let saved = try XCTUnwrap(row(for: url))
         store.softDelete(saved)
         answer.finish()
-        try await waitFor { self.coordinator.autoSuggestingIDs.isEmpty }
+        await finishAIWork()
         XCTAssertEqual(row(for: url)?.title, saved.title)
     }
 
@@ -579,10 +626,12 @@ final class SkipNamingSheetTests: XCTestCase {
         storage.skipsNamingSheet = true
         let home = MainWindow(controller: controller, store: store, content: homePage())
         home.window.isKey = true
+        var url = try await startRecording()
+        // Home asks for the name while it records.
+        try await waitFor { home.textField != nil }
         let name = try home.focusTextField()
         name.insertText("Weekly", replacementRange: name.selectedRange())
         XCTAssertEqual(controller.nextRecordingTitle, "Weekly")
-        var url = try await startRecording()
         XCTAssertIdentical(home.window.firstResponder, name)
         await controller.stopRecording()
         var id = try XCTUnwrap(row(for: url)?.id)
@@ -638,6 +687,8 @@ final class SkipNamingSheetTests: XCTestCase {
             .environmentObject(session.meters)
             .environmentObject(RecordingLanguageSettings(defaults: isolatedDefaults()))
             .environmentObject(HotkeySettings(defaults: isolatedDefaults()))
+            .environmentObject(AudioInputSettings(defaults: isolatedDefaults()))
+            .environmentObject(SetupGuide(defaults: isolatedDefaults(), isNewUser: false, canUseTools: { true }))
             .defaultAppStorage(isolatedDefaults()))
     }
 
@@ -657,16 +708,30 @@ final class SkipNamingSheetTests: XCTestCase {
 
     private func withPageObjects(_ view: some View) -> AnyView {
         let voice = VoiceRecognitionSettings(defaults: isolatedDefaults())
+        let connections = ToolConnections(program: FakeClaude(), assistantName: { "Claude" }, openURL: { _ in },
+                                          defaults: isolatedDefaults())
+        let calendar = CalendarEvents(connections: connections)
+        let afterMeeting = AfterMeetingSettings(defaults: isolatedDefaults())
         return AnyView(view
+            .environmentObject(connections)
+            .environmentObject(calendar)
+            .environmentObject(afterMeeting)
+            .environmentObject(AfterMeetingRunner(store: store, settings: afterMeeting, connections: connections,
+                                                  calendar: calendar, folder: tempRoot.appendingPathComponent("attempts")))
+            .environmentObject(VisualsHub(store: store, transcriber: transcriber, transcription: service, session: session,
+                                          language: RecordingLanguageSettings(defaults: isolatedDefaults()),
+                                          llm: llm, liveAI: live))
             .environmentObject(service)
             .environmentObject(ModelManager(modelsDirectory: tempRoot.appendingPathComponent("Models"),
                                             defaults: isolatedDefaults()))
             .environmentObject(llm)
             .environmentObject(live)
-            .environmentObject(RecordingSummarizer(store: store, llmSettings: llm, liveAISettings: live))
+            .environmentObject(summarizer)
+            .environmentObject(organizer)
             .environmentObject(SpeakerProfileStore(directory: tempRoot, settings: voice))
             .environmentObject(voice)
-            .environmentObject(SpeakerDirectory(directory: tempRoot)))
+            .environmentObject(SpeakerDirectory(directory: tempRoot))
+            .environmentObject(RecordingMultiSelection()))
     }
 
     // MARK: - Playing it right after Stop
@@ -833,7 +898,7 @@ final class SkipNamingSheetTests: XCTestCase {
             postRecording: coordinator, shareImporter: RecordingShareImporter(store: store),
             configImporter: MilaConfigImporter(
                 remote: RemoteTranscriptionSettings(defaults: isolatedDefaults()), language: language,
-                liveAI: live, diarization: DiarizationSettings(defaults: isolatedDefaults()),
+                liveAI: live, llm: llm, diarization: DiarizationSettings(defaults: isolatedDefaults()),
                 meetingDetection: MeetingDetectionSettings(defaults: isolatedDefaults())),
             store: store)
         return delegate
@@ -870,6 +935,11 @@ final class SkipNamingSheetTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    private func finishAIWork() async {
+        for recording in store.recordings { await summarizer.awaitInFlight(recording.id) }
+        await organizer.finish()
+    }
 
     private func isolatedDefaults() -> UserDefaults {
         let name = "SkipNamingSheetTests.\(UUID())"
@@ -950,13 +1020,18 @@ private final class MainWindow {
         host.layoutSubtreeIfNeeded()
     }
 
-    /// Clicks into the page's text field, and returns what then takes the keys.
-    func focusTextField() throws -> NSTextView {
+    var textField: NSTextField? {
         func find(in view: NSView) -> NSTextField? {
             if let field = view as? NSTextField, field.isEditable { return field }
             return view.subviews.lazy.compactMap(find).first
         }
-        let field = try XCTUnwrap(find(in: window.contentView!))
+        window.contentView!.layoutSubtreeIfNeeded()
+        return find(in: window.contentView!)
+    }
+
+    /// Clicks into the page's text field, and returns what then takes the keys.
+    func focusTextField() throws -> NSTextView {
+        let field = try XCTUnwrap(textField)
         XCTAssertTrue(window.makeFirstResponder(field))
         return try XCTUnwrap(window.firstResponder as? NSTextView)
     }
@@ -987,15 +1062,15 @@ private final class PlayerPage {
         }
     }
 
-    /// The playback bar is at the bottom: the button at its left end, then the
-    /// slider. SwiftUI draws both, so they are looked at in a picture.
+    /// The playback bar is at the bottom: the button at its left end, the time,
+    /// then the slider. SwiftUI draws both, so they are looked at in a picture.
     enum Area {
         case bar, button, sliderStart
         var rect: NSRect {
             switch self {
-            case .bar: NSRect(x: 0, y: 0, width: 800, height: 58)
-            case .button: NSRect(x: 16, y: 14, width: 42, height: 30)
-            case .sliderStart: NSRect(x: 66, y: 14, width: 60, height: 30)
+            case .bar: NSRect(x: 0, y: 0, width: 800, height: 57)
+            case .button: NSRect(x: 18, y: 8, width: 40, height: 40)
+            case .sliderStart: NSRect(x: 118, y: 13, width: 60, height: 30)
             }
         }
     }

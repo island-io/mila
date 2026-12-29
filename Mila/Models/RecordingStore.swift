@@ -548,7 +548,7 @@ final class RecordingStore: ObservableObject {
     @discardableResult
     func update(_ recording: Recording) -> Bool {
         guard let idx = recordings.firstIndex(where: { $0.id == recording.id }) else { return false }
-        recordings[idx] = recording
+        recordings[idx] = recording.keepingAfterMeeting(of: recordings[idx])
         let transcriptWritten = writeTranscript(for: recording)
         writeSummary(for: recording)
         let persisted = persistNow()
@@ -592,7 +592,12 @@ final class RecordingStore: ObservableObject {
     func upsertImported(_ recording: Recording) -> UpsertOutcome {
         let before = recordings
         if let idx = recordings.firstIndex(where: { $0.id == recording.id }) {
-            recordings[idx] = recording
+            // A shared file holds neither, so only this Mac has them. What
+            // wasn't sent yet is dropped: it would send the other text.
+            var replacement = recording
+            replacement.visuals = recordings[idx].visuals
+            replacement.afterMeeting = recordings[idx].afterMeeting.filter { $0.state != .waiting }
+            recordings[idx] = replacement
         } else {
             // The list is kept newest-first (see `load`); slot the newcomer
             // where its own creation date says it belongs.
@@ -732,7 +737,7 @@ final class RecordingStore: ObservableObject {
         var touched = false
         for recording in updated {
             guard let idx = recordings.firstIndex(where: { $0.id == recording.id }) else { continue }
-            recordings[idx] = recording
+            recordings[idx] = recording.keepingAfterMeeting(of: recordings[idx])
             touched = true
         }
         if touched { persist() }
@@ -805,6 +810,43 @@ final class RecordingStore: ObservableObject {
         guard let idx = recordings.firstIndex(where: { $0.id == recording.id }) else { return }
         guard recordings[idx].title != trimmed else { return }
         recordings[idx].title = trimmed
+        persist()
+    }
+
+    /// Changes what the AI still has to do for a recording.
+    func setPendingOrganizing(for id: UUID, _ change: (inout PendingOrganizing?) -> Void) {
+        guard let idx = recordings.firstIndex(where: { $0.id == id }) else { return }
+        var pending = recordings[idx].pendingOrganizing
+        change(&pending)
+        guard pending != recordings[idx].pendingOrganizing else { return }
+        recordings[idx].pendingOrganizing = pending
+        persist()
+    }
+
+    /// The only way to change what was sent for a recording. Written before
+    /// returning: after a crash Mila must still know about a send, or it
+    /// would send twice. Returns whether it is on disk.
+    @discardableResult
+    func setAfterMeeting(_ items: [AfterMeetingItem], recordingID: UUID) -> Bool {
+        guard let idx = recordings.firstIndex(where: { $0.id == recordingID }) else { return false }
+        recordings[idx].afterMeeting = items
+        return persistNow()
+    }
+
+    /// Tick off an action item, or open it again.
+    func setActionItem(_ itemID: ActionItem.ID, done: Bool, recordingID: UUID) {
+        guard let idx = recordings.firstIndex(where: { $0.id == recordingID }),
+              let item = recordings[idx].actionItems?.firstIndex(where: { $0.id == itemID }) else { return }
+        recordings[idx].actionItems?[item].isDone = done ? true : nil
+        persist()
+    }
+
+    /// Save the slides drawn of a recording. A recording deleted while they
+    /// were being drawn stays as it was.
+    func setVisuals(_ visuals: VisualBoard, recordingID: UUID) {
+        guard let idx = recordings.firstIndex(where: { $0.id == recordingID }),
+              !recordings[idx].isTrashed, recordings[idx].visuals != visuals else { return }
+        recordings[idx].visuals = visuals
         persist()
     }
 
@@ -2747,5 +2789,15 @@ final class RecordingStore: ObservableObject {
                 \(error.localizedDescription, privacy: .private)
                 """)
         }
+    }
+}
+
+private extension Recording {
+    /// Callers save copies that can be minutes old. One from before a send
+    /// must not make the store forget it.
+    func keepingAfterMeeting(of live: Recording) -> Recording {
+        var copy = self
+        copy.afterMeeting = live.afterMeeting
+        return copy
     }
 }

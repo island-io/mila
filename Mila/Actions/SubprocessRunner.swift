@@ -173,6 +173,7 @@ enum SubprocessRunner {
 
             let stdoutPipe: Pipe? = stdoutMode == .capture ? Pipe() : nil
             let stderrPipe: Pipe? = stderrMode == .capture ? Pipe() : nil
+            process.standardInput = FileHandle.nullDevice
             process.standardOutput = stdoutPipe ?? FileHandle.nullDevice
             process.standardError = stderrPipe ?? FileHandle.nullDevice
 

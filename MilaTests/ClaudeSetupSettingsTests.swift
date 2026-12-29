@@ -179,6 +179,19 @@ final class ClaudeSetupSettingsTests: XCTestCase {
         XCTAssertEqual(settings.status, .signedIn(verified: true))
     }
 
+    /// Settings checks Claude again after each one, also when an expired
+    /// sign-in is replaced and `hasToken` was true all along.
+    func test_signing_in_again_counts_as_a_new_sign_in() throws {
+        try installFakeBinary()
+        let settings = makeSettings(tokenStore: InMemoryTokenStore(token: "expired"))
+        XCTAssertTrue(settings.hasToken)
+        let before = settings.signIns
+        settings.startSignIn()
+        settings.session?.onToken?("fresh")
+        settings.cancelSignIn()
+        XCTAssertEqual(settings.signIns, before + 1)
+    }
+
     func test_a_failing_test_clears_the_verification() async throws {
         try installFakeBinary()
         let settings = makeSettings(

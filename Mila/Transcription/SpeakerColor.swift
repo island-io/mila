@@ -10,7 +10,14 @@ import TranscriptionCore
 /// the label) so the same speaker keeps the same color across every
 /// render of a recording, live or post-processed.
 private let speakerColorPalette: [Color] = [
-    .blue, .green, .orange, .purple, .pink, .teal, .indigo, .brown
+    Theme.dynamicColor(light: 0x2B5FB7, dark: 0x84A8E5),
+    Theme.dynamicColor(light: 0x1C6852, dark: 0x7AAE9F),
+    Theme.dynamicColor(light: 0x964812, dark: 0xCD9973),
+    Theme.dynamicColor(light: 0x673D99, dark: 0xAD91D0),
+    Theme.dynamicColor(light: 0x9F2B55, dark: 0xD484A1),
+    Theme.dynamicColor(light: 0x1B6173, dark: 0x79AAB5),
+    Theme.dynamicColor(light: 0xA13529, dark: 0xD58C83),
+    Theme.dynamicColor(light: 0x675B14, dark: 0xADA575),
 ]
 
 extension String {

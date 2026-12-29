@@ -12,40 +12,23 @@ struct RecordingShareExportView: View {
     let onCancel: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                Image(systemName: "square.and.arrow.up.on.square.fill")
-                    .font(.system(size: 28))
-                    .foregroundStyle(.tint)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Share recording")
-                        .font(.headline)
-                    Text(recording.title)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-
-            Text("The file includes the audio, the transcript with speaker names, and the summary and action items. Anyone with Mila can open it; share it the way you'd share any confidential attachment.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
+        VStack(alignment: .leading, spacing: 14) {
+            DialogTitle(title: "Share recording", detail: recording.title)
+            SettingsNote("The file has the audio, the transcript, the names and the summary. Anyone with Mila can open it.")
             SharedSpeakersExportSection(selection: $selection)
-
-            HStack {
+            HStack(spacing: 8) {
                 Spacer()
                 Button("Cancel", role: .cancel, action: onCancel)
+                    .buttonStyle(.milaPlain)
                     .keyboardShortcut(.cancelAction)
                 Button("Save…", action: onSave)
+                    .buttonStyle(.milaPrimary)
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("share.export.save")
             }
+            .padding(.top, 6)
         }
-        .padding(20)
-        .frame(width: 480)
+        .milaDialog(width: 480)
     }
 }
 
@@ -55,39 +38,31 @@ struct SharedSpeakersExportSection: View {
     @Binding var selection: SharedSpeakersExportSelection
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Toggle("Include voice profiles for the speakers in this recording",
-                   isOn: $selection.includeProfiles)
+        VStack(alignment: .leading, spacing: 0) {
+            SettingsSwitchRow(title: "Include voices", showsLine: false, isOn: $selection.includeProfiles)
                 .accessibilityIdentifier("share.export.voiceProfiles.toggle")
-
-            Text("Mila keeps a voice fingerprint for each speaker you've named — 256 numbers describing how their voice sounds. Normally these stay on this Mac. Ticking this copies the fingerprints for the speakers below into the share file, so the recipient's Mila can recognise them in their own recordings. A fingerprint can't be played back, but it does identify a person — share it only where that's yours to decide.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
+            SettingsNote("Mila keeps 256 numbers that describe the voice of each person you named. With this on they go into the file, so the other Mila can recognize these people too. They can't be played back, but they identify a person. Include them only if that is yours to decide.")
             if selection.includeProfiles {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     ForEach(selection.available) { profile in
                         Toggle(isOn: Binding(
                             get: { selection.isIncluded(profile) },
                             set: { selection.setIncluded($0, for: profile) }
                         )) {
                             HStack(spacing: 6) {
-                                Text(profile.name)
+                                Text(profile.name).foregroundStyle(Theme.ink)
                                 Text(profile.sampleCount == 1 ? "1 sample" : "\(profile.sampleCount) samples")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(Theme.muted)
                             }
+                            .font(Theme.text)
                         }
                         .accessibilityIdentifier("share.export.voiceProfiles.row.\(profile.name)")
                     }
                 }
-                .padding(12)
+                .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.4))
-                )
+                .groupedList()
+                .padding(.top, 12)
             }
         }
     }

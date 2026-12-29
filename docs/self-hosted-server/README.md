@@ -122,7 +122,7 @@ model (`deepdml/faster-whisper-large-v3-turbo-ct2`, a CT2 build of Whisper
 large-v3-turbo) and Mila routes to it per recording language. Both stay
 resident under `STT_MODEL_TTL=-1` at ~1.6 GB VRAM each.
 
-Set them in Mila under Settings → Models:
+Set them in Mila under Settings → Recording:
 
 | Field         | Value                                      |
 | ------------- | ------------------------------------------ |
@@ -192,7 +192,7 @@ in business.
 
 ## Step 6 — Point Mila at it
 
-In Mila: **Settings → Models → Remote**.
+In Mila: **Settings → Recording → Remote**.
 
 | Field         | Value                                       |
 | ------------- | ------------------------------------------- |

@@ -113,8 +113,8 @@ final class ObsidianExportSequencingTests: XCTestCase {
                        "a summary produced without a pending mark must not be filed")
     }
 
-    func test_pending_export_falls_back_to_transcript_when_summaries_disabled() async throws {
-        llm.summaryEnabled = false   // no summary will be generated
+    func test_pending_export_falls_back_to_transcript_when_the_ai_is_off() async throws {
+        llm.tool = .none   // no summary will be generated
         let rec = addRecording(fullText: "the raw transcript body")
         exporter.markPending(rec.id)
         // summarizeIfNeeded skips synchronously and fires onSummaryFinished.
@@ -233,10 +233,10 @@ final class ObsidianExportSequencingTests: XCTestCase {
     }
 
     /// Discard has to be a TOMBSTONE, not a cleared flag.
-    /// `PostRecordingCoordinator.cancelAndDiscard` does not cancel
+    /// `PostRecordingCoordinator.discard` does not cancel
     /// `QuickActionsController.finalizeTail`, which is still running — on the
     /// VAD path it awaits the OFFLINE re-diarize — and ends by re-`markPending`ing
-    /// the same id. A *skipped* summary (summaries off, LLM unconfigured, empty
+    /// the same id. A *skipped* summary (no AI connected, or an empty
     /// transcript) then fires `onSummaryFinished` synchronously with a fallback
     /// snapshot, and that hook's only gate is `isPending`. So with a cleared
     /// flag the note lands for a recording the user threw away.
@@ -246,10 +246,10 @@ final class ObsidianExportSequencingTests: XCTestCase {
         // hook fires synchronously rather than going through `runSummary`
         // (whose "is the row still in the store?" lookup already covers the
         // success path).
-        llm.summaryEnabled = false
+        llm.tool = .none
 
         exporter.discardNote(for: rec)
-        store.permanentlyDelete(rec)   // as `cancelAndDiscard` does
+        store.permanentlyDelete(rec)   // as `discard` does
 
         // `finalizeTail`, still in flight, re-arms and drives the summary.
         exporter.markPending(rec.id)

@@ -60,7 +60,7 @@ final class MCPAccessGateTests: XCTestCase {
     func test_refusal_message_names_the_setting_that_unblocks_it() {
         let message = MCPAccessDisabledError().errorDescription ?? ""
         XCTAssertTrue(message.contains("Settings"), "Refusal must say where to turn it on: \(message)")
-        XCTAssertTrue(message.contains("Allow MCP access to transcriptions"),
+        XCTAssertTrue(message.contains("Let other AI apps read recordings"),
                       "Refusal must name the toggle verbatim: \(message)")
     }
 
@@ -234,9 +234,9 @@ final class MCPAccessGateTests: XCTestCase {
     func test_refusals_print_their_remedy_not_their_type_name() {
         // mila-mcp sends `String(describing: error)` to the client.
         XCTAssertTrue(String(describing: MCPAccessDisabledError())
-            .contains("Allow MCP access to transcriptions"))
+            .contains("Let other AI apps read recordings"))
         XCTAssertTrue(String(describing: MCPFileExportDisabledError())
-            .contains("Also allow saving transcripts to files"))
+            .contains("Also let them save transcripts as files"))
     }
 
     private func setRootWritable(_ writable: Bool) {

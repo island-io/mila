@@ -317,8 +317,7 @@ final class SpeakerCorrectionActionsTests: XCTestCase {
                 defaults: UserDefaults(suiteName: "\(suite).language")!),
             postRecording: PostRecordingCoordinator(
                 store: w.store,
-                transcription: service,
-                llm: LLMSettings(defaults: UserDefaults(suiteName: "\(suite).llm")!)))
+                transcription: service))
         // The other half of `MilaApp.init`'s wiring, verbatim.
         let snapshots = w.snapshots
         controller.onSpeakerIDsRekeyed = { recordingID, newToOld in

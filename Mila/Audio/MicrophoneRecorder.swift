@@ -26,15 +26,15 @@ extension MicrophoneError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noInputDevice:
-            return "No usable microphone was found. Connect one, or choose a different input under Settings → Audio."
+            return "No usable microphone was found. Connect one, or choose a different input under Settings → Recording."
         case .bringUpTimedOut(let device, let timeout):
             let seconds = String(format: "%g", timeout)
             let unit = seconds == "1" ? "second" : "seconds"
             let which = device.map { "The microphone “\($0)”" } ?? "The microphone"
-            return "\(which) didn't start within \(seconds) \(unit). Try again, or choose a different input under Settings → Audio."
+            return "\(which) didn't start within \(seconds) \(unit). Try again, or choose a different input under Settings → Recording."
         case .tapInstallFailed(let device):
             let which = device.map { "The microphone “\($0)”" } ?? "The microphone"
-            return "\(which) couldn't be opened. This usually means its audio format changed as recording started — a call app switching Bluetooth headphones to call mode does this. Try again, or choose a different input under Settings → Audio."
+            return "\(which) couldn't be opened. This usually means its audio format changed as recording started — a call app switching Bluetooth headphones to call mode does this. Try again, or choose a different input under Settings → Recording."
         }
     }
 }

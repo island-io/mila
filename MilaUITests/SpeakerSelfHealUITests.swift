@@ -63,8 +63,7 @@ final class SpeakerSelfHealUITests: XCTestCase {
         let settingsApp = XCUIApplication()
         settingsApp.typeKey(",", modifierFlags: .command)
 
-        // SettingsView is a sidebar since #177: destinations are rows in a
-        // list, each carrying a stable identifier. Mirrors
+        // Each Settings page has a sidebar button with a stable identifier. Mirrors
         // `SettingsTab.speakers.accessibilityID` — the UI-test target can't
         // import the app's types, so `AISettingsKeyCompatibilityTests` pins
         // the string on the app side. Falls back to the visible label if the

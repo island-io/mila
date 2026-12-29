@@ -217,13 +217,20 @@ final class UtteranceDetector {
     /// post-resume clock up to one frame (30ms) early against the file, and
     /// the error would compound across pauses.
     func flushForPause() {
-        let elapsed = clockOffset + Double(samplesIngested + partial.count) / sampleRate
+        let elapsed = elapsed
         if state == .speech, speechFramesInCurrent >= minUtteranceFrames {
             emit()
         }
         clearAllState()
         clockOffset = elapsed
     }
+
+    /// How much of the recording has been heard, in seconds.
+    var elapsed: Double { clockOffset + Double(samplesIngested + partial.count) / sampleRate }
+
+    /// Moves the clock past audio that was kept from the detector. Only right
+    /// after `flushForPause()`: an utterance in progress would span the gap.
+    func skip(samples: Int) { clockOffset += Double(samples) / sampleRate }
 
     /// Shared state-wipe used by both `reset()` and `flush()`. Wipes
     /// the state machine, in-progress utterance, pre-roll ring buffer,

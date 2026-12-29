@@ -118,14 +118,13 @@ final class DictationOverlayModel: ObservableObject {
 private struct DictationOverlayContent: View {
     @ObservedObject var viewModel: DictationOverlayModel
 
-    private let pillColor = Color(red: 0.20, green: 0.55, blue: 0.95)
     private var isRTL: Bool { viewModel.language == "he" }
 
     var body: some View {
         VStack(spacing: 6) {
             ZStack {
                 Capsule(style: .continuous)
-                    .fill(pillColor)
+                    .fill(Theme.fill)
                     .shadow(color: .black.opacity(0.25), radius: 6, x: 0, y: 2)
                     .overlay(
                         Capsule(style: .continuous)
@@ -136,7 +135,8 @@ private struct DictationOverlayContent: View {
                     ProgressView()
                         .progressViewStyle(.circular)
                         .controlSize(.small)
-                        .tint(.white)
+                        // White on the green in both modes; a tint doesn't do it.
+                        .environment(\.colorScheme, .dark)
                         .transition(.opacity)
                 } else {
                     EqualizerBars(level: viewModel.level)
@@ -147,16 +147,15 @@ private struct DictationOverlayContent: View {
 
             if !viewModel.liveText.isEmpty {
                 Text(viewModel.liveText)
-                    .font(.callout)
-                    .foregroundStyle(.white)
+                    .font(Theme.text)
+                    .foregroundStyle(Theme.ink)
                     .lineLimit(2)
                     .truncationMode(.head)
                     .multilineTextAlignment(isRTL ? .trailing : .leading)
                     .frame(maxWidth: 300, alignment: isRTL ? .trailing : .leading)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.55),
-                                in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .floatingCard()
                     .environment(\.layoutDirection, isRTL ? .rightToLeft : .leftToRight)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }

@@ -71,8 +71,7 @@ final class RecordWhileDrainingTests: XCTestCase {
             defaults: UserDefaults(suiteName: "\(suitePrefix).language")!)
         postRecording = PostRecordingCoordinator(
             store: store,
-            transcription: service,
-            llm: LLMSettings(defaults: UserDefaults(suiteName: "\(suitePrefix).llm")!))
+            transcription: service)
         controller = QuickActionsController(
             session: session,
             store: store,

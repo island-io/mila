@@ -172,7 +172,7 @@ final class LLMRunnerTests: XCTestCase {
         let script = makeScript("""
             #!/bin/sh
             # Echo the last argument (= the composed prompt we passed in).
-            printf '%s' "${@: -1}"
+            printf '%s' "$*"
             # And read stdin to EOF to prove it's already closed (would hang otherwise).
             cat >/dev/null
             """)
@@ -733,7 +733,7 @@ final class LLMRunnerTests: XCTestCase {
         // arg so we can assert stdout is captured and success is reported.
         let script = makeScript("""
             #!/bin/sh
-            printf '%s' "${@: -1}"
+            printf '%s' "$*"
             """)
         defer { try? FileManager.default.removeItem(at: script) }
         let result = await LLMRunner.diagnose(tool: .claude,
@@ -786,7 +786,8 @@ final class LLMRunnerTests: XCTestCase {
                                           extraArgs: ["--model", "some-model"],
                                           timeout: 30)
         let argv = out.split(separator: "\0").map(String.init)
-        XCTAssertEqual(Array(argv.suffix(2)), ["--model", "some-model"],
+        // Mila's own limits come after them, so the user's can't undo those.
+        XCTAssertEqual(Array(argv.dropFirst(2)), ["--model", "some-model", "--tools", "--strict-mcp-config"],
                        "extra args must be appended after standard args: \(argv)")
     }
 
@@ -863,7 +864,7 @@ final class LLMRunnerTests: XCTestCase {
     func test_run_claude_unchanged_resolvesExecutableAndSpawns() async throws {
         let script = makeScript("""
             #!/bin/sh
-            printf 'CLI-PATH-MARKER:%s' "${@: -1}"
+            printf 'CLI-PATH-MARKER:%s' "$*"
             """)
         defer { try? FileManager.default.removeItem(at: script) }
         let out = try await LLMRunner.run(
@@ -993,24 +994,6 @@ final class LLMRunnerTests: XCTestCase {
         let args = LLMTool.agy.arguments(prompt: "Summarize",
                                          session: .new(UUID()))
         XCTAssertEqual(args, ["-p", "Summarize"])
-    }
-
-    @MainActor
-    func test_background_model_drops_the_claude_default_for_gemini_and_agy() {
-        for tool in [LLMTool.gemini, .agy] {
-            XCTAssertEqual(
-                LLMSettings.backgroundModelName(tool: tool, openAIModelName: "gpt-4o-mini",
-                                                liveAIModel: LiveAISettings.defaultModel),
-                "", "\(tool) must not be sent the Claude default model")
-            XCTAssertEqual(
-                LLMSettings.backgroundModelName(tool: tool, openAIModelName: "gpt-4o-mini",
-                                                liveAIModel: "gemini-2.5-flash"),
-                "gemini-2.5-flash", "a model the user typed for \(tool) is kept")
-        }
-        XCTAssertEqual(
-            LLMSettings.backgroundModelName(tool: .claude, openAIModelName: "gpt-4o-mini",
-                                            liveAIModel: LiveAISettings.defaultModel),
-            LiveAISettings.defaultModel)
     }
 
     // MARK: - Executable lookup directories

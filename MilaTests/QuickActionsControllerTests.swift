@@ -47,8 +47,7 @@ final class QuickActionsControllerTests: XCTestCase {
                                             languageSettings: languageSettings,
                                             postRecording: PostRecordingCoordinator(
                                                 store: store,
-                                                transcription: service,
-                                                llm: LLMSettings(defaults: UserDefaults(suiteName: "QuickActionsControllerTests.llm")!)))
+                                                transcription: service))
     }
 
     override func tearDown() async throws {
@@ -136,10 +135,9 @@ final class QuickActionsControllerTests: XCTestCase {
             languageSettings: languageSettings,
             postRecording: PostRecordingCoordinator(
                 store: store,
-                transcription: service,
-                llm: LLMSettings(defaults: UserDefaults(suiteName: "QuickActionsControllerTests.llm2")!)))
+                transcription: service))
         XCTAssertNil(fresh.nextRecordingFolder,
-                     "next-recording folder must default to All Transcriptions, not a persisted folder")
+                     "next-recording folder must default to no folder, not a persisted folder")
     }
 
     /// A folder chosen for one recording is one-shot: stop must not leave
@@ -198,44 +196,52 @@ final class QuickActionsControllerTests: XCTestCase {
         XCTAssertEqual(stored.folder, "Brand New")
     }
 
-    /// A meeting name typed before recording survives the stop: the rename
-    /// sheet's background auto-title job must not hand it to the LLM and
-    /// write the suggestion back over it.
-    func test_stopRecording_does_not_auto_title_a_user_named_recording() async throws {
-        let suite = UserDefaults(suiteName: "QuickActionsControllerTests.autoTitle")!
-        suite.removePersistentDomain(forName: "QuickActionsControllerTests.autoTitle")
-        let llm = LLMSettings(defaults: suite,
-                              apiKeyKeychainKey: "QuickActionsControllerTests.autoTitle")
-        llm.tool = .claude
-        llm.nameGenerationEnabled = true
-
-        var callCount = 0
-        let coordinator = PostRecordingCoordinator(
-            store: store, transcription: service, llm: llm,
-            runLLM: { _, _, _, _, _, _, _, _, _, _, _, _, _, _ in
-                callCount += 1
-                return "An LLM Title"
-            })
-        let named = QuickActionsController(session: session,
-                                           store: store,
-                                           transcription: service,
-                                           languageSettings: languageSettings,
-                                           postRecording: coordinator)
-
+    /// What the AI may still do for a new recording: everything the user
+    /// didn't decide already, and nothing without a connected AI.
+    func test_stopRecording_notes_what_the_ai_may_name_and_file() async throws {
+        let suite = "QuickActionsControllerTests.organizing"
+        UserDefaults().removePersistentDomain(forName: suite)
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let llm = LLMSettings(defaults: UserDefaults(suiteName: suite)!, apiKeyKeychainKey: suite)
+        controller.llmSettings = llm
         try FileManager.default.createDirectory(at: store.recordingsDirectory,
                                                 withIntermediateDirectories: true)
-        let url = store.freshAudioURL(suggestedName: "UserNamed")
-        try TestSupport.writeStereo48kSineWav(at: url, durationSeconds: 0.4)
-        await named.startFakeRecordingForTesting(outputURL: url)
-        named.nextRecordingTitle = "Weekly Sync"
+        func record(title: String = "", folder: String? = nil) async throws -> Recording {
+            let url = store.freshAudioURL(suggestedName: "Organizing-\(UUID())")
+            try TestSupport.writeStereo48kSineWav(at: url, durationSeconds: 0.4)
+            await controller.startFakeRecordingForTesting(outputURL: url)
+            controller.nextRecordingTitle = title
+            controller.nextRecordingFolder = folder
+            await controller.stopRecording()
+            await controller.awaitFinalizeTails()
+            return try XCTUnwrap(savedRecording(for: url))
+        }
 
-        await named.stopRecording()
-        await named.awaitFinalizeTails()
-        try await Task.sleep(nanoseconds: 400_000_000)
+        let withoutAI = try await record()
+        XCTAssertNil(withoutAI.pendingOrganizing)
 
-        XCTAssertEqual(callCount, 0, "the auto-title CLI must not run for a user-named recording")
-        let stored = try XCTUnwrap(savedRecording(for: url))
-        XCTAssertEqual(stored.title, "Weekly Sync")
+        llm.tool = .claude
+        let plain = try await record()
+        XCTAssertEqual(plain.pendingOrganizing,
+                       PendingOrganizing(defaultTitle: plain.title, wantsName: true, wantsFolder: true))
+        XCTAssertTrue(plain.title.hasPrefix("Recording at "), plain.title)
+
+        let named = try await record(title: "Weekly Sync")
+        XCTAssertEqual(named.title, "Weekly Sync")
+        XCTAssertEqual(named.pendingOrganizing?.wantsName, false)
+        XCTAssertEqual(named.pendingOrganizing?.wantsFolder, true)
+
+        let filed = try await record(folder: "Work")
+        XCTAssertEqual(filed.folder, "Work")
+        XCTAssertEqual(filed.pendingOrganizing?.wantsName, true)
+        XCTAssertEqual(filed.pendingOrganizing?.wantsFolder, false)
+    }
+
+    /// The recording is named after when it began, not when it ended.
+    func test_the_temporary_title_is_the_start_time() {
+        let start = Calendar.current.date(from: DateComponents(year: 2026, month: 7, day: 20, hour: 14, minute: 5))!
+        let time = start.formatted(date: .omitted, time: .shortened)
+        XCTAssertEqual(QuickActionsController.defaultTitle(startedAt: start), "Recording at \(time)")
     }
 
     // MARK: - Resolved recording title (meeting name override)
@@ -696,14 +702,9 @@ final class QuickActionsControllerTests: XCTestCase {
                        "the heavy finalize tail must run with the record button free")
     }
 
-    /// island-io/mila#86: `stopRecording` no longer blocks the Record button
-    /// on the final Live-AI summary tick. Instead, for an authoritative
-    /// Live-AI recording, `finalizeTail` regenerates the summary from the FULL
-    /// transcript in the BACKGROUND — so a rolling summary that was a
-    /// throttle-interval stale at stop time (missing the tail of the
-    /// conversation) gets refreshed with the finalize flag already clear.
-    func test_finalize_tail_regenerates_live_ai_summary_in_background() async throws {
-        // Live AI on + claude configured, on isolated suites.
+    /// The Record button doesn't wait for the summary (island-io/mila#86): it
+    /// is written from the full transcript in the background.
+    func test_finalize_tail_writes_the_summary_in_background() async throws {
         let llmSuite = "QuickActionsControllerTests.llm.regen"
         let liveSuite = "QuickActionsControllerTests.live.regen"
         UserDefaults().removePersistentDomain(forName: llmSuite)
@@ -718,9 +719,7 @@ final class QuickActionsControllerTests: XCTestCase {
             UserDefaults().removePersistentDomain(forName: liveSuite)
         }
 
-        // Stubbed summarizer standing in for the real full-transcript claude
-        // call — echoes the transcript so the assertion can prove the summary
-        // was regenerated from the WHOLE transcript, not the stale rolling one.
+        // Echoes the transcript, to show that it got the whole one.
         let summarizer = RecordingSummarizer(store: store,
                                              llmSettings: llm,
                                              liveAISettings: liveAI,
@@ -731,13 +730,11 @@ final class QuickActionsControllerTests: XCTestCase {
         controller.liveAISettings = liveAI
         controller.summarizer = summarizer
 
-        // A freshly-stopped Live-AI recording: authoritative live segments
-        // covering the whole conversation, but a STALE rolling summary.
         try FileManager.default.createDirectory(at: store.recordingsDirectory,
                                                 withIntermediateDirectories: true)
         let url = store.recordingsDirectory.appendingPathComponent("regen.wav")
         try TestSupport.writeStereo48kSineWav(at: url, durationSeconds: 0.6)
-        var recording = Recording(
+        let recording = Recording(
             title: "regen-recording",
             duration: 0.6,
             source: .microphone,
@@ -748,7 +745,6 @@ final class QuickActionsControllerTests: XCTestCase {
                                          text: "the whole conversation including the tail")],
             fullText: "the whole conversation including the tail"
         )
-        recording.summary = "stale rolling summary"
         store.add(recording)
 
         // The button is already free by the time the tail runs.
@@ -758,10 +754,9 @@ final class QuickActionsControllerTests: XCTestCase {
         await summarizer.awaitInFlight(recording.id)
 
         let stored = try XCTUnwrap(store.recordings.first { $0.id == recording.id })
-        XCTAssertEqual(stored.summary, "COMPLETE: the whole conversation including the tail",
-                       "finalizeTail must regenerate the Live-AI summary from the full transcript in the background")
+        XCTAssertEqual(stored.summary, "COMPLETE: the whole conversation including the tail")
         XCTAssertFalse(controller.isFinalizingRecording,
-                       "summary regeneration must run with the record button free")
+                       "the summary must be written with the record button free")
     }
 
     // MARK: - Re-diarize gate (skip when the live pass found few speakers)

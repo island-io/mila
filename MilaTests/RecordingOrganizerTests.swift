@@ -1,0 +1,463 @@
+import XCTest
+@testable import Mila
+
+/// Names and folders the AI gives to new recordings (`RecordingOrganizer`).
+/// Only the AI itself is a stand-in.
+@MainActor
+final class RecordingOrganizerTests: XCTestCase {
+    private var root: URL!
+    private var defaults: UserDefaults!
+    private var suite = ""
+    private var store: RecordingStore!
+    private var llm: LLMSettings!
+    private var toasts: ToastCenter!
+    private var organizer: RecordingOrganizer!
+    private var calls: [RecordingOrganizer.Call] = []
+    private var settled: [UUID] = []
+    /// What the AI does when asked.
+    private var respond: @MainActor () async throws -> String = { "{}" }
+
+    private let temporary = "Recording at 14:05"
+    private struct Offline: LocalizedError { var errorDescription: String? { "You are offline." } }
+    private let limitReached = OpenAIRequestError.server(status: 429, message: "slow down")
+
+    override func setUp() async throws {
+        try await super.setUp()
+        root = TestSupport.makeTempRoot(label: "RecordingOrganizerTests")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        suite = "RecordingOrganizerTests.\(UUID())"
+        defaults = UserDefaults(suiteName: suite)
+        store = RecordingStore(rootDirectory: root)
+        llm = LLMSettings(defaults: defaults, apiKeyKeychainKey: suite)
+        llm.tool = .claude
+        toasts = ToastCenter()
+        (calls, settled) = ([], [])
+        organizer = makeOrganizer()
+        answer(name: "Launch plan", folder: "", newFolder: "")
+    }
+
+    override func tearDown() async throws {
+        await organizer.finish()
+        store.waitForPendingWrites()
+        UserDefaults().removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: root)
+        try await super.tearDown()
+    }
+
+    private func makeOrganizer(store other: RecordingStore? = nil) -> RecordingOrganizer {
+        let organizer = RecordingOrganizer(
+            store: other ?? store, llm: llm, liveAI: LiveAISettings(defaults: defaults),
+            toasts: toasts, defaults: defaults,
+            runLLM: { [unowned self] call in
+                calls.append(call)
+                return try await respond()
+            })
+        organizer.onSettled = { [unowned self] in settled.append($0.id) }
+        return organizer
+    }
+
+    private func answer(name: String = "", folder: String = "", newFolder: String = "") {
+        let object = ["name": name, "folder": folder, "new_folder": newFolder]
+        let json = String(decoding: try! JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+        respond = { json }
+    }
+
+    /// A recording as Stop saves it. Nil `pending`: made before an AI was connected.
+    @discardableResult
+    private func add(_ title: String? = nil, wantsName: Bool = true, folder: String? = nil,
+                     summary: String? = "We planned the launch.", text: String = "hello there") -> UUID {
+        let recording = Recording(
+            title: title ?? temporary, duration: 120, source: .meeting, audioFileName: "\(UUID()).wav",
+            status: .completed, fullText: text, folder: folder, summary: summary,
+            pendingOrganizing: PendingOrganizing(defaultTitle: temporary, wantsName: wantsName,
+                                                 wantsFolder: folder == nil))
+        store.add(recording)
+        return recording.id
+    }
+
+    private func row(_ id: UUID) -> Recording { store.recordings.first { $0.id == id }! }
+
+    private func organize(_ id: UUID) async {
+        organizer.summaryFinished(row(id))
+        await organizer.finish()
+    }
+
+    /// Lets work that is waiting for the main queue run.
+    private func settle() async {
+        for _ in 0..<3 {
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        }
+        await organizer.finish()
+    }
+
+    // MARK: - Names
+
+    func test_a_new_recording_gets_a_name_from_its_summary() async {
+        let id = add()
+        XCTAssertTrue(row(id).isNameTemporary)
+        await organize(id)
+        XCTAssertEqual(row(id).title, "Launch plan")
+        XCTAssertNil(row(id).pendingOrganizing)
+        XCTAssertEqual(calls.map(\.summary), ["We planned the launch."])
+        XCTAssertEqual(calls.map(\.transcript), [""], "the summary is enough")
+        XCTAssertEqual(calls.map(\.model), ["haiku"])
+        XCTAssertEqual(settled, [id])
+        XCTAssertTrue(toasts.toasts.isEmpty, "a name needs no message")
+    }
+
+    func test_without_a_summary_the_transcript_is_sent() async {
+        await organize(add(summary: nil))
+        XCTAssertEqual(calls.map(\.transcript), ["hello there"])
+    }
+
+    func test_a_name_from_the_user_is_never_replaced() async {
+        // Typed before the AI was asked.
+        let before = add("Dana's birthday", wantsName: false)
+        // Typed on the recording's page, which leaves the mark as it is.
+        let onThePage = add()
+        store.rename(row(onThePage), to: "Budget")
+        // Typed while the AI was thinking.
+        let meanwhile = add()
+        await organize(before)
+        await organize(onThePage)
+        respond = { [unowned self] in
+            store.rename(row(meanwhile), to: "Hiring")
+            return #"{"name": "Launch plan"}"#
+        }
+        await organize(meanwhile)
+        XCTAssertEqual([before, onThePage, meanwhile].map { row($0).title }, ["Dana's birthday", "Budget", "Hiring"])
+        XCTAssertFalse(calls[0].prompt.contains("name: 2 to 6 words"), "not even asked for")
+    }
+
+    func test_a_calendar_event_gives_the_name() async {
+        organizer.eventTitle = { _ in "Weekly sync" }
+        answer(name: "Something else")
+        let id = add()
+        await organize(id)
+        XCTAssertEqual(row(id).title, "Weekly sync")
+    }
+
+    func test_a_name_can_be_in_hebrew() async {
+        answer(name: "תכנון ההשקה")
+        let id = add(text: "שלום לכולם, היום נדבר על ההשקה")
+        await organize(id)
+        XCTAssertEqual(row(id).title, "תכנון ההשקה")
+        XCTAssertTrue(calls[0].prompt.contains("words in Hebrew"))
+    }
+
+    func test_names_arrive_clean() {
+        for raw in ["Launch plan", "\"Launch plan\"", "“Launch plan”.", "  Launch plan. \nBecause they planned it.",
+                    "**Launch plan**", "# Launch plan", "`Launch plan`", "_Launch plan_"] {
+            XCTAssertEqual(RecordingOrganizer.title(from: raw), "Launch plan", raw)
+        }
+        XCTAssertEqual(RecordingOrganizer.title(from: "Learning C#"), "Learning C#")
+        XCTAssertEqual(RecordingOrganizer.title(from: " \n "), "")
+        XCTAssertEqual(RecordingOrganizer.title(from: String(repeating: "a", count: 300)).count, 120)
+    }
+
+    func test_an_answer_may_have_text_around_it() {
+        let answer = RecordingOrganizer.Answer("Sure!\n```json\n{\"name\": \"Launch plan\", \"folder\": null}\n```")
+        XCTAssertEqual(answer?.name, "Launch plan")
+        XCTAssertEqual(answer?.folder, "")
+        XCTAssertNil(RecordingOrganizer.Answer("Launch plan"))
+    }
+
+    // MARK: - Folders
+
+    func test_a_folder_that_fits_is_used() async {
+        store.createFolder("1:1")
+        store.createFolder("Customers")
+        // The way an AI writes it, and the folder that is meant.
+        for (said, isNew, folder) in [("Customers", false, "Customers"), ("customers", false, "Customers"),
+                                      ("1:1s", true, "1:1"), ("1-1", true, "1:1"), ("Customer", true, "Customers")] {
+            answer(name: "A call", folder: isNew ? "" : said, newFolder: isNew ? said : "")
+            let id = add()
+            await organize(id)
+            XCTAssertEqual(row(id).folder, folder, said)
+        }
+        XCTAssertEqual(store.folders, ["1:1", "Customers"], "no second folder for the same thing")
+        XCTAssertEqual(toasts.toasts.first?.text, "Filed in Customers")
+    }
+
+    func test_a_folder_from_the_user_is_never_replaced() async {
+        store.createFolder("Work")
+        answer(name: "A call", folder: "Work")
+        let before = add(folder: "Family")
+        await organize(before)
+        XCTAssertEqual(row(before).folder, "Family")
+        XCTAssertFalse(calls[0].prompt.contains("new_folder: only when"), "not even asked for")
+
+        let meanwhile = add()
+        respond = { [unowned self] in
+            store.assign(row(meanwhile), toFolder: "Family")
+            return #"{"name": "A call", "folder": "Work"}"#
+        }
+        await organize(meanwhile)
+        XCTAssertEqual(row(meanwhile).folder, "Family")
+        XCTAssertTrue(toasts.toasts.isEmpty)
+    }
+
+    func test_undo_removes_a_new_folder_only_when_it_is_empty() async throws {
+        for hasOther in [false, true] {
+            answer(name: "A call", newFolder: "Design")
+            let id = add()
+            await organize(id)
+            XCTAssertEqual(row(id).folder, "Design")
+            XCTAssertEqual(store.folders, ["Design"])
+            let toast = try XCTUnwrap(toasts.toasts.last)
+            XCTAssertEqual(toast.text, "Made a new folder, Design, and filed this there")
+
+            if hasOther { store.assign(row(add()), toFolder: "Design") }
+            toasts.undo(toast)
+            XCTAssertNil(row(id).folder)
+            XCTAssertEqual(row(id).title, "A call", "the name stays")
+            XCTAssertEqual(store.folders, hasOther ? ["Design"] : [])
+        }
+    }
+
+    func test_undo_leaves_a_recording_the_user_moved_since() async throws {
+        store.createFolder("Work")
+        answer(name: "A call", folder: "Work")
+        let id = add()
+        await organize(id)
+        store.assign(row(id), toFolder: "Family")
+        toasts.undo(try XCTUnwrap(toasts.toasts.last))
+        XCTAssertEqual(row(id).folder, "Family")
+        XCTAssertTrue(store.folders.contains("Work"))
+    }
+
+    /// One at a time, so the second one sees the folder the first one made.
+    func test_two_recordings_of_a_kind_share_the_new_folder() async {
+        answer(name: "A call", newFolder: "Design")
+        let (first, second) = (add(), add())
+        organizer.summaryFinished(row(first))
+        organizer.summaryFinished(row(second))
+        await organizer.finish()
+        XCTAssertEqual([first, second].map { row($0).folder }, ["Design", "Design"])
+        XCTAssertFalse(calls[0].prompt.contains("- Design"))
+        XCTAssertTrue(calls[1].prompt.contains("- Design: \"A call\""))
+    }
+
+    func test_the_ai_learns_from_folders_the_user_corrected() async {
+        store.createFolder("Work")
+        answer(name: "Dentist", folder: "Work")
+        let moved = add()
+        await organize(moved)
+        store.assign(row(moved), toFolder: "Family")
+        answer(name: "Karaoke", folder: "Work")
+        let removed = add()
+        await organize(removed)
+        XCTAssertTrue(calls[1].prompt.contains("- \"Dentist\" belongs in Family, not in Work"))
+        store.assign(row(removed), toFolder: nil)
+
+        // Also after a relaunch.
+        organizer = makeOrganizer()
+        await organize(add())
+        XCTAssertTrue(calls[2].prompt.contains("- \"Dentist\" belongs in Family, not in Work"))
+        XCTAssertTrue(calls[2].prompt.contains("- \"Karaoke\" does not belong in Work"))
+    }
+
+    // MARK: - When
+
+    func test_it_waits_until_the_save_dialog_is_closed() async {
+        var isOpen = true
+        organizer.isWaitingForUser = { _ in isOpen }
+        let id = add()
+        await organize(id)
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertTrue(settled.isEmpty, "not sent anywhere before it is saved")
+
+        isOpen = false
+        organizer.userSaved()
+        await organizer.finish()
+        XCTAssertEqual(row(id).title, "Launch plan")
+        XCTAssertEqual(settled, [id])
+    }
+
+    /// A dialog left open doesn't hold up the next recording.
+    func test_another_recording_goes_ahead_of_an_open_dialog() async {
+        let (open, next) = (add(), add())
+        organizer.isWaitingForUser = { $0 == open }
+        await organize(open)
+        await organize(next)
+        XCTAssertEqual(row(next).title, "Launch plan")
+        XCTAssertEqual(row(open).title, temporary)
+    }
+
+    func test_a_discarded_recording_gets_nothing() async {
+        // While it waits, and while the AI is thinking.
+        organizer.isWaitingForUser = { _ in true }
+        let waiting = add()
+        await organize(waiting)
+        store.permanentlyDelete(row(waiting))
+        organizer.isWaitingForUser = { _ in false }
+        organizer.userSaved()
+        await organizer.finish()
+        XCTAssertTrue(calls.isEmpty)
+
+        let asked = add()
+        respond = { [unowned self] in
+            store.permanentlyDelete(row(asked))
+            return #"{"name": "A call", "new_folder": "Design"}"#
+        }
+        await organize(asked)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(store.folders, [])
+        XCTAssertTrue(toasts.toasts.isEmpty)
+        XCTAssertTrue(organizer.failures.isEmpty)
+        XCTAssertTrue(settled.isEmpty)
+    }
+
+    func test_a_recording_in_recently_deleted_gets_nothing() async {
+        let id = add()
+        store.softDelete(row(id))
+        await organize(id)
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertTrue(settled.isEmpty)
+    }
+
+    func test_it_continues_after_a_relaunch() async throws {
+        let id = add()
+        let old = add("From before the AI")
+        store.setPendingOrganizing(for: old) { $0 = nil }
+        // Its summary isn't written yet: the summarizer brings it in.
+        let unsummarized = add(summary: nil)
+        store.waitForPendingWrites()
+
+        let relaunched = RecordingStore(rootDirectory: root)
+        store = relaunched
+        organizer = makeOrganizer(store: relaunched)
+        organizer.resume()
+        await organizer.finish()
+        XCTAssertEqual(row(id).title, "Launch plan")
+        XCTAssertEqual(row(old).title, "From before the AI")
+        XCTAssertEqual(row(unsummarized).title, temporary)
+        XCTAssertEqual(calls.count, 1)
+    }
+
+    func test_nothing_is_asked_without_an_ai() async {
+        llm.tool = .none
+        let id = add()
+        await organize(id)
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertNil(row(id).pendingOrganizing)
+        XCTAssertEqual(settled, [id], "still sent on")
+    }
+
+    // MARK: - Problems
+
+    func test_a_failure_is_told_and_given_up_after_three() async {
+        respond = { [unowned self] in throw calls.count % 2 == 0 ? Offline() : LLMRunnerError.timedOut(seconds: 300) }
+        let id = add()
+        for attempt in 1...3 {
+            await organize(id)
+            XCTAssertEqual(row(id).pendingOrganizing?.attempts, attempt)
+            XCTAssertNotNil(organizer.failures[id])
+        }
+        XCTAssertEqual(organizer.failures[id], "Claude didn't answer in time. Try again.")
+        XCTAssertEqual(row(id).title, temporary)
+        XCTAssertFalse(row(id).isNameTemporary, "the name it has is the name it keeps")
+        XCTAssertEqual(settled, [id, id, id], "a failure doesn't hold up what comes after")
+
+        await organize(id)
+        organizer.resume()
+        await organizer.finish()
+        XCTAssertEqual(calls.count, 3, "only the user starts another")
+
+        answer(name: "Launch plan")
+        organizer.retry(id)
+        await organizer.finish()
+        XCTAssertEqual(row(id).title, "Launch plan")
+        XCTAssertNil(organizer.failures[id])
+    }
+
+    func test_an_unreadable_answer_is_a_failure() async {
+        respond = { "I'd call it Launch plan." }
+        let id = add()
+        await organize(id)
+        XCTAssertEqual(row(id).title, temporary)
+        XCTAssertEqual(organizer.failures[id], "Claude gave no answer. Try again.")
+    }
+
+    func test_try_again_writes_a_missing_summary_first() {
+        var asked: [UUID] = []
+        organizer.writeSummary = { asked.append($0.id) }
+        let id = add(summary: nil)
+        organizer.retry(id)
+        XCTAssertEqual(asked, [id])
+        XCTAssertTrue(calls.isEmpty)
+    }
+
+    // MARK: - Usage limit
+
+    func test_it_waits_while_the_usage_limit_is_reached() async {
+        llm.noteFailure(limitReached)
+        let id = add()
+        await organize(id)
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertEqual(row(id).pendingOrganizing?.attempts, 0)
+        XCTAssertTrue(settled.isEmpty)
+
+        llm.noteSuccess()
+        await settle()
+        XCTAssertEqual(row(id).title, "Launch plan")
+    }
+
+    /// The limit can also be reached by this very call. That is not the
+    /// recording's fault, so it is done when the limit is over.
+    func test_a_recording_that_hits_the_limit_is_done_when_the_limit_is_over() async {
+        respond = { [unowned self] in throw limitReached }
+        let id = add()
+        await organize(id)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertTrue(llm.isPaused)
+        XCTAssertEqual(row(id).pendingOrganizing?.attempts, 0)
+        XCTAssertNotNil(organizer.failures[id], "its page says why it has no name")
+        XCTAssertTrue(settled.isEmpty)
+
+        answer(name: "Launch plan")
+        llm.noteSuccess()
+        await settle()
+        XCTAssertEqual(row(id).title, "Launch plan")
+        XCTAssertNil(organizer.failures[id])
+        XCTAssertEqual(settled, [id])
+    }
+
+    /// Recorded during the pause, so it has no summary yet. The name should
+    /// come from the summary, and what is sent on should have it.
+    func test_after_a_pause_the_summary_comes_first() async {
+        llm.noteFailure(limitReached)
+        let id = add(summary: nil)
+        await organize(id)
+        llm.noteSuccess()
+        await settle()
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertTrue(settled.isEmpty)
+
+        var summarized = row(id)
+        summarized.summary = "We planned the launch."
+        store.update(summarized)
+        await organize(id)
+        XCTAssertEqual(calls.map(\.summary), ["We planned the launch."])
+        XCTAssertEqual(settled, [id])
+    }
+
+    func test_turning_the_ai_off_during_a_pause_lets_the_recording_go() async {
+        llm.noteFailure(limitReached)
+        let id = add(summary: nil)
+        await organize(id)
+        llm.tool = .none
+        await settle()
+        XCTAssertNil(row(id).pendingOrganizing)
+        XCTAssertEqual(settled, [id])
+    }
+
+    /// "Try again" is a click, so it asks right away.
+    func test_try_again_asks_even_during_a_pause() async {
+        llm.noteFailure(limitReached)
+        let id = add()
+        organizer.retry(id)
+        await organizer.finish()
+        XCTAssertEqual(row(id).title, "Launch plan")
+    }
+}

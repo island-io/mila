@@ -4,9 +4,9 @@ import SwiftUI
 ///
 /// These deliberately observe ONLY `RecordingStore` (for the folder list) and
 /// `QuickActionsController` (for the bindings) — never the high-frequency
-/// `LiveTranscriber` / `TranscriptionService` / `LiveAISession`. That isolation
+/// `LiveTranscriber` / `TranscriptionService`. That isolation
 /// is the whole point: on the live recording screen, the detail view during an
-/// active transcription, and the post-stop rename sheet, those objects
+/// active transcription, and the save dialog, those objects
 /// `@Publish` many times per second. When an interactive `Menu` (backed by a
 /// native NSMenu that runs a nested modal event-tracking runloop while open)
 /// lives in a body that re-renders at that cadence, the menu host gets
@@ -27,7 +27,7 @@ struct NextRecordingFolderPicker: View {
 
     var body: some View {
         Menu {
-            Button(actions.nextRecordingFolder == nil ? "✓ All Transcriptions" : "All Transcriptions") {
+            Button(actions.nextRecordingFolder == nil ? "✓ No folder" : "No folder") {
                 actions.nextRecordingFolder = nil
             }
             if !store.folders.isEmpty {
@@ -39,7 +39,7 @@ struct NextRecordingFolderPicker: View {
                 }
             }
         } label: {
-            Text(actions.nextRecordingFolder ?? "All Transcriptions")
+            Text(actions.nextRecordingFolder ?? "No folder")
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
@@ -95,12 +95,11 @@ struct RecordingFolderMenu: View {
                 showingNewFolderAlert = true
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "folder")
-                Text(currentFolder ?? "No folder")
-            }
+            FolderChip(name: currentFolder ?? "No folder", opensMenu: true)
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .fixedSize()
         .help("Choose the folder this recording is filed under")
         .accessibilityIdentifier("detail.folder.menu")

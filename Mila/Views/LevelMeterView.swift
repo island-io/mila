@@ -5,7 +5,7 @@ import SwiftUI
 /// green for normal speech, yellow climbing into the upper third, red at
 /// the top to warn of clipping.
 ///
-/// Reused by Settings → Audio so the user can verify the chosen input
+/// Reused by Settings → Recording so the user can verify the chosen input
 /// device is actually hearing them before they ever record. Previously
 /// lived on the Home screen but cluttered the main page — moving it to
 /// Settings keeps Home focused on actions.

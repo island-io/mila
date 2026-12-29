@@ -637,6 +637,7 @@ final class ManagedSettingsMilaConfigPrecedenceTests: XCTestCase {
         let importer = MilaConfigImporter(remote: remote,
                                           language: language,
                                           liveAI: LiveAISettings(defaults: suite, managed: managed),
+                                          llm: LLMSettings(defaults: suite, apiKeyKeychainKey: keychainKey + ".llm"),
                                           diarization: DiarizationSettings(defaults: suite, managed: managed),
                                           meetingDetection: MeetingDetectionSettings(defaults: suite,
                                                                                      managed: managed),

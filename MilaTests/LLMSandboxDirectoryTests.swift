@@ -514,7 +514,7 @@ final class LLMSandboxDirectoryTests: XCTestCase {
                        + "from under it: \(tickResult)")
     }
 
-    /// `diagnose` (Settings → AI Provider "Test") is the third code path into
+    /// `diagnose` (Settings → AI "Test") is the third code path into
     /// `executeProcess`; it used to take the ephemeral branch. It must land in
     /// the shared directory as well.
     func test_diagnose_runs_in_the_shared_directory() async {

@@ -58,7 +58,7 @@ final class StoredRecordingDriftTests: XCTestCase {
             summary: "A summary.",
             actionItems: [ActionItem(id: "a1", text: "Ship it", speaker: "SPEAKER_00",
                                      timestampSeconds: 3, source: .llmInferred,
-                                     addedAt: created)],
+                                     addedAt: created, isDone: true)],
             voiceMemoUniqueID: "VM-1",
             voiceMemoFolderUUID: "VMF-1",
             speakerNames: ["SPEAKER_00": "Daniel", "SPEAKER_01": "John Doe"],
@@ -79,7 +79,12 @@ final class StoredRecordingDriftTests: XCTestCase {
                                  UntranscribedSpan(start: 20, end: 21, unreadable: true)],
             // Not a state a real row is ever in either (the reason goes with
             // `.failed`) — set so the key-set test sees the key.
-            transcriptionFailureReason: "Remote server returned HTTP 400."
+            transcriptionFailureReason: "Remote server returned HTTP 400.",
+            pendingOrganizing: PendingOrganizing(defaultTitle: "Recording at 14:05",
+                                                 wantsName: true, wantsFolder: true),
+            visuals: VisualBoard(versions: [.init(slides: [Slide(id: "s1", kind: .text, title: "T", text: "t")], note: "n")]),
+            afterMeeting: [AfterMeetingItem(kind: .slack, state: .sent, detail: "Sent to you on Slack",
+                                            date: created, attempt: UUID())]
         )
     }
 
@@ -112,6 +117,16 @@ final class StoredRecordingDriftTests: XCTestCase {
         // OpenAI quotes the (masked) API key — so it stays out of what an
         // MCP client can read. A client sees the row's `status`.
         "transcriptionFailureReason",
+        // The drawings (#476): pictures for the app's own page, made by an AI
+        // from the transcript the client can already read.
+        "visuals",
+        // What Mila sent by itself after the meeting: the app's own record,
+        // kept so nothing goes out twice. Not something the meeting said.
+        "afterMeeting",
+        // What the app still has to do by itself for a new recording (name
+        // it, file it). Gone once done; the result is `title` and `folder`,
+        // which are mirrored.
+        "pendingOrganizing",
     ]
 
     func test_fully_populated_recording_round_trips_into_stored_recording() throws {
@@ -184,6 +199,9 @@ final class StoredRecordingDriftTests: XCTestCase {
     /// the mirror also round-trips, unless it's listed as a deliberate
     /// omission below.
     func test_every_persisted_key_is_mirrored() throws {
+        XCTAssertEqual(fullyPopulatedRecording().unsetFields, [],
+                       "Set these in the fixture: an unset field isn't encoded, so this test can't see it.")
+
         // Deliberately not mirrored — see `Self.intentionallyUnmirrored`.
         let intentionallyUnmirrored = Self.intentionallyUnmirrored
 
@@ -344,7 +362,7 @@ final class StoredRecordingDriftTests: XCTestCase {
 
         let item = try XCTUnwrap((appJSON["actionItems"] as? [[String: Any]])?.first)
         XCTAssertEqual(Set(item.keys),
-                       ["id", "text", "speaker", "timestampSeconds", "source", "addedAt"],
+                       ["id", "text", "speaker", "timestampSeconds", "source", "addedAt", "isDone"],
                        "ActionItem's persisted shape changed — update the fixture and decide "
                        + "whether the new key belongs in StoredRecording.ActionItem")
 
@@ -398,5 +416,15 @@ final class StoredRecordingDriftTests: XCTestCase {
         let s = try XCTUnwrap(storeDecoder()
             .decode([StoredRecording].self, from: Data(json.utf8)).first)
         XCTAssertEqual(s.legacyFullText, "inline legacy text")
+    }
+}
+
+extension Recording {
+    /// The optional fields that are nil. Used to keep the "every key" fixtures complete.
+    var unsetFields: [String] {
+        Mirror(reflecting: self).children.compactMap { child in
+            let value = Mirror(reflecting: child.value)
+            return value.displayStyle == .optional && value.children.isEmpty ? child.label : nil
+        }
     }
 }

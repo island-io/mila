@@ -710,7 +710,7 @@ final class TranscriptionServiceTests: XCTestCase {
 
         let message = try XCTUnwrap(service.lastError)
         XCTAssertTrue(message.contains("Settings"),
-                      "The dead end is only escapable via Settings → Models, so say so: \(message)")
+                      "The dead end is only escapable via Settings → Recording, so say so: \(message)")
         XCTAssertFalse(message.lowercased().contains("downloading"),
                        "Nothing is downloading — the user deleted it: \(message)")
     }

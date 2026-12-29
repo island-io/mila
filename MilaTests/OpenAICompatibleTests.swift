@@ -87,7 +87,7 @@ final class LLMSettingsOpenAIReadinessTests: XCTestCase {
         let s = LLMSettings(defaults: suite, apiKeyKeychainKey: key)
 
         s.tool = .openaiCompatible
-        s.applyPreset(.openai, previous: .custom)   // fills base URL + model
+        s.endpoint.choose(.openai)   // fills base URL + model
         XCTAssertFalse(s.isConfigured,
                        "A hosted preset without an API key is enabled, not ready")
         s.openAIAPIKey = "sk-live"
@@ -107,7 +107,7 @@ final class LLMSettingsOpenAIReadinessTests: XCTestCase {
         let s = LLMSettings(defaults: suite, apiKeyKeychainKey: key)
 
         s.tool = .openaiCompatible
-        s.applyPreset(.ollamaLocal, previous: .custom)
+        s.endpoint.choose(.ollamaLocal)
         XCTAssertTrue(s.isConfigured, "A local Ollama needs no API key")
 
         s.openAIProvider = .custom
@@ -622,7 +622,7 @@ final class OpenAIProviderTests: XCTestCase {
     }
 
     // MARK: Preset fill / persistence (lives here because it exercises the
-    // OpenAIProvider preset values through LLMSettings.applyPreset).
+    // OpenAIProvider preset values through ModelEndpoint.choose).
 
     private func makeSettings(_ label: String = #function) -> LLMSettings {
         let suite = UserDefaults(suiteName: "OpenAIProviderTests.\(label)")!
@@ -636,7 +636,7 @@ final class OpenAIProviderTests: XCTestCase {
     func test_selectingPreset_fillsBaseURLAndModel_whenFieldsEmpty() {
         let s = makeSettings()
         // First selection: provider starts at the `.custom` default.
-        s.applyPreset(.openai, previous: .custom)
+        s.endpoint.choose(.openai)
         XCTAssertEqual(s.openAIBaseURL, OpenAIProvider.openai.baseURL)
         XCTAssertEqual(s.openAIModelName, OpenAIProvider.openai.defaultModelName)
         XCTAssertEqual(s.openAIProvider, .openai)
@@ -647,7 +647,7 @@ final class OpenAIProviderTests: XCTestCase {
         let s = makeSettings()
         s.openAIBaseURL = "https://my-hosted.example/v1"
         s.openAIModelName = "my-model"
-        s.applyPreset(.groq, previous: .custom)
+        s.endpoint.choose(.groq)
         XCTAssertEqual(s.openAIBaseURL, "https://my-hosted.example/v1",
                        "A custom base URL must not be overwritten by a preset")
         XCTAssertEqual(s.openAIModelName, "my-model",
@@ -659,37 +659,27 @@ final class OpenAIProviderTests: XCTestCase {
     /// default values but not a user edit.
     func test_selectingPreset_overwritesPreviousPresetDefault() {
         let s = makeSettings()
-        s.applyPreset(.openai, previous: .custom)   // fills openai defaults
+        s.endpoint.choose(.openai)   // fills openai defaults
         XCTAssertEqual(s.openAIBaseURL, OpenAIProvider.openai.baseURL)
-        s.applyPreset(.groq, previous: .openai)     // openai defaults → groq defaults
+        s.endpoint.choose(.groq)     // openai defaults → groq defaults
         XCTAssertEqual(s.openAIBaseURL, OpenAIProvider.groq.baseURL)
         XCTAssertEqual(s.openAIModelName, OpenAIProvider.groq.defaultModelName)
     }
 
-    /// AC-PRESET-06 (issue celarent7/mila#2) — switching presets via the
-    /// Settings `Picker` must actually update the base URL + model. The
-    /// `Picker` binding sets `openAIProvider` to the new value *before*
-    /// `.onChange` fires, so this test reproduces that exact order (set the
-    /// provider to the new preset first, then call `applyPreset(new,
-    /// previous: old)`). With the old `let previous = openAIProvider` read,
-    /// `previous` would be `.groq` (already updated) and the fields would
-    /// NOT change — the endpoint would stay pointed at OpenAI.
-    func test_selectingPreset_viaBindingOrder_updatesBaseURLAndModel() {
-        let s = makeSettings()
-        // Start on OpenAI, fields holding openai defaults (as a real first
-        // pick would leave them).
-        s.openAIProvider = .openai
-        s.openAIBaseURL = OpenAIProvider.openai.baseURL
-        s.openAIModelName = OpenAIProvider.openai.defaultModelName
-        // Picker binding updates openAIProvider FIRST ...
-        s.openAIProvider = .groq
-        // ... then .onChange fires with old=.openai, new=.groq.
-        s.applyPreset(.groq, previous: .openai)
-        XCTAssertEqual(s.openAIProvider, .groq)
-        XCTAssertEqual(s.openAIBaseURL, OpenAIProvider.groq.baseURL,
-                       "Switching OpenAI→Groq must update the base URL")
-        XCTAssertEqual(s.openAIModelName, OpenAIProvider.groq.defaultModelName,
-                       "Switching OpenAI→Groq must update the model name")
+    /// A key typed for one service must not reach another.
+    func test_selectingPreset_drops_the_key_with_the_address() {
+        var endpoint = ModelEndpoint()
+        endpoint.choose(.openai)
+        endpoint.key = "sk-test-not-real"
+        endpoint.choose(.openai)
+        XCTAssertEqual(endpoint.key, "sk-test-not-real")
+        endpoint.choose(.groq)
+        XCTAssertEqual(endpoint.key, "")
+        endpoint.address = "https://my-hosted.example/v1"
+        endpoint.key = "mine"
+        endpoint.choose(.openrouter)
+        XCTAssertEqual(endpoint.address, "https://my-hosted.example/v1")
+        XCTAssertEqual(endpoint.key, "mine", "the address didn't change")
     }
 
     /// AC-PRESET-05 — OpenAI fields survive a settings re-creation (same defaults).
@@ -1090,7 +1080,7 @@ final class OpenAIDiagnoseTests: XCTestCase {
         llm.openAIAPIKey = "k"
         llm.cliTimeout = 2                              // bound the failure
 
-        await llm.runTest()
+        await llm.runTest(liveAI: LiveAISettings(defaults: suite))
         let result = try XCTUnwrap(llm.lastTestResult)
         XCTAssertTrue(result.url.contains("chat/completions"),
                       "runTest must build an HTTP request for .openaiCompatible")
@@ -1144,15 +1134,6 @@ final class OpenAIUIPredicateTests: XCTestCase {
         XCTAssertTrue(llm.isOpenAICompatible,
                       "CLI fields hidden + OpenAI fields shown for .openaiCompatible")
     }
-
-    // AC-UI-04 — the timeout section label drops "CLI" for OpenAI.
-    func test_timeoutLabel_isTimeoutNotCLI_forOpenAI() {
-        let llm = makeSettings()
-        llm.tool = .claude
-        XCTAssertEqual(llm.timeoutLabel, "CLI timeout")
-        llm.tool = .openaiCompatible
-        XCTAssertEqual(llm.timeoutLabel, "Timeout")
-    }
 }
 
 final class OpenAILocalityTests: XCTestCase {
@@ -1176,164 +1157,5 @@ final class OpenAILocalityTests: XCTestCase {
         // Unparseable base URL must NOT be treated as local (safer to warn).
         XCTAssertFalse(OpenAILocality.isLocal(baseURL: ""))
         XCTAssertFalse(OpenAILocality.isLocal(baseURL: "not a url"))
-    }
-}
-
-// MARK: - Phase 9 — Live AI local/remote split (Option C)
-
-/// Validates the Live AI local/remote gate for `.openaiCompatible`
-/// (Phase 9, Option C). Local OpenAI endpoints run the existing stateless
-/// `kick()` branch — full transcript + current state each tick, JSON mode,
-/// low temperature. Remote OpenAI endpoints disable Live AI entirely at the
-/// `scheduleKick`/`kick` defense guards (and at the `aiActive` sites in
-/// production, covered by `OpenAIUIPredicateTests`-style wiring).
-///
-/// Behavioural tests drive the REAL `feed → scheduleKick → kick` path with a
-/// stubbed `performCall` that records the `LLMCall`, an injected `nowProvider`,
-/// and `llmMinIntervalSeconds = 0` so kicks fire immediately.
-@MainActor
-final class OpenAILiveAISplitTests: XCTestCase {
-
-    // MARK: - Helpers
-
-    private final class TestClock {
-        var now: Date
-        init(_ start: Date) { now = start }
-    }
-
-    /// Records each stubbed LLM call so tests can inspect the `LLMCall` the
-    /// session built (session mode, jsonMode, temperature, transcript, model,
-    /// base URL) without spawning a subprocess or hitting the network.
-    private final class CallLog {
-        var calls: [LiveAISession.LLMCall] = []
-    }
-
-    /// Build a Live AI session backed by an `.openaiCompatible` LLMSettings
-    /// with the given base URL. `apiKeyKeychainKey` is isolated per test so
-    /// setting `openAIAPIKey` never clobbers the real app's Keychain item.
-    private func makeSession(baseURL: String,
-                             clock: TestClock,
-                             log: CallLog,
-                             suite: String) -> LiveAISession {
-        UserDefaults().removePersistentDomain(forName: "\(suite).llm")
-        UserDefaults().removePersistentDomain(forName: "\(suite).live")
-        let llm = LLMSettings(defaults: UserDefaults(suiteName: "\(suite).llm")!,
-                              apiKeyKeychainKey: "\(suite).apiKey")
-        llm.tool = .openaiCompatible
-        llm.openAIBaseURL = baseURL
-        llm.openAIModelName = "test-model"
-        llm.openAIAPIKey = ""   // local endpoints don't require a key
-        let live = LiveAISettings(defaults: UserDefaults(suiteName: "\(suite).live")!)
-        live.enabled = true
-        live.llmMinIntervalSeconds = 0   // fire immediately
-
-        let session = LiveAISession(llmSettings: llm, liveAISettings: live)
-        session.nowProvider = { clock.now }
-        session.performCall = { call in
-            log.calls.append(call)
-            // Minimal valid envelope so the success path runs.
-            return #"{"summary":"ok","items":[]}"#
-        }
-        session.start()   // .openaiCompatible → sessionID nil → stateless
-        return session
-    }
-
-    private func waitUntilIdle(_ session: LiveAISession,
-                               timeout: TimeInterval = 2) async {
-        let deadline = Date().addingTimeInterval(timeout)
-        while session.isThinking && Date() < deadline {
-            await Task.yield()
-            try? await Task.sleep(nanoseconds: 1_000_000) // 1 ms
-        }
-    }
-
-    // MARK: - AC-LIVEAI-01 / AC-LIVEAI-03 — local ⇒ stateless, full transcript
-
-    func test_liveAI_localBaseURL_runsStateless_fullTranscriptEachTick() async {
-        let clock = TestClock(Date())
-        let log = CallLog()
-        let session = makeSession(baseURL: "http://localhost:11434/v1",
-                                  clock: clock, log: log,
-                                  suite: "OpenAILiveAISplit.local")
-
-        session.feed(transcript: "segment one", immediate: true)
-        await waitUntilIdle(session)
-        session.feed(transcript: "segment one segment two", immediate: true)
-        await waitUntilIdle(session)
-
-        // Two ticks fired (one per feed).
-        XCTAssertGreaterThanOrEqual(log.calls.count, 2)
-        // Stateless: the second tick ships the FULL latest transcript, not a
-        // delta — so it must contain both segments. Guard rather than `last!`
-        // — `XCTAssertGreaterThanOrEqual` doesn't halt execution, so a failed
-        // count assertion would otherwise trap on the force-unwrap. (CodeRabbit #5.)
-        guard let second = log.calls.last else {
-            XCTFail("expected at least one tick call, got \(log.calls.count)")
-            return
-        }
-        XCTAssertTrue(second.transcript.contains("segment one"))
-        XCTAssertTrue(second.transcript.contains("segment two"))
-        // LLMSession is always `.none` on the OpenAI HTTP path.
-        XCTAssertEqual(second.session, .none)
-    }
-
-    // MARK: - AC-LIVEAI-02 — remote ⇒ disabled, no run called
-
-    func test_liveAI_remoteBaseURL_isDisabled_noRunCalled() async {
-        let clock = TestClock(Date())
-        let log = CallLog()
-        let session = makeSession(baseURL: "https://api.openai.com/v1",
-                                  clock: clock, log: log,
-                                  suite: "OpenAILiveAISplit.remote")
-
-        session.feed(transcript: "hello world", immediate: true)
-        await waitUntilIdle(session)
-
-        XCTAssertEqual(log.calls.count, 0,
-                       "Remote OpenAI base URL must disable Live AI — no tick fired.")
-    }
-
-    // MARK: - AC-LIVEAI-04 — JSON mode + low temperature for envelope reliability
-
-    func test_liveAI_openAICompatible_requestsJSONModeAndLowTemp() async {
-        let clock = TestClock(Date())
-        let log = CallLog()
-        let session = makeSession(baseURL: "http://localhost:11434/v1",
-                                  clock: clock, log: log,
-                                  suite: "OpenAILiveAISplit.jsonmode")
-
-        session.feed(transcript: "hello world", immediate: true)
-        await waitUntilIdle(session)
-
-        XCTAssertEqual(log.calls.count, 1)
-        // `XCTAssertEqual` doesn't halt, so subscripting `[0]` would trap on a
-        // regression that fires zero ticks. Unwrap first. (CodeRabbit #5.)
-        guard let call = log.calls.first else {
-            XCTFail("expected exactly one tick call, got \(log.calls.count)")
-            return
-        }
-        XCTAssertTrue(call.jsonMode,
-                      "Live AI OpenAI ticks must request JSON mode for reliable envelopes.")
-        XCTAssertEqual(call.temperature, 0.2,
-                       "Live AI OpenAI ticks must use a low temperature (0.2) for stable output.")
-        // The OpenAI config is threaded from llmSettings into the LLMCall.
-        XCTAssertEqual(call.openAIBaseURL, "http://localhost:11434/v1")
-        XCTAssertEqual(call.model, "test-model")
-    }
-
-    // MARK: - AC-LIVEAI-05 — parser tolerates ```json fences from local models
-
-    func test_parseEnvelope_handlesFencedJSONFromLocalModel() {
-        // Local models often wrap JSON in ```json fences. parseEnvelope
-        // extracts the first balanced JSON object regardless of fences.
-        let fenced = """
-        Here is the result:
-        ```json
-        {"summary":"team sync","items":[]}
-        ```
-        """
-        let parsed = LiveAISession.parseEnvelope(from: fenced)
-        XCTAssertEqual(parsed.summary, "team sync")
-        XCTAssertEqual(parsed.items.count, 0)
     }
 }

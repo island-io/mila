@@ -46,7 +46,7 @@ private let suggesterLog = Logger(subsystem: "io.island.whisper.IslandWhisper",
 /// — and the summarizer's staleness machinery (#318) compares its input
 /// against `fullText` to decide whether a result is still current. The call
 /// is made only when there is an unnamed speaker to ask about and the user
-/// has the switch on (`LLMSettings.isSpeakerNameSuggestionReady`).
+/// lets the AI run by itself (`LLMSettings.runsByItself`).
 @MainActor
 final class SpeakerNameSuggester {
 
@@ -172,8 +172,8 @@ final class SpeakerNameSuggester {
             store.mergeSpeakerNameSuggestions([me], recordingID: id)
             suggesterLog.log("\(Self.shortID(id), privacy: .public): suggested the local user for the only voice")
         }
-        guard llmSettings.isSpeakerNameSuggestionReady else {
-            suggesterLog.log("\(Self.shortID(id), privacy: .public): transcript suggestions off or LLM not configured")
+        guard llmSettings.runsByItself else {
+            suggesterLog.log("\(Self.shortID(id), privacy: .public): the AI is not connected or on hold")
             return
         }
         guard !Self.unnamedSpeakers(in: live).isEmpty else { return }
@@ -218,21 +218,20 @@ final class SpeakerNameSuggester {
     private func start(_ id: UUID) {
         // Re-checked at start: the switch may have been turned off, or the
         // row trashed / renamed, while it waited.
-        guard llmSettings.isSpeakerNameSuggestionReady,
+        guard llmSettings.runsByItself,
               let live = liveRecording(id), Self.isEligible(live) else { return }
         let unnamed = Self.unnamedSpeakers(in: live)
         guard !unnamed.isEmpty else { return }
 
         let tool = llmSettings.tool
-        let model = LLMSettings.backgroundModelName(tool: tool,
-                                                    openAIModelName: llmSettings.openAIModelName,
-                                                    liveAIModel: liveAISettings.model)
         let call = Call(
             tool: tool,
-            prompt: Self.prompt(unnamedSpeakers: unnamed),
+            prompt: SummaryPromptContext.prompt(
+                Self.prompt(unnamedSpeakers: unnamed),
+                withContext: SummaryPromptContext.background(aboutMe: llmSettings.aboutMe, file: nil)),
             transcript: Self.labeledTranscript(for: live),
             executablePathOverride: llmSettings.executablePath.isEmpty ? nil : llmSettings.executablePath,
-            model: model.isEmpty ? nil : model,
+            model: llmSettings.model(for: .short, liveAI: liveAISettings),
             extraArgs: llmSettings.extraArgsTokens,
             timeout: llmSettings.cliTimeout,
             openAIBaseURL: llmSettings.openAIBaseURL,
@@ -251,6 +250,7 @@ final class SpeakerNameSuggester {
             } catch {
                 // `logMessage(for:)`, never `localizedDescription`: a CLI's
                 // stderr can echo the prompt, i.e. the transcript (#193).
+                self?.llmSettings.noteFailure(error)
                 suggesterLog.error("failed \(SpeakerNameSuggester.shortID(id), privacy: .public): \(LLMRunnerError.logMessage(for: error), privacy: .public)")
                 return
             }
@@ -765,13 +765,13 @@ final class SpeakerNameSuggester {
     /// both). Nil when there is no readable JSON at all.
     static func wireEntries(in raw: String) -> [WireEntry]? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let range = LiveAISession.findFirstJSONStructure(in: trimmed, opening: "{", closing: "}"),
+        if let range = AIAnswer.findFirstJSONStructure(in: trimmed, opening: "{", closing: "}"),
            let data = String(trimmed[range]).data(using: .utf8),
            let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
            let speakers = envelope.speakers {
             return speakers
         }
-        if let range = LiveAISession.findFirstJSONArray(in: trimmed),
+        if let range = AIAnswer.findFirstJSONArray(in: trimmed),
            let data = String(trimmed[range]).data(using: .utf8),
            let entries = try? JSONDecoder().decode([WireEntry].self, from: data) {
             return entries

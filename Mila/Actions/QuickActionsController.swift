@@ -90,8 +90,8 @@ final class QuickActionsController: ObservableObject {
     /// new app and the user has to re-grant access.
     @Published var microphonePermissionMissing = false
 
-    /// Mila folder the *next* recording is filed into (nil = All Transcriptions).
-    /// Always defaults to All Transcriptions on launch — the choice is
+    /// Mila folder the *next* recording is filed into (nil = no folder).
+    /// Always defaults to no folder on launch — the choice is
     /// per-session only and deliberately NOT persisted across launches, so a
     /// folder picked for one session never silently becomes the default for
     /// the next one. Set from the Home record controls; applied when the
@@ -209,17 +209,18 @@ final class QuickActionsController: ObservableObject {
     let transcription: TranscriptionService
     let languageSettings: RecordingLanguageSettings
     let postRecording: PostRecordingCoordinator
+    weak var toasts: ToastCenter?
+    /// The drawing of the running recording, saved with it at Stop.
+    weak var visuals: VisualsHub?
+    /// Knows which meeting is being recorded.
+    weak var calendar: CalendarEvents?
+    /// Sends the summary where the user asked, once it is ready.
+    weak var afterMeetings: AfterMeetingRunner?
 
-    /// Late-bound by `MilaApp` after construction so the controller can
-    /// decide at stop time whether Live AI was active for the current
-    /// recording. Init-time injection would create a chicken-and-egg
-    /// problem because `LiveAISession` itself depends on `LLMSettings`
-    /// (already constructed before `actions`) but its own state lives
-    /// downstream of the controller. Optionals keep tests + the legacy
-    /// dictation-only setup working without these dependencies.
+    /// Late-bound by `MilaApp` after construction. Optional so tests can leave
+    /// them out.
     var llmSettings: LLMSettings?
     var liveAISettings: LiveAISettings?
-    var liveAISession: LiveAISession?
     /// Set after init by MilaApp. When non-nil and the recording
     /// produced live segments, `stopRecording` saves the live
     /// transcript directly and skips the post-stop whisper +
@@ -258,7 +259,7 @@ final class QuickActionsController: ObservableObject {
     @Published private(set) var recordingRunsLivePipeline = false
 
     /// True while `stopRecording` OWNS THE LIVE SINGLETONS
-    /// (`liveTranscriber` / `liveDiarizer` / `liveAISession`): from just
+    /// (`liveTranscriber` / `liveDiarizer`): from just
     /// before `session.stop()` through the inline live-pipeline drain —
     /// flushing the transcriber tail, draining the diarizer queue,
     /// snapshotting the live state onto the saved Recording, and tearing the
@@ -325,10 +326,10 @@ final class QuickActionsController: ObservableObject {
     /// this is still set never had the live pipeline and is stopped without
     /// touching it.
     ///
-    /// `LiveAIRecordingView` shows a placeholder instead of the live panes
-    /// while this is set: until the hand-over, `liveTranscriber` /
-    /// `liveAISession` still hold the PREVIOUS recording's transcript and
-    /// summary, which the drain is reading — showing them would present the
+    /// `LiveRecordingView` shows a placeholder instead of the live panes
+    /// while this is set: until the hand-over, `liveTranscriber`
+    /// still holds the PREVIOUS recording's transcript, which the drain is
+    /// reading — showing them would present the
     /// last meeting as this one, and the rename / delete-line / notes
     /// affordances on them would edit the recording being saved.
     @Published private(set) var isAwaitingLivePipeline: Bool = false
@@ -343,20 +344,6 @@ final class QuickActionsController: ObservableObject {
     /// here and not on the diarizer, whose `reset()` runs more than once per
     /// recording.
     private var openingHasNoLabels = false
-    /// Set by `prepareLivePipeline(startingLiveAISession:)` — BEFORE capture
-    /// is brought up — when the Live AI session start this recording needs
-    /// has to wait for the drain. Decided there rather than when capture is
-    /// confirmed (`claimLivePipeline`) because a bring-up can take seconds
-    /// (Bluetooth, #291) and the drain can release the pipeline inside that
-    /// window: the release must already know to start the session, or the
-    /// live wiring would feed a session nobody started.
-    private var liveAISessionStartDeferred = false
-    /// The release started this recording's Live AI session while its
-    /// capture was still coming up, so `claimLivePipeline` must not start it
-    /// again — a second `start()` would wipe the summary and the transcript
-    /// the feed loop has already sent. Reset by every `prepareLivePipeline`.
-    private var liveAISessionStartedByRelease = false
-
     /// Late-bound by MilaApp. Called once per finished recording, **with
     /// that recording's id**, from inside the finalize drain: after
     /// `liveDiarizer.awaitPending()` (so `intervals` are final), after the
@@ -447,7 +434,7 @@ final class QuickActionsController: ObservableObject {
     /// transcode (or, for chunk/empty recordings, the batch
     /// transcription enqueue) — runs here so a new recording can start
     /// immediately. None of this tail touches the live singletons
-    /// (`liveTranscriber` / `liveDiarizer` / `liveAISession`); it only
+    /// (`liveTranscriber` / `liveDiarizer`); it only
     /// reads the on-disk WAV + writes back to the store by id, so it's
     /// safe to overlap a fresh live recording. Mirrors
     /// `RecordingSummarizer`'s id-keyed background-task ownership model.
@@ -632,20 +619,21 @@ final class QuickActionsController: ObservableObject {
     /// is closing the WAV (`isStoppingRecording`). A start during the prior
     /// recording's live drain is accepted and gets the live singletons when
     /// the drain releases them, exactly as a real start does (issue #356).
-    ///
-    /// Unlike the real starts it does not start the Live AI session — it
-    /// never has — so the hand-over it requests carries no session start
-    /// either.
     func startFakeRecordingForTesting(outputURL: URL) async {
         if isStoppingRecording {
             quickActionsLog.log("startFakeRecordingForTesting ignored — stop in progress")
             return
         }
         guard activeJob == .none else { return }
-        prepareLivePipeline(startingLiveAISession: false)
+        prepareLivePipeline()
         await session.startFakeForTesting(outputURL: outputURL)
-        claimLivePipeline(startingLiveAISession: false)
+        claimLivePipeline()
         activeJob = .recording(withSystemAudio: false)
+    }
+
+    /// The meeting may have been added or moved a minute ago.
+    private func lookAtCalendar() {
+        Task { [weak calendar] in await calendar?.refreshIfNeeded(recordingStarts: true) }
     }
 
     /// Per-recording live-pipeline setup that has to happen synchronously at
@@ -661,7 +649,7 @@ final class QuickActionsController: ObservableObject {
     ///     in `wireLiveAIPipeline` also covers a stop that beats that async
     ///     observer. When the pipeline does run, the observer's own
     ///     `transcriber.start()` / `diarizer.reset()` repeat this harmlessly.
-    private func prepareLivePipeline(startingLiveAISession: Bool) {
+    private func prepareLivePipeline() {
         // No settings object means no gate to apply: a host that never
         // injected `LiveAISettings` (the unit-test seams) gets the historical
         // behaviour — the live pipeline is whatever got wired, and Stop
@@ -673,7 +661,6 @@ final class QuickActionsController: ObservableObject {
         if recordingRunsLivePipeline != runsLivePipeline {
             recordingRunsLivePipeline = runsLivePipeline
         }
-        liveAISessionStartedByRelease = false
         openingHasNoLabels = false
         // The previous recording's drain is still reading these (issue #356):
         // clearing them now would hand it an empty transcript and pool to save
@@ -683,10 +670,8 @@ final class QuickActionsController: ObservableObject {
         // drain read its own copy before its first await.)
         if isFinalizingRecording {
             livePipelineResetDeferred = true
-            liveAISessionStartDeferred = startingLiveAISession
             return
         }
-        liveAISessionStartDeferred = false
         liveTranscriber?.reset()
         liveDiarizer?.reset()
     }
@@ -697,27 +682,11 @@ final class QuickActionsController: ObservableObject {
     /// start path at the point its capture is confirmed up, BEFORE it
     /// publishes `activeJob = .recording…`, so the recording view never
     /// renders a frame of the previous meeting's live state as this one's.
-    ///
-    /// `startingLiveAISession` is whether this start path starts a fresh Live
-    /// AI session for its recording (the real starts do; the UI-test fake
-    /// start never has). Deferring that start is the important half: the
-    /// drain still reads `liveAISession.summary` / `actionItems` for the
-    /// recording it is saving, and `start()` clears both.
-    private func claimLivePipeline(startingLiveAISession: Bool) {
+    private func claimLivePipeline() {
         if isFinalizingRecording {
-            // The session start (if any) was queued by `prepareLivePipeline`;
-            // the release makes it.
             quickActionsLog.log("record start during the previous recording's live drain — capturing now, live pipeline follows when the drain releases it")
             isAwaitingLivePipeline = true
-            return
         }
-        // The drain released the pipeline while capture was still coming up,
-        // and the release already started this recording's session.
-        if liveAISessionStartedByRelease {
-            liveAISessionStartedByRelease = false
-            return
-        }
-        if startingLiveAISession { liveAISession?.start() }
     }
 
     /// Runs when a drain lets go of the live singletons (the
@@ -737,15 +706,6 @@ final class QuickActionsController: ObservableObject {
             liveTranscriber?.reset()
             liveDiarizer?.reset()
         }
-        // Started whether or not capture has been confirmed yet: a start
-        // whose bring-up is still running when the drain ends is wired as
-        // soon as its `.recording` is observed, and must find its session
-        // fresh — `claimLivePipeline` then knows not to start it twice.
-        if liveAISessionStartDeferred {
-            liveAISessionStartDeferred = false
-            liveAISession?.start()
-            liveAISessionStartedByRelease = !isAwaitingLivePipeline
-        }
         isAwaitingLivePipeline = false
     }
 
@@ -756,7 +716,6 @@ final class QuickActionsController: ObservableObject {
     /// release doesn't start a session for a recording that is over.
     private func abandonLivePipelineClaim() {
         isAwaitingLivePipeline = false
-        liveAISessionStartDeferred = false
     }
 
     /// End-of-drain disposal of the live diarizer. Normally its daemon is
@@ -884,7 +843,7 @@ final class QuickActionsController: ObservableObject {
         if storageCapReached() { return }
         // `.meeting` mixes mic + system audio; `.microphone` is mic only.
         // The pure system-audio case (`.systemAudio`) is now reachable
-        // only via the More page's "App Audio" entry — Home's Record
+        // only via Home's "App audio only" source — its mic-on Record
         // button always captures the mic so the user can talk on top
         // of whatever's playing.
         let source: RecordingSource = withSystemAudio ? .meeting : .microphone
@@ -913,7 +872,7 @@ final class QuickActionsController: ObservableObject {
         if withSystemAudio {
             session.selectApp(nil)
         }
-        prepareLivePipeline(startingLiveAISession: true)
+        prepareLivePipeline()
         do {
             try await session.start(source: source, outputURL: url,
                                     cancellation: startCancellation) {
@@ -927,23 +886,12 @@ final class QuickActionsController: ObservableObject {
             // active recording (#321). A cancel that arrived earlier made
             // `session.start` throw instead, and is handled in the catch.
             if await abandonStartIfRequested(discarding: url) { return }
-            // Guarantee a fresh, isolated Live AI session for THIS recording
-            // (new Claude session UUID + cleared summary/action items) before
-            // any transcript can be fed. This is the single deterministic
-            // reset point — relying on the async `.recording` state observer
-            // (wireLiveAIPipeline) instead risked the transition being
-            // coalesced under load, leaving the previous recording's session
-            // live so its first tick `--resume`d the prior meeting →
-            // cross-recording summary/action-item bleed. See LiveAISession.start().
-            //
-            // `claimLivePipeline` makes that start now, or — when the previous
-            // recording's drain is still reading the session's summary — at
-            // the moment the drain releases it (issue #356).
-            claimLivePipeline(startingLiveAISession: true)
+            claimLivePipeline()
             activeJob = .recording(withSystemAudio: withSystemAudio)
             sleepGuard.preventIdleSleep(reason: "Mila is recording")
             startSilenceWatch(watching: source)
             armRemoteProbe()
+            lookAtCalendar()
         } catch SystemAudioRecorder.CaptureError.permissionDenied {
             if await abandonStartIfRequested(discarding: url) { return }
             screenRecordingPermissionMissing = true
@@ -1016,9 +964,6 @@ final class QuickActionsController: ObservableObject {
         startCancellation = nil
         if case .starting = activeJob {
             activeJob = .none
-            // Nothing came up, so a Live AI session start queued for the
-            // drain's release (`prepareLivePipeline`) is owed to no one.
-            liveAISessionStartDeferred = false
         }
     }
 
@@ -1171,19 +1116,18 @@ final class QuickActionsController: ObservableObject {
         session.selectApp(app)
         let titleBase = app?.applicationName ?? "System Audio"
         let url = store.freshAudioURL(suggestedName: titleBase)
-        prepareLivePipeline(startingLiveAISession: true)
+        prepareLivePipeline()
         do {
             try await session.start(source: source, outputURL: url,
                                     cancellation: startCancellation)
             // Sleep / lock during the bring-up — see `startRecording`.
             if await abandonStartIfRequested(discarding: url) { return }
-            // Fresh, isolated per-recording Live AI session — see the matching
-            // call in startRecording() for the full rationale.
-            claimLivePipeline(startingLiveAISession: true)
+            claimLivePipeline()
             activeJob = .recordingApp(processID: app?.processID, includeMic: includeMic)
             sleepGuard.preventIdleSleep(reason: "Mila is recording")
             startSilenceWatch(watching: source)
             armRemoteProbe()
+            lookAtCalendar()
         } catch SystemAudioRecorder.CaptureError.permissionDenied {
             if await abandonStartIfRequested(discarding: url) { return }
             screenRecordingPermissionMissing = true
@@ -1254,7 +1198,7 @@ final class QuickActionsController: ObservableObject {
             // here via `stopBecauseOfSleep`, which set the reason before
             // calling. This call is dropped, so the reason must go with it —
             // left set, the NEXT recording's ordinary Stop would consume it,
-            // suppress its rename sheet and raise a false "stopped because
+            // suppress its save dialog and raise a false "stopped because
             // your Mac went to sleep" alert. (The stop in progress read its
             // own reason before its first suspension.)
             pendingSleepStopReason = nil
@@ -1322,7 +1266,7 @@ final class QuickActionsController: ObservableObject {
         remoteProbeTask = nil
         // Release the sleep assertion as soon as the engine is shutting
         // down — keeping it past `stop()` would block idle sleep while
-        // the user is just looking at the rename sheet.
+        // the user is just looking at the save dialog.
         sleepGuard.allowIdleSleep()
         // Set `isFinalizingRecording = true` BEFORE `session.stop()` so
         // wireLiveAIPipeline's `.idle` handler (which fires during
@@ -1345,11 +1289,17 @@ final class QuickActionsController: ObservableObject {
         // the PREVIOUS recording's drain's, and setting or clearing it here
         // would release the singletons under that drain.
         if ownsLivePipeline { isFinalizingRecording = true }
-        guard let outputURL = await session.stop() else {
+        let outputURL = await session.stop()
+        // Before the drain: what was said to Mila must be known by then. A
+        // recording that never had the live transcript has no drawing, and the
+        // one there is belongs to the recording before it.
+        let drawing = ownsLivePipeline ? visuals?.endLive() : nil
+        guard let outputURL else {
             // Same one-shot rule as the successful path: a failed stop
             // must not leave title/folder selected for the next recording.
             nextRecordingTitle = ""
             nextRecordingFolder = nil
+            liveAISettings?.meetingContext = ""
             guard ownsLivePipeline else {
                 // Nothing of the live pipeline is ours to tear down.
                 activeJob = .none
@@ -1363,14 +1313,6 @@ final class QuickActionsController: ObservableObject {
             // recording. Cursor (PRRT_kwDOSY2m-s6GOIj-) flagged it.
             liveTranscriber?.stop()
             liveDiarizer?.stop()
-            // Nothing was captured, so there's no snapshot to protect —
-            // shut the Live AI session down with the rest of the pipeline.
-            // See the normal path for why this matters.
-            liveAISession?.cancel()
-            // Same reason as the normal-path clear below: the meeting is
-            // over either way, so its notes must not carry into the next
-            // recording.
-            liveAISettings?.meetingContext = ""
             liveSidecarWriter?.finish(recordingID: nil)
             isFinalizingRecording = false
             activeJob = .none
@@ -1399,30 +1341,19 @@ final class QuickActionsController: ObservableObject {
         let capturedDuration = decodedDuration ?? 0
         let duration = decodedDuration
             ?? (problem == nil && !audioIsMissing ? durationBeforeStop : session.lastSavedSeconds)
-        let (title, source, appName, appBundleID): (String, RecordingSource, String?, String?) = {
+        let title = Self.defaultTitle(startedAt: Date().addingTimeInterval(-duration))
+        let (source, appName, appBundleID): (RecordingSource, String?, String?) = {
             switch captured {
-            case .recordingMic:
-                return (defaultTitle(prefix: "Voice Memo"), .microphone, nil, nil)
             case .recording(let withSystemAudio):
-                // Unified Record: mic only when checkbox is off, or
-                // mic + system mix when on. The title stays generic —
-                // every recording is just "a recording" in the new UI.
-                let prefix = "Recording"
-                return (defaultTitle(prefix: prefix),
-                        withSystemAudio ? .meeting : .microphone,
-                        nil, nil)
+                return (withSystemAudio ? .meeting : .microphone, nil, nil)
             case .recordingApp(let pid, let includeMic):
-                let capturedApp = availableApps.first(where: { $0.processID == pid })
-                let app = capturedApp?.applicationName
-                let prefix = app ?? "System Audio"
+                let app = availableApps.first(where: { $0.processID == pid })
                 // Persist the bundle ID too: it's the authoritative,
                 // non-localized key `Recording.detectedMeetingApp` prefers
                 // over the display name when picking a meeting-app badge.
-                return (defaultTitle(prefix: prefix),
-                        includeMic ? .meeting : .systemAudio,
-                        app, capturedApp?.bundleIdentifier)
+                return (includeMic ? .meeting : .systemAudio, app?.applicationName, app?.bundleIdentifier)
             default:
-                return (defaultTitle(prefix: "Recording"), .microphone, nil, nil)
+                return (.microphone, nil, nil)
             }
         }()
 
@@ -1431,16 +1362,19 @@ final class QuickActionsController: ObservableObject {
         // below once the recording is built so it doesn't carry over.
         let finalTitle = Self.resolvedRecordingTitle(userProvided: nextRecordingTitle,
                                                      defaultTitle: title)
-        // Read before the clear below: the rename sheet needs to know the
-        // title came from the user, so its background auto-title job doesn't
-        // hand the name straight to the LLM and overwrite it.
+        // Read before the clear below: the save dialog needs to know the
+        // title came from the user, so the AI doesn't replace it.
         let titleWasUserProvided = !nextRecordingTitle
             .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         // Same one-shot rule as the title: capture, apply, then clear so
         // the next recording in this launch does not inherit the folder.
         let chosenFolder = nextRecordingFolder
+        // Taken now and not when the drain below is over: by then the user may
+        // be typing notes for the next meeting.
+        let meetingNotes = liveAISettings?.meetingContext ?? ""
         nextRecordingTitle = ""
         nextRecordingFolder = nil
+        liveAISettings?.meetingContext = ""
 
         // Say why the audio is missing or short. `lastError` is one string, so
         // `stopMessage` picks the most specific explanation.
@@ -1465,7 +1399,7 @@ final class QuickActionsController: ObservableObject {
 
         // ---- IMMEDIATE: build a tentative Recording from whatever
         // live state is available RIGHT NOW (no awaits), add it to
-        // the store, and present the rename sheet. Previously we
+        // the store, and present the save dialog. Previously we
         // awaited transcribeNow + diarizer drain + LLM final tick
         // BEFORE presenting — that pushed the dialog appearance
         // anywhere from a few seconds to 30+ seconds after the user
@@ -1474,9 +1408,6 @@ final class QuickActionsController: ObservableObject {
         // background drain below updates the Recording (and thus
         // the sheet, which observes the store) as more data lands.
         let initialTranscriptSegments = liveTranscriptIsThisRecordings ? (liveTranscriber?.transcriptSegments ?? []) : []
-        let initialSummary = (runsLivePipeline ? (liveAISession?.summary ?? "") : "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let initialItems = runsLivePipeline ? (liveAISession?.actionItems ?? []) : []
         // Use `.running` so the sheet shows the "transcribing in
         // progress" status icon while the background drain finishes
         // up. The flip to `.completed` (or `.pending` → `.enqueue`
@@ -1511,15 +1442,18 @@ final class QuickActionsController: ObservableObject {
             folder: chosenFolder,
             appName: appName,
             appBundleID: appBundleID,
-            summary: initialSummary.isEmpty ? nil : initialSummary,
-            actionItems: initialItems.isEmpty ? nil : initialItems
+            pendingOrganizing: pendingOrganizing(defaultTitle: title, nameIsTheUsers: titleWasUserProvided,
+                                                 folder: chosenFolder),
+            visuals: drawing
         )
+        summarizer?.setMeetingNotes(meetingNotes, for: recording.id)
         // From here, not from the end of the drain: the user can delete the
         // recording or change the storage folder while the drain runs.
         if driveWasGone { waitingForAudio.insert(recording.id) }
         if ownsLivePipeline { drainingID = recording.id }
         defer { if drainingID == recording.id { drainingID = nil } }
         store.add(recording)
+        afterMeetings?.prepare(recording.id)
         // The live sidecar is deliberately NOT closed here. `finish()`
         // publishes `completed` + `final_recording_id`, and that pair is a
         // promise to an external poller that the id it just got resolves to
@@ -1581,12 +1515,11 @@ final class QuickActionsController: ObservableObject {
         }
         if sleepReason == nil {
             if storageSettings?.skipsNamingSheet == true {
-                postRecording.autoSuggestOnly(recording, titleWasUserProvided: titleWasUserProvided)
                 transcription.beginPreparingTranscript(recording.id)
                 savedRecordingToOpen = recording.id
             } else {
-                postRecording.present(recording, titleWasUserProvided: titleWasUserProvided,
-                                      userIsActing: !automatic)
+                postRecording.present(recording, typedName: titleWasUserProvided ? finalTitle : "",
+                                      defaultTitle: title, userIsActing: !automatic)
             }
         }
 
@@ -1610,7 +1543,7 @@ final class QuickActionsController: ObservableObject {
         // This drain — and ONLY this drain — runs INLINE (not in a
         // background Task), and `isFinalizingRecording` stays `true` for
         // exactly this window. Everything here reads or mutates the live
-        // singletons (`liveTranscriber` / `liveDiarizer` / `liveAISession`),
+        // singletons (`liveTranscriber` / `liveDiarizer`),
         // which must NOT be touched by a background task, for two reasons:
         //
         //   1. Bugbot Finding #1: those singletons get reset on the NEXT
@@ -1673,19 +1606,6 @@ final class QuickActionsController: ObservableObject {
                 liveTranscriber?.applySpeakerLabels(diar.intervals)
             }
         }
-        // The final Live-AI summary tick is deliberately NOT awaited here.
-        // It used to run inline (feed the post-drain transcript, then
-        // `awaitFinalTick()` the resulting `claude` call), which held the
-        // Record button on "Finalizing…" for the whole summary subprocess —
-        // several seconds on a real conversation — even though the transcript
-        // was already complete and on screen. We now snapshot whatever the
-        // rolling live summary / action items are RIGHT NOW (for instant
-        // display in the post-record sheet), free the button below the
-        // instant the transcript is saved, and let `finalizeTail` regenerate
-        // the summary from the full transcript in the background. The saved
-        // summary upgrades in place a few seconds later, queue-style.
-        // See island-io/mila#86.
-
         // Snapshot final state. Safe to read now because `.idle`
         // handler is skipping its `transcriber.stop()` /
         // `diarizer.stop()` while `isFinalizingRecording` is true.
@@ -1703,15 +1623,12 @@ final class QuickActionsController: ObservableObject {
         // Same snapshot rule: audio the live transcript is still missing after
         // the span pass in the drain above (#355). Saved on the row below.
         let untranscribedSpans = liveTranscriptIsThisRecordings ? (liveTranscriber?.untranscribedSpans ?? []) : []
-        let finalSummary = (runsLivePipeline ? (liveAISession?.summary ?? "") : "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalItems = runsLivePipeline ? (liveAISession?.actionItems ?? []) : []
         // Whether the live pipeline ran in VAD mode (utterance-bounded
         // + speaker-diarized). Chunk mode produces segments too but
         // they lack speakers, so the batch pass still needs to run.
         // VAD runs independently of Live AI being on (the diarizer
-        // sits at the recording-session level, not the LiveAISession
-        // level), so the gate is `useVAD` only — not && enabled.
+        // sits at the recording-session level), so the gate is `useVAD`
+        // only — not && enabled.
         // Cursor (PRRT_kwDOSY2m-s6GOIj4) caught this: gating on
         // `enabled` made VAD-with-LiveAI-off recordings unnecessarily
         // re-batch-transcribed.
@@ -1733,7 +1650,7 @@ final class QuickActionsController: ObservableObject {
         // Two questions, two gates:
         //
         //   1. `hasLiveSegments`: do we have something to SHOW the user
-        //      in the rename sheet right now? Both VAD and chunk-mode
+        //      in the save dialog right now? Both VAD and chunk-mode
         //      produce segments worth displaying immediately — wiping
         //      them on save (the old `&& vadActive` gate) made the
         //      sheet briefly show text and then go blank.
@@ -1783,25 +1700,17 @@ final class QuickActionsController: ObservableObject {
 
         guard var updated = store.recordings.first(where: { $0.id == recording.id }) else {
             // Recording was removed from the store between `add` and
-            // here (e.g. user hit Cancel on the rename sheet). Nothing
+            // here (e.g. user hit Cancel on the save dialog). Nothing
             // more to update, but we still need to clean up the live
             // pipelines below before returning.
             liveTranscriber?.stop()
             retireLiveDiarizerAfterDrain()
-            // The row this snapshot belonged to is gone, so there is
-            // nothing left to read `summary` / `actionItems` for.
-            liveAISession?.cancel()
             // Close the sidecar with NO handoff id: the recording the
             // poller would have been sent to no longer exists, so naming
             // it would hand out an id `get_transcript` can only 404 on.
             // `completed` + no id is the documented "check
             // list_recordings for the newest entry" case.
             liveSidecarWriter?.finish(recordingID: nil)
-            // Third exit from a finished recording, and it needs the same
-            // clear as the other two — otherwise cancelling the rename
-            // sheet is enough to carry this meeting's notes into the next
-            // recording. (CodeRabbit on #111.)
-            liveAISettings?.meetingContext = ""
             isFinalizingRecording = false
             // The delete couldn't reach audio on a drive that was away: wait
             // for the drive and remove it then.
@@ -1829,29 +1738,6 @@ final class QuickActionsController: ObservableObject {
         // for chunk mode while the batch diarization pass is still
         // pending. Batch will overwrite segments + fullText when done.
         updated.fullText = hasLiveSegments ? finalFullText : ""
-        updated.summary = finalSummary.isEmpty ? nil : finalSummary
-        updated.actionItems = finalItems.isEmpty ? nil : finalItems
-        if userEmptiedLiveTranscript {
-            // Emptying the live transcript is a DISCARD of the transcript, so
-            // the artifacts DERIVED from it go with it. Both were produced by
-            // the Live AI loop from text that no longer exists, and nothing
-            // downstream would replace them: `RecordingSummarizer.regenerate`
-            // bails on an empty `fullText` (and only ever writes `summary`,
-            // never `actionItems`), and an authoritative row owes no batch
-            // pass, so there is no completion hook either. Keeping them would
-            // leave the transcript reading clean while the deleted words sit
-            // in the `summary` field of `recordings.json` and in everything
-            // that reads the row — MCP `get_transcript` included, which serves
-            // summary + action items by default. (Cursor Bugbot on #229.)
-            //
-            // Scoped to a FULL emptying on purpose. A partial delete leaves a
-            // non-empty transcript, and dropping a meeting's whole summary
-            // because one line was removed would be its own data loss; that
-            // case is discussed on the PR (the summary is regenerated from the
-            // clean text, but `actionItems` are not).
-            updated.summary = nil
-            updated.actionItems = nil
-        }
         updated.status = liveTranscriptIsAuthoritative ? .completed : .pending
         // `update` reports whether the `.txt` sidecar AND recordings.json
         // actually landed on disk. Both used to fail silently, so the handoff
@@ -1920,7 +1806,7 @@ final class QuickActionsController: ObservableObject {
         // ---- END OF THE LIVE-PIPELINE-OWNING PHASE.
         //
         // Everything above read or mutated the live singletons
-        // (`liveTranscriber` / `liveDiarizer` / `liveAISession`). We've now
+        // (`liveTranscriber` / `liveDiarizer`). We've now
         // snapshotted their final state onto `updated` and written it to
         // the store, so it's safe to tear them down — and once they're
         // torn down, a NEW recording can grab them via `start()`.
@@ -1928,37 +1814,6 @@ final class QuickActionsController: ObservableObject {
         // Cleanup: `.idle` handler skipped these because the flag was set.
         liveTranscriber?.stop()
         retireLiveDiarizerAfterDrain()
-        // Shut the Live AI session down too — deliberately AFTER the
-        // snapshot above, because `cancel()` clears `summary` /
-        // `actionItems` and those are what we just saved.
-        //
-        // Left running, the session outlives the recording: a
-        // `pendingKickTask` sleeping out the min-interval floor wakes up
-        // after the meeting is over and spawns a full `claude --resume`
-        // subprocess whose result lands on a Recording that was already
-        // written — observed 2026-07-26: stop at 13:33:58, a tick at
-        // 13:34:49. `finalizeTail` regenerates the summary from the complete
-        // transcript anyway, so that call was never anything but waste.
-        //
-        // (There used to be a second reason: the session's per-recording
-        // stable sandbox, and the `~/.claude/projects/` directory it minted,
-        // were only removed by `cancel()`. Issue #181 replaced both with the
-        // one shared CWD `LLMRunner.sandboxDirectory()` owns, so there is
-        // nothing per-recording left to leak.)
-        //
-        // Not done in `wireLiveAIPipeline`'s `.idle` handler: that fires
-        // during `session.stop()` above, i.e. BEFORE the snapshot, and it
-        // deliberately leaves the session alone for exactly that reason.
-        // This is the one place that knows the snapshot is already safe.
-        liveAISession?.cancel()
-        // Per-meeting background notes die with the meeting. Cleared HERE
-        // (not in `LiveAISession.start()`) because a recording can begin
-        // before the user has pasted anything — clearing at start would
-        // wipe notes prepared for the meeting about to happen. Leaving
-        // them set is what produced blended "previous call + this call"
-        // summaries when the agenda lived in the persistent `prompt`
-        // instead: see LiveAISettings.meetingContext.
-        liveAISettings?.meetingContext = ""
         // Release the live singletons NOW. The heavy tail below (offline
         // re-diarize subprocess / summarizer LLM call / m4a transcode, or
         // the batch-transcription enqueue) touches only the on-disk WAV,
@@ -2088,12 +1943,12 @@ final class QuickActionsController: ObservableObject {
         // A mic-only recording with no frames produces an empty WAV. Meeting
         // captures can still succeed on the system-audio leg.
         if source == .microphone, micFrames == 0 {
-            return "Microphone captured no audio. Check System Settings ▸ Privacy & Security ▸ Microphone, and that the input selected in Settings ▸ Audio Input isn't muted, disconnected, or in use by another app."
+            return "Microphone captured no audio. Check System Settings ▸ Privacy & Security ▸ Microphone, and that the input selected in Settings ▸ Recording isn't muted, disconnected, or in use by another app."
         }
         // Capture that died part way through would otherwise be silent: the
         // transcript just stops early.
         if capturedAudioFellShort(source: source, wallClock: wallClock, captured: captured) {
-            return "Only \(formatDuration(captured)) of audio was captured for a \(formatDuration(wallClock)) recording — capture stopped early. This usually means the input device changed or went away mid-recording (headphones unplugged, a USB mic removed, or another app taking over the device). Pinning a specific input in Settings ▸ Audio Input makes it less likely."
+            return "Only \(formatDuration(captured)) of audio was captured for a \(formatDuration(wallClock)) recording — capture stopped early. This usually means the input device changed or went away mid-recording (headphones unplugged, a USB mic removed, or another app taking over the device). Pinning a specific input in Settings ▸ Recording makes it less likely."
         }
         return nil
     }
@@ -2114,7 +1969,7 @@ final class QuickActionsController: ObservableObject {
 
     /// Whether `finalizeTail` is going to re-key this recording's speaker
     /// labels — and therefore whether anything that feeds the transcript to
-    /// an LLM ("Send to Claude", the background auto-title job) must wait
+    /// an LLM (the summary, the name) must wait
     /// before it can trust them. Issue #211.
     ///
     /// All three conditions matter:
@@ -2161,7 +2016,7 @@ final class QuickActionsController: ObservableObject {
     ///
     /// Safe to overlap a fresh live recording because it reads only the
     /// on-disk WAV and writes back to the store by recording id — it does
-    /// NOT touch `liveTranscriber` / `liveDiarizer` / `liveAISession`,
+    /// NOT touch `liveTranscriber` / `liveDiarizer`,
     /// which the new recording owns. Whisper contention is a non-issue:
     /// the engine actor in `TranscriptionService` serializes every call
     /// (live + batch) internally, and the offline diarizer / summarizer
@@ -2190,7 +2045,7 @@ final class QuickActionsController: ObservableObject {
         // inside the task below. `stopRecording` runs from the
         // `store.update(updated)` that flips the row to `.completed` all the
         // way to this call without a single suspension point, so no other
-        // main-actor work (a "Send to Claude" among it) can observe the row
+        // main-actor work (a summary starting among it) can observe the row
         // as finished while the marker is still missing. Deciding inside the
         // task would reopen exactly the gap issue #211 describes: the row
         // already terminal, the pass not yet started, nothing to wait on.
@@ -2289,8 +2144,7 @@ final class QuickActionsController: ObservableObject {
                 TranscriptExporter.writeSRT(for: updated, in: self.store.recordingsDirectory)
                 // Speakers are settled and the `.srt` that carries them is on
                 // disk, so release anything parked on this recording's labels
-                // — a background "Send to Claude", the auto-title job — now,
-                // rather than making it also sit out the summarizer LLM call
+                // now, rather than making it also sit out the summarizer LLM call
                 // and the m4a transcode below, neither of which touches the
                 // transcript's speakers. (Issue #211.)
                 self.transcription.endSpeakerFinalization(id)
@@ -2316,14 +2170,8 @@ final class QuickActionsController: ObservableObject {
                 } else {
                     self.speakerNameSuggester?.suggest(recordingID: updated.id)
                 }
-                if self.liveAISettings?.enabled == true,
-                   self.llmSettings?.isConfigured == true {
-                    if obsidianOn { self.obsidianExporter?.markPending(updated.id) }
-                    self.summarizer?.regenerate(updated)
-                } else {
-                    if obsidianOn { self.obsidianExporter?.markPending(updated.id) }
-                    self.summarizer?.summarizeIfNeeded(updated)
-                }
+                if obsidianOn { self.obsidianExporter?.markPending(updated.id) }
+                self.summarizer?.summarizeIfNeeded(updated)
                 // Shrink storage: the live transcript is authoritative and the
                 // rediarize above is done reading the WAV, so transcode it to
                 // m4a in the background. (The batch path does this via its own
@@ -2399,7 +2247,7 @@ final class QuickActionsController: ObservableObject {
     /// written, or nil if the recording left the store mid-pass.
     ///
     /// The row is re-fetched rather than taken from `finalizeTail`'s local
-    /// copy: the user may have renamed the recording (rename sheet), or named
+    /// copy: the user may have renamed the recording (save dialog), or named
     /// a speaker in the detail view, while the pass was running, so only the
     /// segments and the speaker names are written.
     ///
@@ -2569,7 +2417,7 @@ final class QuickActionsController: ObservableObject {
         }
         guard panel.runModal() == .OK, let url = panel.urls.first else { return }
         await transcribeFile(url)
-        postRecording.postStatus("Transcribing \(url.lastPathComponent) — Export Subtitles will be available when it finishes.")
+        toasts?.show("Transcribing \(url.lastPathComponent). You can export subtitles when it's done.", icon: .wave)
     }
 
     func transcribeFile(_ url: URL) async {
@@ -2577,7 +2425,7 @@ final class QuickActionsController: ObservableObject {
         // into the library, same as a recording.
         if storageCapReached() { return }
         // An import is legitimately concurrent with a recording (⌘O during a
-        // meeting, a drop onto the More page), and `activeJob` is what backs
+        // meeting), and `activeJob` is what backs
         // `isRecording`. Claim it only when nothing else owns it, and hand
         // back only what was claimed. Assigning unconditionally — as this did
         // until #294 — let an import stamp `.importingFile` over a live
@@ -2739,11 +2587,18 @@ final class QuickActionsController: ObservableObject {
         return trimmed.isEmpty ? defaultTitle : trimmed
     }
 
-    private func defaultTitle(prefix: String) -> String {
-        let f = DateFormatter()
-        f.dateStyle = .medium
-        f.timeStyle = .short
-        return "\(prefix) · \(f.string(from: Date()))"
+    /// "Recording at 14:05", from when it started.
+    static func defaultTitle(startedAt start: Date) -> String {
+        "Recording at \(start.formatted(date: .omitted, time: .shortened))"
+    }
+
+    /// What the AI still has to do for a recording being saved now, or nil
+    /// when no AI is connected. It is written into the first save, so it
+    /// survives a crash right after Stop.
+    private func pendingOrganizing(defaultTitle: String, nameIsTheUsers: Bool,
+                                   folder: String?) -> PendingOrganizing? {
+        guard let llmSettings, llmSettings.isConfigured, !llmSettings.needsAutomaticAINotice else { return nil }
+        return PendingOrganizing(defaultTitle: defaultTitle, wantsName: !nameIsTheUsers, wantsFolder: folder == nil)
     }
 
     /// Length of the audio actually on disk, or `nil` if the file can't be

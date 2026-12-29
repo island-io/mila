@@ -96,6 +96,16 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 - `confirmNames` skips notes left by an earlier session: the naming that replaces one may still be extracting the voice, and forgetting the note first counts it twice.
 - The hooks between the two stores are in `VoiceProfileNaming.connect`, not in `MilaApp.init`, so `SpeakerNamingCrashSafetyTests` runs the real wiring. It crashes at each step by copying the folder and opening new stores on the copy. The notes are never part of a `.milashare`.
 
+### Calendar, Slack and Gmail through the user's AI program (`Mila/Assistant/`)
+
+- Mila holds no Google or Slack sign-in. `ToolConnections` stores only which server to use and who the user is there; the user's own `claude` does the calls.
+- **Every `LLMRunner.run` gets no tools unless the caller passes `access:`** (`ToolAccess.none` is the default). Names, summaries, folders and drawings read the transcript, which is untrusted, so never give them tools. Only a user's own quick action uses `.full`.
+- **A tool call goes through `ToolGate`.** It allows only the listed tools of the listed servers. For a send, Mila writes the whole input itself (recipient and text), the gate puts it in place of whatever the AI wrote, and lets one call through, ever. Recipients come from settings or the calendar event, never from the transcript or an answer. `permissions.ask ["mcp__*"]` keeps it closed when hooks are switched off; keep it in both the gate and the server list.
+- `AfterMeetingRunner` decides what happened from the gate's files, not from what the AI says. A call that started but was not confirmed becomes `maybe` and is never repeated unless the user asks. `sending` is saved with `persistNow` before anything leaves the Mac.
+- `Recording.afterMeeting` is written only by `RecordingStore.setAfterMeeting`; `update` keeps the live value, so a stale copy can't undo a send. Replacing a recording from a `.milashare` keeps what was done and drops what was waiting; a split leaves it all on the first part. It is not in `StoredRecording` or a `.milashare` (allowlisted in both tests).
+- Connecting an AI edits nothing that is in use until the new one answered (`AIConnector.connect`, `ModelEndpoint` as the draft). Changing `LLMSettings.tool` clears the program path, extra options and model, which belong to the old program.
+- "Something else" may use only tools the user ticked, and `CustomTools` never offers ones that write to people.
+
 ### Tests
 
 - `TranscriptionService` now requires a `diarizationSettings:` parameter. In tests, always pass `DiarizationSettings(defaults: .init(suiteName: "TestClassName.diarization")!)` to isolate from user defaults.

@@ -128,12 +128,14 @@ final class MeetingPromptCard: ObservableObject {
     }
 
     static func menuTitle(of language: RecordingLanguage) -> String {
-        "\(language.flagEmoji) \(language.displayName)"
+        "\(language.displayName)"
     }
     /// Left open, it would set the language of a prompt that is gone. Any other
     /// menu of Mila's stays open.
     func closeLanguageMenu() {
-        guard let openMenu, openMenu.items.map(\.title) == RecordingLanguage.allCases.map(Self.menuTitle) else { return }
+        // SwiftUI puts a separator before and after a picker.
+        guard let openMenu, openMenu.items.filter({ !$0.isSeparatorItem }).map(\.title)
+                == RecordingLanguage.allCases.map(Self.menuTitle) else { return }
         openMenu.cancelTracking()
     }
 
@@ -750,41 +752,25 @@ struct MeetingPromptView: View {
     let onDismiss: () -> Void
     let onSilenceApp: () -> Void
 
-    @State private var expanded = false
-
     private var app: MeetingDetector.App { card.prompt.app }
     private var kind: MeetingPrompt.Kind { card.prompt.kind }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Progress bar lives at the TOP of the card now: it reads
-            // as "time is running out from here downward" — and crucially
-            // it sits INSIDE the rounded corners (the whole VStack gets
-            // clipped to the card shape below) so the bar never extends
-            // past the card edge.
+            // Inside the card's rounded corners, which clip it.
             progressBar
             content
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 10)
-            if expanded {
-                Divider().opacity(0.4)
-                expandedActions
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-            }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 16)
         }
-        .background(cardBackground)
-        // Clip everything (including the progress bar) to the card's
-        // shape so the bar doesn't bleed past the corners.
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-        )
+        .background(Theme.background)
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous)
+            .strokeBorder(Theme.line))
         .shadow(color: .black.opacity(0.18), radius: 14, y: 4)
-        // Both buttons and the language menu fit on one line in the start prompt.
-        .frame(width: card.offersLanguage ? 400 : 360)
+        // The buttons and the language menu fit on one line in the start prompt.
+        .frame(width: card.offersLanguage ? 420 : 360)
         .onHover { card.hovering = $0 }
         .onContinuousHover { _ in card.touched() }
         // No identifier here: it would replace those of the controls inside.
@@ -833,108 +819,77 @@ struct MeetingPromptView: View {
         }
     }
 
-    /// Brighter card fill — `regularMaterial` skews dark on macOS in
-    /// dark mode and against bright backgrounds reads as "faded notice
-    /// you can ignore." Layering a near-opaque window background tint
-    /// on top of `thickMaterial` keeps the vibrant feel while making
-    /// the card itself clearly foreground.
-    private var cardBackground: some View {
-        ZStack {
-            Rectangle().fill(.thickMaterial)
-            Rectangle().fill(Color(NSColor.windowBackgroundColor).opacity(0.55))
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(titleText)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                    Text(subtitleText)
+                        .font(Theme.small.monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                // Its one item turns the app off, which a profile can forbid.
+                if card.canChangeMode { moreMenu }
+            }
+            if card.offersRecordNextTime {
+                Toggle("Record next time by default", isOn: $card.recordNextTime)
+                    .toggleStyle(.checkbox)
+                    .font(Theme.small)
+                    .tint(Theme.fill)
+                    .help(recordNextTimeHelp)
+                    .accessibilityIdentifier("\(identifierPrefix).recordNextTime")
+                    .padding(.top, 6)
+            }
+            HStack(spacing: 8) {
+                Button(primaryButtonText, action: onPrimary)
+                    .buttonStyle(.milaPrimary)
+                    .accessibilityIdentifier("\(identifierPrefix).primary")
+                Button(dismissButtonText, action: onDismiss)
+                    .buttonStyle(.milaPlain)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("\(identifierPrefix).dismiss")
+                if card.offersLanguage {
+                    Spacer(minLength: 0)
+                    languagePicker
+                }
+            }
+            .padding(.top, 10)
         }
     }
 
-    private var content: some View {
-        HStack(alignment: .top, spacing: 12) {
-            // App icon — uses Mila's app icon to anchor brand identity.
-            // The Mila wordmark + meeting-detection feature is what this
-            // prompt represents; showing Zoom's icon could be mistaken
-            // for a Zoom notification.
-            Image(nsImage: NSApp.applicationIconImage ?? NSImage())
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(width: 36, height: 36)
-                .cornerRadius(8)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(titleText)
-                        .font(.callout.weight(.semibold))
-                    Spacer()
-                    // Its one item turns the app off, which a profile can forbid.
-                    if card.canChangeMode {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                expanded.toggle()
-                            }
-                        } label: {
-                            Image(systemName: "chevron.down")
-                                .font(.caption.weight(.semibold))
-                                .rotationEffect(.degrees(expanded ? 180 : 0))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 22, height: 22)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("More options")
-                        .accessibilityLabel("More options")
-                        .accessibilityIdentifier("\(identifierPrefix).chevron")
-                    }
-                }
-
-                Text(subtitleText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if card.offersRecordNextTime {
-                    Toggle("Record next time by default", isOn: $card.recordNextTime)
-                        .toggleStyle(.checkbox)
-                        .controlSize(.small)
-                        .help(recordNextTimeHelp)
-                        .accessibilityIdentifier("\(identifierPrefix).recordNextTime")
-                        .padding(.top, 2)
-                }
-
-                HStack(spacing: 8) {
-                    Button(action: onPrimary) {
-                        Text(primaryButtonText)
-                            .font(.callout.weight(.medium))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .accessibilityIdentifier("\(identifierPrefix).primary")
-
-                    Button(action: onDismiss) {
-                        Text(dismissButtonText)
-                            .font(.callout)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .keyboardShortcut(.cancelAction)
-                    .accessibilityIdentifier("\(identifierPrefix).dismiss")
-
-                    if card.offersLanguage {
-                        Spacer(minLength: 0)
-                        languagePicker
-                    }
-                }
-                .padding(.top, 4)
-            }
+    private var moreMenu: some View {
+        Menu {
+            Button("Don't show this for \(app.displayName)", action: onSilenceApp)
+                .accessibilityIdentifier("\(identifierPrefix).silence")
+            Text("You can turn it back on in Settings → Recording")
+        } label: {
+            MilaIcon.more.menuLabel(size: 16)
         }
+        .menuStyle(.button)
+        .buttonStyle(.milaIcon)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .padding(.top, -6)
+        .padding(.trailing, -8)
+        .help("More options")
+        .accessibilityLabel("More options")
+        .accessibilityIdentifier("\(identifierPrefix).chevron")
     }
 
     private var languagePicker: some View {
-        Picker("Recording language", selection: $card.language) {
-            ForEach(RecordingLanguage.allCases) { language in
-                Text(MeetingPromptCard.menuTitle(of: language)).tag(language)
+        SettingsMenu(label: "Recording language", value: MeetingPromptCard.menuTitle(of: card.language)) {
+            Picker("Recording language", selection: $card.language) {
+                ForEach(RecordingLanguage.allCases) { language in
+                    Text(MeetingPromptCard.menuTitle(of: language)).tag(language)
+                }
             }
+            .pickerStyle(.inline)
+            .labelsHidden()
         }
-        .pickerStyle(.menu)
-        .labelsHidden()
-        .controlSize(.small)
-        .fixedSize()
         .disabled(card.languageIsManaged)
         .help(card.languageIsManaged
               ? "Language of this recording — \(ManagedSettings.note.lowercased())"
@@ -947,36 +902,16 @@ struct MeetingPromptView: View {
         var text = "Mila will start recording your next \(app.displayName) meeting by itself, "
             + "after a \(Int(MeetingPromptCard.countdownSeconds))-second countdown you can cancel."
         if let more = app.alsoCovers { text += " This includes \(more)." }
-        return text + " To change it back, go to Settings → Meetings."
-    }
-
-    private var expandedActions: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button(action: onSilenceApp) {
-                HStack(spacing: 6) {
-                    Image(systemName: "bell.slash")
-                        .font(.caption)
-                    Text("Don't show this for \(app.displayName)")
-                        .font(.callout)
-                }
-                .foregroundStyle(.primary)
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("\(identifierPrefix).silence")
-
-            Text("You can re-enable this in Settings → Meetings.")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-        }
+        return text + " To change it back, go to Settings → Recording."
     }
 
     private var progressBar: some View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
                 Rectangle()
-                    .fill(Color.primary.opacity(0.08))
+                    .fill(Theme.hover)
                 Rectangle()
-                    .fill(card.isPaused ? Color.secondary : Color.accentColor)
+                    .fill(card.isPaused ? Theme.muted : Theme.accent)
                     .frame(width: geo.size.width * CGFloat(progressFraction))
                     .animation(.linear(duration: 1.0 / 30.0), value: progressFraction)
             }

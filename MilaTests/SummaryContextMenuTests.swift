@@ -24,7 +24,6 @@ final class SummaryContextMenuTests: XCTestCase {
     func test_right_click_on_the_summary_text_opens_the_summary_menu() {
         let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en",
                                             onRegenerateSummary: {},
-                                            showsBlockCopyButtons: false,
                                             onSetSummaryLanguage: { _ in }))
         let titles = menuTitles(in: window, at: summaryPoint, .rightMouseDown)
         XCTAssertEqual(titles?.filter { !$0.isEmpty },
@@ -34,23 +33,20 @@ final class SummaryContextMenuTests: XCTestCase {
     /// The text rarely fills its line; the empty rest of the row is part of
     /// the summary to anyone aiming at it.
     func test_right_click_beside_the_summary_text_opens_the_summary_menu() {
-        let window = host(AIOverviewSection(summary: "Short.", items: [], recordingLanguage: "en",
-                                            showsBlockCopyButtons: false))
+        let window = host(AIOverviewSection(summary: "Short.", items: [], recordingLanguage: "en"))
         XCTAssertEqual(menuTitles(in: window, at: NSPoint(x: 500, y: summaryPoint.y), .rightMouseDown),
                        ["Copy summary"])
     }
 
     func test_right_click_on_the_action_items_opens_their_menu() {
-        let window = host(AIOverviewSection(summary: nil, items: [item], recordingLanguage: "en",
-                                            showsBlockCopyButtons: false))
-        XCTAssertEqual(menuTitles(in: window, at: summaryPoint, .rightMouseDown), ["Copy action items"])
+        let window = host(AIOverviewSection(summary: nil, items: [item], recordingLanguage: "en"))
+        XCTAssertEqual(menuTitles(in: window, at: onlyActionItemsPoint, .rightMouseDown), ["Copy action items"])
     }
 
     /// A control-click arrives as an ordinary `mouseDown`, so offering a menu
     /// is not enough: the view that takes the click has to open it.
     func test_control_click_on_the_summary_text_opens_the_summary_menu() throws {
-        let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en",
-                                            showsBlockCopyButtons: false))
+        let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en"))
         XCTAssertEqual(menuTitles(in: window, at: summaryPoint, .leftMouseDown, modifiers: .control),
                        ["Copy summary"])
 
@@ -63,8 +59,7 @@ final class SummaryContextMenuTests: XCTestCase {
 
     /// The standard menu this one replaces could copy just the selection.
     func test_right_click_with_words_selected_can_copy_just_those() throws {
-        let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en",
-                                            showsBlockCopyButtons: false))
+        let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en"))
         let text = try select(NSRange(location: 4, length: 4), in: window, at: summaryPoint)
         XCTAssertEqual(text.accessibilitySelectedText(), "team")
 
@@ -86,8 +81,7 @@ final class SummaryContextMenuTests: XCTestCase {
     func test_copy_selected_text_copies_only_the_selection() throws {
         // Uses the real clipboard, which is the user's on a developer's Mac.
         try skipUnlessMenusMayOpen()
-        let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en",
-                                            showsBlockCopyButtons: false))
+        let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en"))
         try select(NSRange(location: 4, length: 4), in: window, at: summaryPoint)
         let menu = try XCTUnwrap(menu(in: window, at: summaryPoint, .rightMouseDown))
         NSPasteboard.general.clearContents()
@@ -102,8 +96,7 @@ final class SummaryContextMenuTests: XCTestCase {
     /// Words selected in the summary are not what a right-click on the action
     /// items is about.
     func test_a_selection_in_the_summary_adds_nothing_to_the_action_items_menu() throws {
-        let window = host(AIOverviewSection(summary: summary, items: [item], recordingLanguage: "en",
-                                            showsBlockCopyButtons: false))
+        let window = host(AIOverviewSection(summary: summary, items: [item], recordingLanguage: "en"))
         try select(NSRange(location: 4, length: 4), in: window, at: summaryPoint)
         XCTAssertEqual(menuTitles(in: window, at: actionItemsPoint, .rightMouseDown), ["Copy action items"])
 
@@ -121,8 +114,7 @@ final class SummaryContextMenuTests: XCTestCase {
         let window = host(VStack(spacing: 0) {
             TextField("Title", text: .constant("Weekly sync"))
             ScrollView {
-                AIOverviewSection(summary: long, items: [], recordingLanguage: "en",
-                                  showsBlockCopyButtons: false)
+                AIOverviewSection(summary: long, items: [], recordingLanguage: "en")
             }
             .frame(height: 100)
         })
@@ -150,11 +142,9 @@ final class SummaryContextMenuTests: XCTestCase {
     /// and the pointer's shape all depend on the text being the view that is
     /// hit, exactly as it is without the menu.
     func test_everything_but_a_right_click_still_reaches_the_selectable_text() throws {
-        let window = host(AIOverviewSection(summary: summary, items: [item], recordingLanguage: "en",
-                                            showsBlockCopyButtons: false))
-        let plain = host(Text(summary).font(.callout).textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 20))
+        let window = host(AIOverviewSection(summary: summary, items: [item], recordingLanguage: "en"))
+        let plain = host(Text(summary).font(.system(size: 15)).textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading))
         let expected = try XCTUnwrap(hitView(in: plain, at: summaryPoint, .leftMouseDown).view)
         try XCTSkipIf(expected is NSHostingView<AnyView>,
                       "this macOS draws selectable text without a view of its own")
@@ -177,8 +167,7 @@ final class SummaryContextMenuTests: XCTestCase {
     /// not show up as an element of its own either.
     func test_voiceover_finds_the_text_and_its_menu() throws {
         try withAccessibilityTree {
-            let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en",
-                                                showsBlockCopyButtons: false))
+            let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en"))
             let plain = host(Text(summary).textSelection(.enabled).contextMenu { Button("Plain") {} })
             let expected = accessibilityActions(in: plain)
             try XCTSkipIf(expected.isEmpty,
@@ -195,8 +184,7 @@ final class SummaryContextMenuTests: XCTestCase {
     func test_voiceover_can_open_the_summary_menu() throws {
         try skipUnlessMenusMayOpen()
         try withAccessibilityTree {
-            let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en",
-                                                showsBlockCopyButtons: false))
+            let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en"))
             let showMenu = try XCTUnwrap(accessibilityActions(in: window).first)
             XCTAssertEqual(menusOpened { perform(showMenu) }, [["Copy summary"]])
         }
@@ -221,11 +209,13 @@ final class SummaryContextMenuTests: XCTestCase {
                           "Set MILA_MENU_E2E=1 to run — opens a menu or uses the clipboard (CI only).")
     }
 
-    /// A point on the first text line: below the "Summary" / "Action items"
-    /// header, near the leading edge. Bottom-left origin, 200 pt tall window.
-    private let summaryPoint = NSPoint(x: 60, y: 200 - 28)
+    /// A point on the summary's first line. Bottom-left origin, 200 pt tall
+    /// window.
+    private let summaryPoint = NSPoint(x: 60, y: 200 - 10)
     /// The first action item when there is a one-line summary above it.
-    private let actionItemsPoint = NSPoint(x: 60, y: 200 - 75)
+    private let actionItemsPoint = NSPoint(x: 60, y: 200 - 104)
+    /// The same without a summary, right below the heading.
+    private let onlyActionItemsPoint = NSPoint(x: 60, y: 200 - 38)
 
     /// A window outside every screen, put on the window list only where menus
     /// may open.

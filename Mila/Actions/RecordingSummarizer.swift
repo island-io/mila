@@ -21,9 +21,8 @@ private let summarizerLog = Logger(subsystem: "io.island.whisper.IslandWhisper",
 ///     summary and queues them through `summarizeIfNeeded` with a
 ///     concurrency cap so we don't melt the user's API quota.
 ///
-/// Uses the same `LLMRunner` + sandboxing the rename sheet's "Send to
-/// Claude" path uses, so any `$PATH` / TCC-popup mitigations carry over
-/// for free.
+/// Runs through `LLMRunner`, which looks after `$PATH`, the sandbox and
+/// macOS permission prompts.
 @MainActor
 final class RecordingSummarizer: ObservableObject {
     private let store: RecordingStore
@@ -75,6 +74,25 @@ final class RecordingSummarizer: ObservableObject {
     /// spinner on the summary section while a call is in flight (used by
     /// the "Regenerate summary" affordance + backfill).
     @Published private(set) var inFlightIDs: Set<UUID> = []
+
+    /// Recordings whose last summary attempt failed, with what to tell the
+    /// user on their page. Not saved: the next launch tries again.
+    @Published private(set) var failures: [UUID: String] = [:]
+
+    /// What the user typed in "Notes for the AI" during a recording. Only in
+    /// memory, and only ever used for that recording, so one meeting's agenda
+    /// can't end up in the next one's summary.
+    private var meetingNotes: [UUID: String] = [:]
+
+    func setMeetingNotes(_ notes: String, for recordingID: UUID) {
+        let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        meetingNotes[recordingID] = trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Whether the pass that decides who spoke is still running for this
+    /// recording. It asks for the summary itself when it is done.
+    var isAwaitingSpeakers: (UUID) -> Bool = { _ in false }
+
     private var inFlight: [UUID: InFlightRun] = [:]
 
     /// One in-flight summary call, with the snapshot it was built from.
@@ -140,6 +158,7 @@ final class RecordingSummarizer: ObservableObject {
         let prompt: String
         let transcript: String
         let openAIBaseURL: String
+        let aboutMe: String
         let contextFilePath: String
     }
 
@@ -205,13 +224,13 @@ final class RecordingSummarizer: ObservableObject {
     /// `claude -p` subprocesses on the user's machine.
     var maxConcurrent: Int = 2
 
-    /// Subscribers held for the lifetime of the summarizer. We watch
-    /// `LLMSettings.$tool` so a user who configures their CLI mid-session
-    /// gets an automatic backfill sweep the moment the toggle flips.
+    /// Whether the AI could run by itself when last checked.
+    private var couldRun: Bool
+
     private var cancellables: Set<AnyCancellable> = []
 
     /// Timeout for the one-shot summary call. Reads from `LLMSettings.cliTimeout`
-    /// so it follows the user's preference set in Settings → AI Provider.
+    /// so it follows the user's preference set in Settings → AI.
     var timeoutSeconds: TimeInterval { llmSettings.cliTimeout }
 
     /// How long a run waits for its context file before calling without it
@@ -232,8 +251,8 @@ final class RecordingSummarizer: ObservableObject {
     /// transcription pass, and says whether there was anything to wait for:
     /// the voice match that names recognised speakers
     /// (`OfflineVoiceEmbedder.matchAfterPass`) and, when the summary prompt
-    /// uses `{{TITLE}}` (`includingTitle`), the background auto-title job
-    /// (`PostRecordingCoordinator.awaitAutoTitle`).
+    /// uses `{{TITLE}}` (`includingTitle`), the recording's name
+    /// (`RecordingOrganizer.nameBeforeSummary`).
     ///
     /// Both start in the same turn as the summary and usually finish while
     /// its call is out. The completion compares the row's speaker-labelled
@@ -285,34 +304,18 @@ final class RecordingSummarizer: ObservableObject {
         self.liveAISettings = liveAISettings
         self.myName = myName
         self.runLLM = runLLM
+        self.couldRun = llmSettings.runsByItself
 
-        // Backfill on off→on transitions of LLM configured-ness. The
-        // `tool` property is the only one that affects `isConfigured`
-        // today; observing it directly (rather than the computed
-        // `isConfigured`) means we don't need to expose a publisher on
-        // the computed property.
-        //
-        // `@Published` emits from `willSet` — i.e. the sink fires
-        // BEFORE the property has been updated, so `llmSettings.tool`
-        // and `llmSettings.isConfigured` still report the OLD value at
-        // sink time. `Task { @MainActor }` from a main-actor caller
-        // can resume on the same actor tick (Swift's scheduler does not
-        // guarantee a real runloop hop), so reading `isConfigured`
-        // inside the Task body still saw the old value in CI.
-        //
-        // `.receive(on: DispatchQueue.main)` shifts delivery onto the
-        // next main-queue tick via `dispatch_async`, which is a hard
-        // boundary: by the time the sink runs, the @Published setter
-        // has fully completed (storage written, didSet invoked) so
-        // `isConfigured` reflects the new value.
-        llmSettings.$tool
-            .map { $0 != .none }
-            .removeDuplicates()
-            .dropFirst()  // ignore the initial value emitted by @Published
+        // Catch up as soon as the AI can run: just connected, turned on, or
+        // back from a usage limit. The settings say they are about to change
+        // before they have, so look on the next turn of the main queue.
+        llmSettings.objectWillChange
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] nowConfigured in
-                guard let self, nowConfigured else { return }
-                summarizerLog.log("llm configured flipped on — scheduling backfill")
+            .sink { [weak self] _ in
+                guard let self, self.couldRun != self.llmSettings.runsByItself else { return }
+                self.couldRun.toggle()
+                guard self.couldRun else { return }
+                summarizerLog.log("AI can run now, scheduling backfill")
                 self.backfillIfNeeded()
             }
             .store(in: &cancellables)
@@ -338,8 +341,7 @@ final class RecordingSummarizer: ObservableObject {
     /// Public so callers + tests can ask the same question we ask
     /// internally without re-deriving the predicate.
     func shouldSummarize(_ recording: Recording) -> Bool {
-        guard llmSettings.summaryEnabled else { return false }
-        guard llmSettings.isConfigured else { return false }
+        guard llmSettings.runsByItself else { return false }
         let transcript = recording.fullText
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if transcript.isEmpty { return false }
@@ -484,20 +486,17 @@ final class RecordingSummarizer: ObservableObject {
     /// Idempotent: re-runs are safe — recordings already in flight are
     /// skipped by `runSummary`'s own dedup check.
     func backfillIfNeeded() {
-        guard llmSettings.summaryEnabled else {
-            summarizerLog.log("backfill: skipped — auto-summary disabled")
+        guard llmSettings.runsByItself else {
+            summarizerLog.log("backfill: skipped, the AI is not connected or on hold")
             return
         }
-        guard llmSettings.isConfigured else {
-            summarizerLog.log("backfill: skipped — LLM not configured")
-            return
-        }
+        let since = llmSettings.automaticSince ?? .distantPast
         // Newest-first: scan in the same order RecordingStore keeps its
         // array (createdAt descending) so the recording the user just
         // made gets attention before the months-old archive.
         let candidates: [Recording] = store.recordings.filter { rec in
             guard rec.status == .completed else { return false }
-            guard !rec.isTrashed else { return false }
+            guard !rec.isTrashed, rec.createdAt >= since, !isAwaitingSpeakers(rec.id) else { return false }
             let transcript = rec.fullText
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !transcript.isEmpty else { return false }
@@ -545,6 +544,8 @@ final class RecordingSummarizer: ObservableObject {
     /// the bin cancels whatever is still running or queued.
     func cancel(recordingID: UUID) {
         backfillQueue.removeAll { $0 == recordingID }
+        meetingNotes[recordingID] = nil
+        failures[recordingID] = nil
         if let run = inFlight.removeValue(forKey: recordingID) {
             run.task.cancel()
             inFlightIDs.remove(recordingID)
@@ -568,7 +569,7 @@ final class RecordingSummarizer: ObservableObject {
             // Re-check the gate — the recording may have been trashed,
             // re-transcribed, or summarized via another code path
             // between scan time and now.
-            guard shouldSummarize(rec) else { continue }
+            guard shouldSummarize(rec), !isAwaitingSpeakers(id) else { continue }
             runSummary(for: rec, force: false)
         }
     }
@@ -638,6 +639,7 @@ final class RecordingSummarizer: ObservableObject {
         let runLLM = self.runLLM
 
         inFlightIDs.insert(id)
+        failures[id] = nil
         let token = UUID()
         // `language` is the resolved keyword ("Hebrew"/"English"), never user
         // text, so it is safe as a `.public` field — and it is what makes a
@@ -692,7 +694,7 @@ final class RecordingSummarizer: ObservableObject {
             }
             do {
                 // The app's own post-pass writes (a voice match naming
-                // speakers, an auto-title) go in before the call is built,
+                // speakers, a name) go in before the call is built,
                 // rather than arriving mid-call and costing a second one.
                 // See `awaitAutomaticUpdates`.
                 var callInputs = inputs
@@ -716,7 +718,8 @@ final class RecordingSummarizer: ObservableObject {
                     // A keyword, never the path or the file's text.
                     summarizerLog.log("\(self?.shortID(id) ?? "?", privacy: .public): context file not used (\(context.logName, privacy: .public)) — summarizing without it")
                 }
-                let prompt = SummaryPromptContext.prompt(callInputs.prompt, withContext: context?.text)
+                let prompt = SummaryPromptContext.prompt(callInputs.prompt, withContext: SummaryPromptContext.background(
+                    aboutMe: callInputs.aboutMe, file: context?.text))
                 let raw = try await runLLM(
                     callInputs.tool,
                     prompt,
@@ -730,6 +733,7 @@ final class RecordingSummarizer: ObservableObject {
                     false,
                     nil
                 )
+                self?.llmSettings.noteSuccess()
                 // Split the CLI output into the plain-text summary and the
                 // action-items list. `parseSummaryAndItems` handles the
                 // sentinel format the prompt asks for, tolerates a model
@@ -753,6 +757,7 @@ final class RecordingSummarizer: ObservableObject {
                     case .rerun: followUp = true; return
                     case .proceed: break
                     }
+                    self.failures[id] = "The AI sent an answer Mila couldn't read."
                     // No summary came back — let a pending export fall back to
                     // the transcript rather than waiting forever. Skip the
                     // signal entirely if the recording went away mid-flight.
@@ -810,10 +815,7 @@ final class RecordingSummarizer: ObservableObject {
                 // whatever `LLMRunner.run` threw, and
                 // `LLMRunnerError.nonZeroExit.errorDescription` embeds the
                 // CLI's stderr verbatim — which for a summary run is the
-                // composed prompt, i.e. the meeting transcript. Same leak as
-                // `PostRecordingCoordinator`'s send line, found in the same
-                // sweep. (Issue #193.) The summarizer has no user-facing
-                // surface for a failure, so nothing is lost here.
+                // composed prompt, i.e. the meeting transcript. (Issue #193.)
                 summarizerLog.error("""
                     failed \(self?.shortID(id) ?? "?", privacy: .public): \
                     \(LLMRunnerError.logMessage(for: error), privacy: .public)
@@ -829,6 +831,8 @@ final class RecordingSummarizer: ObservableObject {
                 case .rerun: followUp = true; return
                 case .proceed: break
                 }
+                self.llmSettings.noteFailure(error)
+                self.failures[id] = AIConnector.problem(for: error).message(for: self.llmSettings.tool)
                 // Failed generation — signal so a pending export can still
                 // write the transcript fallback. The store lookup is what
                 // stops a deleted recording being filed.
@@ -887,15 +891,7 @@ final class RecordingSummarizer: ObservableObject {
         let executableOverride = llmSettings.executablePath.isEmpty
             ? nil
             : llmSettings.executablePath
-        // OpenAI-compatible runs use the endpoint's model name from
-        // `llmSettings.openAIModelName`; CLI runs use Live AI's model
-        // override. Mirrors `LiveAISession.kick`'s tool-conditional selection
-        // (issue celarent7/mila#4 — previously this always sent
-        // `liveAISettings.model`, e.g. "claude-sonnet-4-6", to the OpenAI
-        // endpoint, which 404'd on model-not-found).
-        let model = LLMSettings.backgroundModelName(tool: tool,
-                                                    openAIModelName: llmSettings.openAIModelName,
-                                                    liveAIModel: liveAISettings.model)
+        let model = llmSettings.model(for: .summary, liveAI: liveAISettings) ?? ""
         // Per-recording override first, then the global setting (with Auto
         // resolved against the transcript text). Resolved ONCE per run; a
         // pick while the call is out is caught by the completion.
@@ -917,7 +913,9 @@ final class RecordingSummarizer: ObservableObject {
         // `promptWithActionItems`: the summary stays PLAIN TEXT and only a
         // compact item array is JSON, so a long multi-line Hebrew summary
         // full of quotes can't corrupt the parse.
-        let prompt = Self.promptWithActionItems(base: basePrompt, language: promptLanguageName)
+        let prompt = AIAnswer.prompt(
+            Self.promptWithActionItems(base: basePrompt, language: promptLanguageName),
+            withNotes: meetingNotes[recording.id] ?? "")
         return SummaryInputs(tool: tool,
                              executableOverride: executableOverride,
                              model: model,
@@ -926,6 +924,7 @@ final class RecordingSummarizer: ObservableObject {
                              prompt: prompt,
                              transcript: Self.promptTranscript(for: recording),
                              openAIBaseURL: llmSettings.openAIBaseURL,
+                             aboutMe: llmSettings.aboutMe,
                              contextFilePath: llmSettings.summaryContextFile)
     }
 
@@ -1001,12 +1000,8 @@ final class RecordingSummarizer: ObservableObject {
     /// "skipped <id>: <reason>" shape backfill uses.
     private func logSkip(_ recording: Recording, force: Bool) {
         let id = recording.id
-        if !llmSettings.summaryEnabled {
-            summarizerLog.log("skipped \(self.shortID(id), privacy: .public): auto-summary disabled")
-            return
-        }
-        if !llmSettings.isConfigured {
-            summarizerLog.log("skipped \(self.shortID(id), privacy: .public): LLM not configured")
+        if !llmSettings.runsByItself {
+            summarizerLog.log("skipped \(self.shortID(id), privacy: .public): the AI is not connected or on hold")
             return
         }
         let transcript = recording.fullText
@@ -1040,8 +1035,7 @@ final class RecordingSummarizer: ObservableObject {
     /// global `LiveAISettings.outputLanguage` — with `.auto` resolved against
     /// the transcript text here rather than passed to the model as "match the
     /// transcript", because Claude / cursor-agent obey a concrete "Output in
-    /// Hebrew" far more reliably than an introspective instruction (same
-    /// reasoning as `LiveAISession.kick`).
+    /// Hebrew" far more reliably than an introspective instruction.
     ///
     /// Pure and static so a test can pin the resolution order without a
     /// store or a runner. Returns the exact token substituted for
@@ -1096,8 +1090,10 @@ final class RecordingSummarizer: ObservableObject {
         Output the marker \(actionItemsSentinel) verbatim on its own line, then \
         ONLY the JSON array and nothing after it. An action item is a concrete \
         task someone committed to do (with or without a deadline) or an \
-        explicit follow-up or request. If there are none, output an empty \
-        array: []
+        explicit follow-up or request. When someone says a task directly to \
+        the app, for example "Mila, remind me to call Dana" or "מילה, תוסיפי \
+        משימה", set its "source" to "voice_command". If there are none, output \
+        an empty array: []
 
         \(languageDirective(language))
         """
@@ -1110,7 +1106,7 @@ final class RecordingSummarizer: ObservableObject {
     ///   1. Sentinel format (what `promptWithActionItems` asks for): plain
     ///      summary before `actionItemsSentinel`, JSON array after it.
     ///   2. A JSON envelope `{"summary":...,"items":[...]}` the model may have
-    ///      returned out of habit — decoded via `LiveAISession.parseEnvelope`.
+    ///      returned out of habit — decoded via `AIAnswer.parseEnvelope`.
     ///   3. Malformed JSON that LOOKS like an envelope (the failure the user
     ///      hit: unescaped quotes broke the object decode) — bare, inside
     ///      ```` ```json ```` fences, or behind a one-line label, since
@@ -1128,11 +1124,11 @@ final class RecordingSummarizer: ObservableObject {
         if let sentinel = trimmed.range(of: actionItemsSentinel) {
             let summary = String(trimmed[..<sentinel.lowerBound])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let items = LiveAISession.parseActionItems(from: String(trimmed[sentinel.upperBound...]))
+            let items = AIAnswer.parseActionItems(from: String(trimmed[sentinel.upperBound...]))
             return (summary, items, .sentinel)
         }
         // No sentinel — the model returned a JSON envelope (or prose).
-        let parsed = LiveAISession.parseEnvelope(from: trimmed)
+        let parsed = AIAnswer.parseEnvelope(from: trimmed)
         if !parsed.summary.isEmpty {
             return (parsed.summary, parsed.items, .envelope)
         }
@@ -1166,7 +1162,7 @@ final class RecordingSummarizer: ObservableObject {
     }
 
     /// The envelope-shaped payload inside the wrappers
-    /// `LiveAISession.parseEnvelope` accepts — a ```` ```json ```` fence, or a
+    /// `AIAnswer.parseEnvelope` accepts — a ```` ```json ```` fence, or a
     /// one-line "Here is the JSON:" label — or nil when the output is prose
     /// that merely CONTAINS a brace.
     ///
@@ -1284,7 +1280,7 @@ final class RecordingSummarizer: ObservableObject {
         // counter (an odd number of unescaped quotes leaves `inString`
         // inverted) while `salvageSummaryValue` reads the summary fine.
         if text.hasPrefix("{") { return text }
-        guard let range = LiveAISession.findFirstJSONStructure(
+        guard let range = AIAnswer.findFirstJSONStructure(
             in: text, opening: "{", closing: "}"
         ) else { return nil }
         guard text[..<range.lowerBound].count <= 80,
@@ -1334,19 +1330,22 @@ final class RecordingSummarizer: ObservableObject {
     /// Fresh items are deduped by id and by normalised text — the model
     /// re-derives a dictated task from the transcript under a new id, and it
     /// also duplicates ids outright, which the live path already guards
-    /// against ("LLM duplicated an id; keep first" in
-    /// `LiveAISession.applyResponse`).
+    /// against.
     static func merged(fresh: [ActionItem],
                        keepingDictatedFrom existing: [ActionItem]) -> [ActionItem] {
         let dictated = existing.filter { $0.source == .voiceCommand }
         var seenIDs = Set(dictated.map(\.id))
         var seenTexts = Set(dictated.map { Self.dedupKey($0.text) })
         var result = dictated
-        for item in fresh {
+        // What the user ticked off stays ticked when the summary is written
+        // again. Matched by text: ids can be reused for something else.
+        let done = Set(existing.filter { $0.isDone == true }.map { Self.dedupKey($0.text) })
+        for var item in fresh {
             let textKey = Self.dedupKey(item.text)
             guard !seenIDs.contains(item.id), !seenTexts.contains(textKey) else { continue }
             seenIDs.insert(item.id)
             seenTexts.insert(textKey)
+            if done.contains(textKey) { item.isDone = true }
             result.append(item)
         }
         return result
