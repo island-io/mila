@@ -30,6 +30,19 @@ final class SummaryContextMenuTests: XCTestCase {
                        ["Copy summary", "Regenerate summary", "Summary language"])
     }
 
+    /// Picking a language starts a new summary. All gray, the menu looked broken.
+    func test_another_language_can_be_picked_while_a_summary_is_written() throws {
+        let window = host(AIOverviewSection(summary: summary, items: [], recordingLanguage: "en",
+                                            onRegenerateSummary: {}, isSummarizing: true, summaryLanguage: .english,
+                                            onSetSummaryLanguage: { _ in }))
+        // Below "Writing the summary in English".
+        let menu = try XCTUnwrap(menu(in: window, at: NSPoint(x: 60, y: 200 - 42), .rightMouseDown))
+        menu.update()
+        XCTAssertEqual(menu.items.filter { !$0.isSeparatorItem }.map(\.title),
+                       ["Copy summary", "Writing the summary\u{2026}", "Summary language"])
+        XCTAssertEqual(menu.items.filter { !$0.isSeparatorItem }.map(\.isEnabled), [true, false, true])
+    }
+
     /// The text rarely fills its line; the empty rest of the row is part of
     /// the summary to anyone aiming at it.
     func test_right_click_beside_the_summary_text_opens_the_summary_menu() {
@@ -253,7 +266,12 @@ final class SummaryContextMenuTests: XCTestCase {
             XCTAssertTrue(window.makeFirstResponder(hit))
         }
         let text = try XCTUnwrap(window.firstResponder as? NSView)
-        text.setAccessibilitySelectedTextRange(range)
+        // On a busy machine a text that was just focused forgets the first one.
+        for _ in 0..<20 {
+            text.setAccessibilitySelectedTextRange(range)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            if text.accessibilitySelectedText()?.isEmpty == false { break }
+        }
         return text
     }
 

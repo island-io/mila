@@ -50,27 +50,35 @@ struct AIOverviewSection: View {
         let text = summary ?? ""
         VStack(alignment: .leading, spacing: 0) {
             if isSummarizing {
-                WritingLabel(text: "Writing the summary")
+                WritingLabel(text: writingText)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     // Mila's own words, whatever language the notes are in.
                     .environment(\.layoutDirection, text.isEmpty ? .leftToRight : isRTL ? .rightToLeft : .leftToRight)
                     .padding(.bottom, text.isEmpty ? 0 : 12)
                     .accessibilityIdentifier("detail.summary.spinner")
             }
-            if !text.isEmpty { summaryText(text) }
-            if !items.isEmpty {
-                Text(Self.isHebrew(summary: summary, items: items) ? "משימות" : "Action items")
-                    .font(Theme.sectionHeading)
-                    .foregroundStyle(Theme.ink)
-                    .accessibilityAddTraits(.isHeader)
-                    .padding(.top, text.isEmpty && !isSummarizing ? 0 : 36)
-                    .padding(.bottom, 10)
-                itemList
+            Group {
+                if !text.isEmpty { summaryText(text) }
+                if !items.isEmpty {
+                    Text(Self.isHebrew(summary: summary, items: items) ? "משימות" : "Action items")
+                        .font(Theme.sectionHeading)
+                        .foregroundStyle(Theme.ink)
+                        .accessibilityAddTraits(.isHeader)
+                        .padding(.top, text.isEmpty && !isSummarizing ? 0 : 36)
+                        .padding(.bottom, 10)
+                    itemList
+                }
             }
+            // About to be replaced. The label above can be scrolled away.
+            .opacity(isSummarizing ? 0.4 : 1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         // Mirrors `.leading`, bullets and boxes to the right for Hebrew or Arabic.
         .environment(\.layoutDirection, isRTL ? .rightToLeft : .leftToRight)
+    }
+
+    private var writingText: String {
+        "Writing the summary" + (summaryLanguage.map { " in \($0.displayName)" } ?? "")
     }
 
     // MARK: Summary
@@ -88,7 +96,7 @@ struct AIOverviewSection: View {
             Button("Copy summary") { Self.copyToPasteboard(text) }
             if let onRegenerateSummary {
                 Divider()
-                Button("Regenerate summary") { onRegenerateSummary() }
+                Button(isSummarizing ? "Writing the summary\u{2026}" : "Regenerate summary") { onRegenerateSummary() }
                     .disabled(isSummarizing || isTranscribing)
                     .accessibilityIdentifier("detail.summary.regenerate")
             }
@@ -96,7 +104,9 @@ struct AIOverviewSection: View {
                 SummaryLanguageMenu(current: summaryLanguage,
                                     global: globalOutputLanguage,
                                     languages: languages,
-                                    isDisabled: isSummarizing || isTranscribing,
+                                    // Not while one is being written: picking
+                                    // another language then starts over in it.
+                                    isDisabled: isTranscribing,
                                     onPick: onSetSummaryLanguage)
             }
         }

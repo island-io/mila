@@ -20,10 +20,9 @@ struct SummaryLanguageMenu: View {
     /// user can see what "Default" will actually produce.
     let global: LiveAISettings.OutputLanguage
     let languages: [RecordingLanguage]
-    /// Greys the entries out — while a summary is already in flight (the
-    /// summarizer would discard and re-run anyway, but a disabled menu is
-    /// clearer than a spinner that restarts), or while the recording is
-    /// transcribing / has no transcript to summarise.
+    /// Grays the entries out while the recording is being transcribed. Not
+    /// while a summary is being written: the summarizer starts over in the new
+    /// language, and a gray menu right after a pick looks broken.
     var isDisabled: Bool = false
     /// nil clears the override; a language sets it.
     let onPick: (RecordingLanguage?) -> Void
