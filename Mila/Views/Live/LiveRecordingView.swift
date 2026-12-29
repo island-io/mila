@@ -215,17 +215,18 @@ struct LiveTranscriptPane: View {
                     .accessibilityIdentifier("liveTranscript.listening")
             } else {
                 let hasMultipleSpeakers = transcriber.segments.hasMultipleSpeakers
+                let names = transcriber.shownNames
                 ForEach(transcriber.segments) { segment in
                     LiveLine(segment: segment,
                              language: language,
                              useSpeakerColor: hasMultipleSpeakers,
-                             speakerNames: transcriber.speakerNames,
+                             speakerNames: names,
                              // Only the live transcriber can hold this name:
                              // there is no recording in the store yet. Stop
                              // applies it through `setSpeakerName`, which also
                              // teaches the voice (#209). Don't write a voice
                              // profile here too, that merged it twice (#204).
-                             onAssignName: { raw, name in transcriber.speakerNames[raw] = name },
+                             onAssignName: { transcriber.nameSpeaker($0, $1) },
                              onDelete: isSaved ? { transcriber.removeSegment(id: segment.id) } : nil)
                 }
             }

@@ -36,7 +36,7 @@ final class VisualsHub: ObservableObject {
             ask: VisualsAI.ask(llm: llm, liveAI: liveAI))
         live.explain = { VisualsAI.explain($0, tool: llm.tool) }
         live.lines = {
-            let names = transcriber.speakerNames, code = language.current.rawValue
+            let names = transcriber.shownNames, code = language.current.rawValue
             return transcriber.segments.map { segment in
                 VisualsLine(start: segment.startSeconds,
                             speaker: segment.speaker?.displaySpeakerName(names: names, language: code), text: segment.text)

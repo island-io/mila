@@ -32,6 +32,11 @@ final class LiveSpeakerDiarizer: ObservableObject {
     @Published private(set) var intervals: [(start: Double, end: Double, speaker: String)] = []
     @Published private(set) var lastError: String?
     @Published private(set) var isReady: Bool = false
+    /// Saved voices heard in this recording, by speaker ID, for the live
+    /// transcript. The same rule as at Stop (`RecognisedSpeakerAssigner`): a
+    /// voice counts once it matched confidently, never from a line that was
+    /// only attached to it. Published when it changes, not per utterance.
+    @Published private(set) var recognisedNames: [String: String] = [:]
 
     /// Cosine threshold above which an incoming embedding is considered
     /// the same speaker as an existing pool entry. 0.55 fits wespeaker's
@@ -198,8 +203,22 @@ final class LiveSpeakerDiarizer: ObservableObject {
     /// `awaitPending()` can join the final tail at end-of-recording.
     private var processQueue: Task<Void, Never>?
 
+    private struct Utterance {
+        let samples: [Float]
+        let start, end, sampleRate: Double
+    }
+    /// The daemon takes a few seconds to load. What is said until then waits
+    /// here, so the first lines get a speaker too. Kept outside
+    /// `processQueue`, so a Stop before the daemon is ready doesn't wait for it.
+    private var early: [Utterance] = []
+    /// A daemon is on its way: `early` will be used.
+    private var isStarting = false
+
     struct SpeakerProfile {
-        var id: String
+        /// Nil for a saved voice that hasn't spoken in this recording. IDs are
+        /// given in the order people speak, so the first is always "Speaker A"
+        /// however many voices are saved.
+        var id: String?
         /// Matching centroid: a running mean over the seeded weight (if any)
         /// plus every embedding that matched this entry during the recording.
         /// A seeded entry starts at the persisted centroid so the first
@@ -246,6 +265,7 @@ final class LiveSpeakerDiarizer: ObservableObject {
     /// `start(diarization:session:)` call.
     func beginSession() -> Int {
         session += 1
+        isStarting = true
         return session
     }
 
@@ -263,8 +283,13 @@ final class LiveSpeakerDiarizer: ObservableObject {
         }
         guard process == nil else {
             diarLog.log("start skipped — daemon already running")
+            // Kept warm for this recording: nothing has to wait for it.
+            if isReady { endStart() }
             return
         }
+        // Undone below when the launch goes ahead.
+        var isLaunching = false
+        defer { if !isLaunching { endStart() } }
         // Fresh launch: don't let a previous daemon's failure report leak
         // into this session's diagnostics (failPending deliberately keeps
         // the FIRST error it sees, so a stale one would win).
@@ -291,6 +316,7 @@ final class LiveSpeakerDiarizer: ObservableObject {
         for (k, v) in SpeakerDiarizer.pythonEnvironment() {
             env[k] = v
         }
+        isLaunching = true
         await launchDaemon(executableURL: URL(fileURLWithPath: pythonPath),
                            arguments: ["-u", "-c", Self.daemonScript, modelsPath],
                            environment: env,
@@ -304,6 +330,7 @@ final class LiveSpeakerDiarizer: ObservableObject {
                       arguments: [String],
                       environment: [String: String] = ProcessInfo.processInfo.environment,
                       session: Int? = nil) async {
+        isStarting = true
         let stdin = Self.makeDaemonStdinPipe()
         let stdout = Pipe()
         let stderr = Pipe()
@@ -319,6 +346,7 @@ final class LiveSpeakerDiarizer: ObservableObject {
             try process.run()
         } catch {
             lastError = "Could not launch diarization daemon: \(error.localizedDescription)"
+            endStart()
             return
         }
 
@@ -345,6 +373,16 @@ final class LiveSpeakerDiarizer: ObservableObject {
         if !ready {
             lastError = lastError ?? "Diarization daemon did not become ready"
         }
+        endStart()
+    }
+
+    /// The daemon is ready, or won't be: what waited for it is used or dropped.
+    private func endStart() {
+        isStarting = false
+        let waited = early
+        early = []
+        guard isReady else { return }
+        for utterance in waited { enqueue(utterance) }
     }
 
     /// Shut down the daemon. Idempotent. Called when a recording stops.
@@ -398,6 +436,7 @@ final class LiveSpeakerDiarizer: ObservableObject {
         }
         pending.removeAll()
         isReady = false
+        endStart()
     }
 
     private func forceExit(_ process: Process, after delay: Duration) {
@@ -414,13 +453,15 @@ final class LiveSpeakerDiarizer: ObservableObject {
     func reset() {
         pool.removeAll()
         intervals.removeAll()
+        early.removeAll()
         didTimeOut = false
+        updateRecognisedNames()
     }
 
     /// Pre-populate the pool with known speaker voice profiles so
     /// returning speakers are auto-recognised. Call after `reset()` at
-    /// recording start. Each entry gets a fresh `SPEAKER_NN` ID and a
-    /// `sampleCount` capped at `effectiveSeedAnchorWeight` — the constant
+    /// recording start. An entry gets its `SPEAKER_NN` ID when that voice is
+    /// first heard, and starts with a `sampleCount` capped at `effectiveSeedAnchorWeight` — the constant
     /// `seedAnchorWeight` unless a sweep overrode it — so the centroid can adapt
     /// to current-session acoustics on the first few matches — see that
     /// constant for what the cap buys and why it is 3.
@@ -437,9 +478,8 @@ final class LiveSpeakerDiarizer: ObservableObject {
     /// exactly one sample.
     func seedPool(with entries: [(id: String, name: String, centroid: [Float], sampleCount: Int)]) {
         for entry in entries {
-            let id = String(format: "SPEAKER_%02d", pool.count)
             pool.append(SpeakerProfile(
-                id: id,
+                id: nil,
                 centroid: entry.centroid,
                 sampleCount: min(entry.sampleCount, effectiveSeedAnchorWeight),
                 observedCentroid: [],
@@ -478,11 +518,10 @@ final class LiveSpeakerDiarizer: ObservableObject {
     /// deletion observer calls this so the deletion lands everywhere at
     /// once, the way opting out already does.
     ///
-    /// Entries are neutralised, never removed: ids are minted positionally
-    /// (`SPEAKER_%02d` from `pool.count`), so removing one would make the
-    /// next minted speaker collide with an existing id, and any interval
-    /// already labelled with the removed id would dangle. What each entry
-    /// keeps is exactly what *this recording* heard:
+    /// Entries are neutralised, never removed: removing one that has an id
+    /// would give that id out again, and any interval already labelled with
+    /// it would mean somebody else. What each entry keeps is exactly what
+    /// *this recording* heard:
     ///
     ///   * `profileName` is cleared, so nothing downstream can auto-apply
     ///     the deleted name or persist under it;
@@ -504,6 +543,7 @@ final class LiveSpeakerDiarizer: ObservableObject {
             pool[idx].centroid = pool[idx].observedCentroid
             pool[idx].sampleCount = pool[idx].observedCount
         }
+        updateRecognisedNames()
     }
 
     /// Snapshot the pool for **persistence**: for each speaker, the mean of
@@ -517,11 +557,33 @@ final class LiveSpeakerDiarizer: ObservableObject {
     /// speaker minted during this recording the two pairs are identical, so
     /// nothing changes for the common case.
     ///
-    /// A seeded speaker who never matched reports `observedCount == 0`;
+    /// A saved voice nobody heard is left out. One that only had lines
+    /// attached to it, without a confident match, reports `observedCount == 0`;
     /// `SpeakerProfileStore.updateProfile` refuses a zero count, so it can
     /// never write a spurious update.
     func currentProfiles() -> [(id: String, observedCentroid: [Float], observedCount: Int, profileName: String?)] {
-        pool.map { ($0.id, $0.observedCentroid, $0.observedCount, $0.profileName) }
+        pool.compactMap { entry in
+            entry.id.map { ($0, entry.observedCentroid, entry.observedCount, entry.profileName) }
+        }
+    }
+
+    /// The saved voices the pool still matches against, heard or not.
+    var savedVoices: [String] { pool.compactMap(\.profileName) }
+
+    private func updateRecognisedNames() {
+        var names: [String: String] = [:]
+        for entry in pool where entry.observedCount > 0 {
+            if let id = entry.id, let name = entry.profileName { names[id] = name }
+        }
+        if names != recognisedNames { recognisedNames = names }
+    }
+
+    /// The entry's ID, given now if this is the first time it is heard.
+    private func heard(_ index: Int) -> String {
+        if let id = pool[index].id { return id }
+        let id = String(format: "SPEAKER_%02d", pool.reduce(0) { $0 + ($1.id == nil ? 0 : 1) })
+        pool[index].id = id
+        return id
     }
 
     /// Fire-and-track variant of `process(...)`. Chains the call onto
@@ -529,13 +591,18 @@ final class LiveSpeakerDiarizer: ObservableObject {
     /// `awaitPending()` can join the tail. Use this from the live-
     /// recording pipeline; use `process(...)` directly only for tests.
     func submit(samples: [Float], startSeconds: Double, endSeconds: Double, sampleRate: Double = 16_000) {
+        let utterance = Utterance(samples: samples, start: startSeconds, end: endSeconds, sampleRate: sampleRate)
+        if isStarting, !isReady { early.append(utterance) } else { enqueue(utterance) }
+    }
+
+    private func enqueue(_ utterance: Utterance) {
         let prev = processQueue
         processQueue = Task { @MainActor [weak self] in
             await prev?.value
-            await self?.process(samples: samples,
-                                startSeconds: startSeconds,
-                                endSeconds: endSeconds,
-                                sampleRate: sampleRate)
+            await self?.process(samples: utterance.samples,
+                                startSeconds: utterance.start,
+                                endSeconds: utterance.end,
+                                sampleRate: utterance.sampleRate)
         }
     }
 
@@ -633,7 +700,7 @@ final class LiveSpeakerDiarizer: ObservableObject {
             }
         }
         let bestSim = best?.sim ?? -1.0
-        let bestId = best.map { pool[$0.idx].id } ?? "(none)"
+        let bestId = best.map { pool[$0.idx].id ?? "(a saved voice)" } ?? "(none)"
         // Floor for minting a new speaker — kept a notch below the match
         // threshold so borderline utterances attach rather than fork.
         // Clamped so a low user-set threshold can't drive it negative.
@@ -688,23 +755,24 @@ final class LiveSpeakerDiarizer: ObservableObject {
                 pool[chosen.idx].observedCentroid = observed
                 pool[chosen.idx].observedCount = observedSoFar + 1
             }
-            return pool[chosen.idx].id
+            let id = heard(chosen.idx)
+            if observedSoFar == 0 { updateRecognisedNames() }
+            return id
         }
         // Borderline, or too short to trust as a new voice → attach to the
         // closest existing speaker (leave its centroid untouched).
         if let chosen = best, chosen.sim >= createThreshold || !longEnoughForNewSpeaker {
-            return pool[chosen.idx].id
+            return heard(chosen.idx)
         }
         // A speaker minted during this recording has no seeded weight, so
         // the matching pair and the persisted pair are the same thing.
-        let nextID = String(format: "SPEAKER_%02d", pool.count)
-        pool.append(SpeakerProfile(id: nextID,
+        pool.append(SpeakerProfile(id: nil,
                                    centroid: embedding,
                                    sampleCount: 1,
                                    observedCentroid: embedding,
                                    observedCount: 1,
                                    profileName: nil))
-        return nextID
+        return heard(pool.count - 1)
     }
 
     // MARK: - Daemon I/O

@@ -1946,6 +1946,7 @@ struct MilaApp: App {
         let visualsRef = visuals
 
         var feedTask: Task<Void, Never>?
+        var labelUpdates: AnyCancellable?
 
         // Neural-VAD gate, loaded lazily once and reused across
         // recordings (this loop is long-lived). The bundled Silero
@@ -2120,6 +2121,7 @@ struct MilaApp: App {
                     // of whether the user has the LLM CLI
                     // configured.
                     if let diarizer {
+                        transcriber.setRecognisedNames(diarizer.recognisedNames)
                         transcriber.applySpeakerLabels(diarizer.intervals)
                     }
                     // Mirror the tick to the on-disk live sidecar
@@ -2129,9 +2131,20 @@ struct MilaApp: App {
                                           text: $0.text, speaker: $0.speaker)
                     }
                     sidecarWriter?.update(segments: liveSegments,
-                                          speakerNames: transcriber.speakerNames)
+                                          speakerNames: transcriber.shownNames)
                 }
             }
+            // A label can come after its line: the first ones wait for the
+            // daemon to load. Not left for the next thing somebody says.
+            labelUpdates = diarizer.objectWillChange
+                .receive(on: DispatchQueue.main)
+                .sink { [weak transcriber, weak diarizer] _ in
+                    MainActor.assumeIsolated {
+                        guard let transcriber, let diarizer else { return }
+                        transcriber.setRecognisedNames(diarizer.recognisedNames)
+                        transcriber.applySpeakerLabels(diarizer.intervals)
+                    }
+                }
             if let held {
                 os.Logger(subsystem: "io.island.whisper.IslandWhisper", category: "MilaApp")
                     .log("wireLiveAIPipeline: replaying \(held.sampleCount, privacy: .public) live samples held during the previous recording's drain")
@@ -2253,6 +2266,7 @@ struct MilaApp: App {
                 deferredHold = nil
                 feedTask?.cancel()
                 feedTask = nil
+                labelUpdates = nil
                 // Coordination with QuickActionsController.stopRecording:
                 // when the user hits the Stop button, stopRecording
                 // sets `isFinalizingRecording = true` and runs an

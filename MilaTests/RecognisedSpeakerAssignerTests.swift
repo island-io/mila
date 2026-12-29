@@ -406,20 +406,17 @@ final class RecognisedSpeakerAssignerTests: XCTestCase {
 
     /// Deletion must stop *recognition* too, not merely persistence: a
     /// speaker whose profile the user has just erased is not recognised for
-    /// the rest of the recording. The neutralised entry stays in the pool
-    /// (ids are positional — removing it would collide the next mint), so
-    /// the new speaker is `SPEAKER_01`, nameless.
+    /// the rest of the recording: a new speaker, nameless.
     func test_after_deletion_the_erased_voice_is_no_longer_recognised() {
         let w = makeWorld()
         // Alice has not spoken yet, so the seeded entry holds nothing but
         // the profile that is about to be deleted.
         w.profiles.deleteAllProfiles()
 
-        XCTAssertEqual(w.diarizer.assign(embedding: aliceSpeaking), "SPEAKER_01",
+        XCTAssertTrue(w.diarizer.savedVoices.isEmpty)
+        XCTAssertEqual(w.diarizer.assign(embedding: aliceSpeaking), "SPEAKER_00")
+        XCTAssertEqual(w.diarizer.currentProfiles().map(\.profileName), [nil],
                        "a fresh speaker — the erased centroid must not match her")
-        let entries = w.diarizer.currentProfiles()
-        XCTAssertEqual(entries.count, 2, "the emptied entry stays, so ids cannot collide")
-        XCTAssertTrue(entries.allSatisfy { $0.profileName == nil })
     }
 
     /// Deleting one profile by name reaches the pool the same way, and
@@ -457,6 +454,19 @@ final class RecognisedSpeakerAssignerTests: XCTestCase {
         XCTAssertEqual(w.profiles.profiles.first?.name, "Alice Smith")
         XCTAssertEqual(w.profiles.profiles.first?.sampleCount, 40, "and it learned nothing")
         XCTAssertNil(recording(meeting.id, in: w.store)?.speakerNames["SPEAKER_00"])
+    }
+
+    /// "Back to Speaker A" on a recognized voice while recording leaves an
+    /// empty name.
+    func test_a_recognised_name_the_user_took_back_stays_away() {
+        let w = makeWorld()
+        aliceSpeaksConfidently(w)
+        let meeting = add("Meeting", createdAt: Date(), to: w.store)
+
+        w.assigner.finish(recording: meeting.id, liveSpeakerNames: ["SPEAKER_00": ""])
+
+        XCTAssertEqual(recording(meeting.id, in: w.store)?.speakerNames, [:])
+        XCTAssertEqual(alice(w)?.sampleCount, 40, "and nothing learned")
     }
 
     /// A borderline-only speaker is not auto-named — now asserted against the

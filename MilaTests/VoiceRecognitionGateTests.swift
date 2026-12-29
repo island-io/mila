@@ -65,7 +65,7 @@ private final class SeededRecording {
         diarizer.reset()
         XCTAssertTrue(settings.isConfigured)
         diarizer.seedPool(with: profiles.seedEntries())
-        XCTAssertEqual(diarizer.currentProfiles().first?.profileName, "Alice",
+        XCTAssertEqual(diarizer.savedVoices, ["Alice"],
                        "precondition: the pool holds a copy of Alice's centroid")
     }
 
@@ -293,7 +293,7 @@ final class VoiceRecognitionGateTests: XCTestCase {
 
         diarizer.seedPool(with: [])
 
-        XCTAssertTrue(diarizer.currentProfiles().isEmpty)
+        XCTAssertTrue(diarizer.savedVoices.isEmpty)
     }
 
     // MARK: - Enable, then disable
@@ -396,9 +396,10 @@ final class VoiceRecognitionGateTests: XCTestCase {
         // Alice speaks after the opt-out. Her seeded entry was never heard
         // in this recording, so it has nothing of its own to fall back to:
         // it is inert, `assign` skips it, and she is simply somebody new.
-        XCTAssertNotEqual(w.diarizer.assign(embedding: aliceSpeaking), "SPEAKER_00",
-                          "a stored voice must not be recognised after opting out")
-        XCTAssertTrue(w.diarizer.currentProfiles().allSatisfy { $0.profileName == nil },
+        _ = w.diarizer.assign(embedding: aliceSpeaking)
+        XCTAssertEqual(w.diarizer.recognisedNames, [:],
+                       "a stored voice must not be recognised after opting out")
+        XCTAssertTrue(w.diarizer.savedVoices.isEmpty,
                       "no pool entry may still carry a stored profile name")
     }
 
@@ -498,7 +499,7 @@ final class VoiceRecognitionGateTests: XCTestCase {
         let w = startedRecordingWithAliceSeeded()
 
         w.setDiarizationReady(false)
-        await settle(until: { w.diarizer.currentProfiles().first?.profileName == nil })
+        await settle(until: { w.diarizer.savedVoices.isEmpty })
 
         XCTAssertFalse(w.settings.isConfigured,
                        "precondition: the gate is closed even though the toggle never moved")
@@ -507,9 +508,10 @@ final class VoiceRecognitionGateTests: XCTestCase {
         // Alice speaks after diarization went away. Her seeded entry was
         // never heard in this recording, so it has nothing of its own to fall
         // back to: it is inert, `assign` skips it, and she is somebody new.
-        XCTAssertNotEqual(w.diarizer.assign(embedding: aliceSpeaking), "SPEAKER_00",
-                          "a stored voice must not be recognised once the gate has closed")
-        XCTAssertTrue(w.diarizer.currentProfiles().allSatisfy { $0.profileName == nil },
+        _ = w.diarizer.assign(embedding: aliceSpeaking)
+        XCTAssertEqual(w.diarizer.recognisedNames, [:],
+                       "a stored voice must not be recognised once the gate has closed")
+        XCTAssertTrue(w.diarizer.savedVoices.isEmpty,
                       "no pool entry may still carry a stored profile name")
     }
 
@@ -522,7 +524,7 @@ final class VoiceRecognitionGateTests: XCTestCase {
         let w = startedRecordingWithAliceSeeded(wiring: .toggleOnly)
 
         w.setDiarizationReady(false)
-        await settle(until: { w.diarizer.currentProfiles().first?.profileName == nil })
+        await settle(until: { w.diarizer.savedVoices.isEmpty })
 
         XCTAssertFalse(w.settings.isConfigured,
                        "the gate really is closed — the control is not vacuous")
@@ -543,7 +545,7 @@ final class VoiceRecognitionGateTests: XCTestCase {
                        "precondition: Alice matched while the feature was configured")
 
         w.setDiarizationReady(false)
-        await settle(until: { w.diarizer.currentProfiles().first?.profileName == nil })
+        await settle(until: { w.diarizer.savedVoices.isEmpty })
 
         XCTAssertEqual(w.diarizer.assign(embedding: aliceSpeaking), "SPEAKER_00",
                        "in-recording continuity is deliberate")
@@ -561,7 +563,7 @@ final class VoiceRecognitionGateTests: XCTestCase {
 
         w.settings.isEnabled = false
 
-        XCTAssertTrue(w.diarizer.currentProfiles().allSatisfy { $0.profileName == nil },
+        XCTAssertTrue(w.diarizer.savedVoices.isEmpty,
                       "opting out must forget the seeded pool without waiting for a hop")
     }
 

@@ -69,6 +69,18 @@ extension String {
 /// it is reachable from non-`@MainActor` code (`RemoteWhisperEngine`, which
 /// has to re-key the labels a server-side diarizer returns).
 enum SpeakerLabels {
+    /// Whether `name` is only a label, "Speaker A", "דובר א׳" or "SPEAKER_03",
+    /// in any spelling a user might type. The next recording's Speaker A is
+    /// somebody else, so a label is never remembered as a person: not in the
+    /// list of known speakers, and not with a voice. "Speaker" or "דובר" with
+    /// nothing after it isn't one: דובר is also a first name.
+    static func isGeneric(_ name: String) -> Bool {
+        let marks = CharacterSet(charactersIn: "\u{200E}\u{200F}").union(.whitespacesAndNewlines)
+        return name.trimmingCharacters(in: marks)
+            .range(of: #"^(speaker|דובר|דוברת)[\s_-]+([a-z]\d*|\d+|[א-ת]['׳’]?)$"#,
+                   options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     /// Re-key every speaker ID in `segments` to a sequential `SPEAKER_NN` in
     /// order of first appearance.
     ///

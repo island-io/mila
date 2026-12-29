@@ -121,7 +121,29 @@ final class LiveTranscriber: ObservableObject {
     /// → name), set from the live pane's rename popover mid-recording.
     /// Copied into the saved `Recording` at stop (QuickActionsController),
     /// where the post-stop re-diarize remaps them onto the re-keyed IDs.
+    ///
+    /// Only what the user typed: Stop saves these through the normal rename,
+    /// which teaches the voice. An empty name means "not the voice Mila
+    /// recognized". Show `shownNames` instead.
     @Published var speakerNames: [String: String] = [:]
+
+    /// Names of saved voices heard so far (`LiveSpeakerDiarizer`). Never
+    /// written into `speakerNames`: Stop applies them itself, once.
+    @Published private(set) var recognisedNames: [String: String] = [:]
+
+    func setRecognisedNames(_ names: [String: String]) {
+        if names != recognisedNames { recognisedNames = names }
+    }
+
+    /// The name to show for each speaker. The user's own wins.
+    var shownNames: [String: String] {
+        recognisedNames.merging(speakerNames) { $1 }.filter { !$0.value.isEmpty }
+    }
+
+    /// The user named a live speaker, or, with nil, wants the plain label back.
+    func nameSpeaker(_ rawID: String, _ name: String?) {
+        speakerNames[rawID] = name ?? (recognisedNames[rawID] == nil ? nil : "")
+    }
 
     var chunkSeconds: Double = 30.0
     var windowSeconds: Double = 30.0
@@ -240,6 +262,7 @@ final class LiveTranscriber: ObservableObject {
         self.fullText = ""
         self.segments = []
         self.speakerNames = [:]
+        self.recognisedNames = [:]
         self.lastError = nil
         self.untranscribedSpans = []
         self.drainFoundServerUnreachable = false
@@ -646,7 +669,7 @@ final class LiveTranscriber: ObservableObject {
     var clipboardText: String {
         TranscriptFormatter.plainText(segments: transcriptSegments,
                                       fallback: fullText,
-                                      names: speakerNames)
+                                      names: shownNames)
     }
 
     /// VAD path: enqueue a transcribe for a complete utterance. New

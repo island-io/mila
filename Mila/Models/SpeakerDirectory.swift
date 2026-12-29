@@ -53,11 +53,11 @@ final class SpeakerDirectory: ObservableObject {
     /// and dedupes case-insensitively — adding "daniel" when "Daniel"
     /// exists returns the existing canonical spelling instead of a
     /// duplicate. Returns the canonical name that's now in the list, or
-    /// nil when the input was blank.
+    /// nil when the input was blank or only a label (`SpeakerLabels.isGeneric`).
     @discardableResult
     func add(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.isEmpty, !SpeakerLabels.isGeneric(trimmed) else { return nil }
         if let existing = names.first(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
             return existing
         }
@@ -84,7 +84,9 @@ final class SpeakerDirectory: ObservableObject {
     private func load() {
         guard let data = try? Data(contentsOf: fileURL),
               let decoded = try? JSONDecoder().decode([String].self, from: data) else { return }
-        names = decoded.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        names = decoded.filter { !SpeakerLabels.isGeneric($0) }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        if names.count != decoded.count { persist() }
     }
 
     private func persist() {

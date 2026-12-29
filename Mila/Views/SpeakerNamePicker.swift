@@ -145,9 +145,11 @@ struct SpeakerNamePicker: View {
 
     /// Route every assignment through the directory so names typed here
     /// (not just ones picked from the list) persist for future recordings.
+    /// "Speaker B" typed here names this speaker and isn't remembered.
     private func assign(_ name: String) {
-        guard let canonical = directory.add(name) else { return }
-        onAssign(canonical)
+        let typed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty else { return }
+        onAssign(directory.add(typed) ?? typed)
         dismiss()
     }
 

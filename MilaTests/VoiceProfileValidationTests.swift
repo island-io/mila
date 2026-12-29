@@ -271,8 +271,9 @@ final class VoiceProfileValidationTests: XCTestCase {
             (id: "Alice", name: "Alice", centroid: aliceStored, sampleCount: 4)
         ])
 
-        XCTAssertEqual(diarizer.assign(embedding: aliceSpeaking), "SPEAKER_02",
-                       "Alice is at SPEAKER_01 and matches perfectly, but the NaN entry ahead of her wins `best`")
+        _ = diarizer.assign(embedding: aliceSpeaking)
+        XCTAssertEqual(diarizer.recognisedNames, [:],
+                       "Alice matches perfectly, but the NaN entry ahead of her wins `best`")
     }
 
     /// Positive control: drop the NaN entry — the only change — and Alice is

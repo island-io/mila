@@ -487,26 +487,12 @@ enum SeedAnchorSweepHarness {
         diarizer.seedAnchorWeightOverride = configuration.anchorWeight
         diarizer.reset()
 
-        // Sorted by speaker so the seeded id a speaker gets is a function of
-        // the corpus, not of dictionary or file ordering. Ids are minted
-        // positionally by `seedPool`, so an unstable order would reshuffle
-        // them between runs and make two grids incomparable.
+        // Sorted by speaker so a tie between two seeded voices goes the same
+        // way in every run, whatever the dictionary or file ordering.
         let ordered = enrolments.sorted { $0.speaker < $1.speaker }
         diarizer.seedPool(with: ordered.map {
             (id: $0.speaker, name: $0.speaker, centroid: $0.centroid, sampleCount: $0.sampleCount)
         })
-
-        // Read the mapping back off the pool instead of recomputing
-        // `SPEAKER_%02d` from the index: if `seedPool` ever mints ids
-        // differently, this follows it rather than silently mislabelling
-        // every hit as a miss.
-        var seededID: [String: String] = [:]
-        var speakerBehindSeededID: [String: String] = [:]
-        for entry in diarizer.currentProfiles() {
-            guard let name = entry.profileName else { continue }
-            seededID[name] = entry.id
-            speakerBehindSeededID[entry.id] = name
-        }
 
         // Chronological, with a total order so equal timestamps cannot
         // reorder between runs — `sorted(by:)` is not documented as stable.
@@ -522,6 +508,16 @@ enum SeedAnchorSweepHarness {
             let assigned = diarizer.assign(embedding: utterance.embedding,
                                            utteranceDuration: utterance.duration)
             assignments.append(.init(trueSpeaker: utterance.speaker, assignedID: assigned))
+        }
+
+        // Read off the pool, never recomputed. Only after the replay: a saved
+        // voice gets its id when it is first heard.
+        var seededID: [String: String] = [:]
+        var speakerBehindSeededID: [String: String] = [:]
+        for entry in diarizer.currentProfiles() {
+            guard let name = entry.profileName else { continue }
+            seededID[name] = entry.id
+            speakerBehindSeededID[entry.id] = name
         }
 
         let pool = diarizer.currentProfiles().map {
