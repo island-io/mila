@@ -39,6 +39,11 @@ final class AfterMeetingSettings: ObservableObject {
         }
     }
 
+    /// Where "Only me" goes. Never taken from the recording.
+    func ownAddress(_ connections: ToolConnections, _ calendar: CalendarEvents) -> String? {
+        EmailAddress.clean(connections.connections[.calendar]?.account ?? calendar.myAddress ?? myAddress)
+    }
+
     var customInstruction: String? {
         let text = customText.trimmingCharacters(in: .whitespacesAndNewlines)
         return customOn && !text.isEmpty ? text : nil

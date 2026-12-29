@@ -97,10 +97,12 @@ struct ConnectButton: View {
 
     var body: some View {
         let updates = connections.state(service).isOutdated
-        Button(updates ? "Update \(llm.tool.assistantName)" : "Connect") { connections.connect(service) }
-            .buttonStyle(isPrimary ? .milaPrimary : .milaNormal)
+        // It was connected and stopped working: "Disconnect" is beside it.
+        let isAgain = connections.canForget(service)
+        Button(updates ? "Update \(llm.tool.assistantName)" : isAgain ? "Connect again" : "Connect") { connections.connect(service) }
+            .buttonStyle(isPrimary || isAgain ? .milaPrimary : .milaNormal)
             .accessibilityLabel(Text(updates ? "Update \(llm.tool.assistantName) and connect \(service.title)"
-                                             : "Connect \(service.title)"))
+                                             : "Connect \(service.title)\(isAgain ? " again" : "")"))
     }
 }
 

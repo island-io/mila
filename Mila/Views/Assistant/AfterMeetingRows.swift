@@ -145,32 +145,41 @@ private struct CustomToolPicker: View {
     }
 }
 
-/// Says exactly what will happen after each meeting.
+/// Says exactly what will happen after each meeting, and why something that
+/// is turned on won't.
 struct AfterMeetingPlan: View {
     @EnvironmentObject private var llm: LLMSettings
     @EnvironmentObject private var connections: ToolConnections
     @EnvironmentObject private var settings: AfterMeetingSettings
+    @EnvironmentObject private var calendar: CalendarEvents
 
     var body: some View {
-        let sends = Self.sends(settings.enabledKinds(connections), everyone: settings.emailsEveryone,
-                               customOn: settings.customOn, custom: settings.customInstruction,
-                               canDoCustom: !settings.customTools.isEmpty,
-                               assistant: llm.tool.assistantName)
+        let lines = Self.lines(settings, connections, calendar, assistant: llm.tool.assistantName)
         VStack(alignment: .leading, spacing: 6) {
             Text("What happens after each meeting")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(Theme.ink)
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(["Mila saves the summary in the app."] + sends, id: \.self) { line in
+                ForEach([Line(text: "Mila saves the summary in the app.")] + lines, id: \.self) { line in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(verbatim: "•").accessibilityHidden(true)
-                        Text(verbatim: line).fixedSize(horizontal: false, vertical: true)
+                        Group {
+                            if line.happens {
+                                Text(verbatim: "•")
+                            } else {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        .frame(width: 13)
+                        .accessibilityHidden(true)
+                        Text(verbatim: line.text).fixedSize(horizontal: false, vertical: true)
                     }
                     .font(Theme.text)
                     .foregroundStyle(Theme.ink)
                 }
             }
-            if sends.isEmpty { SettingsNote("Nothing is sent anywhere.") }
+            if !lines.contains(where: \.happens) { SettingsNote("Nothing is sent anywhere.") }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)
@@ -181,20 +190,52 @@ struct AfterMeetingPlan: View {
         .accessibilityIdentifier("afterMeeting.plan")
     }
 
-    static func sends(_ kinds: [AfterMeetingItem.Kind], everyone: Bool, customOn: Bool, custom: String?, canDoCustom: Bool = true,
-                      assistant: String) -> [String] {
-        var lines: [String] = []
-        if kinds.contains(.slack) { lines.append("You get a Slack message with the summary and action items.") }
-        if kinds.contains(.gmail) {
-            lines.append(everyone ? "Everyone invited gets the summary by email, you included."
-                : kinds.contains(.slack) ? "You get the same summary by email."
-                : "You get the summary and action items by email.")
+    struct Line: Hashable {
+        let text: String
+        /// False: it is turned on, and the text says why it won't happen.
+        var happens = true
+    }
+
+    static func lines(_ settings: AfterMeetingSettings, _ connections: ToolConnections, _ calendar: CalendarEvents,
+                      assistant: String) -> [Line] {
+        let kinds = settings.enabledKinds(connections)
+        func lost(_ service: ToolService) -> Line? {
+            connections.isConnected(service) ? nil
+                : Line(text: "\(service.title) isn't connected right now, so nothing is sent there. Connect it again.", happens: false)
         }
-        if customOn {
-            // Nothing ticked: it would fail after every meeting.
-            lines.append(custom == nil ? "\(assistant) does what you write above."
-                : canDoCustom ? "\(assistant) does this: \(custom ?? "")"
-                : "\(assistant) can't do your own step until you choose what it may use.")
+        var lines: [Line] = []
+        let slack = lost(.slack)
+        if kinds.contains(.slack) {
+            lines.append(slack ?? Line(text: "You get a Slack message with the summary and action items."))
+        }
+        if kinds.contains(.gmail) {
+            if let gmail = lost(.gmail) {
+                lines.append(gmail)
+            } else if settings.emailsEveryone {
+                lines.append(connections.isConnected(.calendar)
+                    ? Line(text: "Everyone invited gets the summary by email, you included.")
+                    : Line(text: "Nobody gets an email: without your calendar Mila can't see who was invited. "
+                           + "Connect it, or choose “Only me”.", happens: false))
+            } else if settings.ownAddress(connections, calendar) == nil {
+                lines.append(Line(text: "You don't get an email until Mila has your address.", happens: false))
+            } else {
+                lines.append(Line(text: kinds.contains(.slack) && slack == nil
+                    ? "You get the same summary by email." : "You get the summary and action items by email."))
+            }
+        }
+        if settings.customOn {
+            // What it can reach isn't known before it was asked.
+            let reachable = connections.otherServers.map { Set($0.flatMap(\.tools)) } ?? settings.customTools
+            if settings.customInstruction == nil {
+                lines.append(Line(text: "\(assistant) does your own step once you write what it should do.", happens: false))
+            } else if settings.customTools.isEmpty {
+                lines.append(Line(text: "\(assistant) can't do your own step until you choose what it may use.", happens: false))
+            } else if settings.customTools.isDisjoint(with: reachable) {
+                lines.append(Line(text: "\(assistant) can't do your own step: what you chose for it isn't connected right now.",
+                                  happens: false))
+            } else {
+                lines.append(Line(text: "\(assistant) does this: \(settings.customInstruction ?? "")"))
+            }
         }
         return lines
     }

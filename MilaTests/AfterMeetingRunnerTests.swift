@@ -496,17 +496,61 @@ final class AfterMeetingRunnerTests: XCTestCase {
         XCTAssertEqual(again.enabledKinds(connections), [])
     }
 
+    /// What the plan says. "!" is before what won't happen.
+    private var plan: [String] {
+        AfterMeetingPlan.lines(settings, connections, CalendarEvents(connections: connections, now: { [unowned self] in clock }),
+                               assistant: "Claude")
+            .map { ($0.happens ? "" : "! ") + $0.text }
+    }
+
     func test_plan_says_what_happens() {
-        func lines(_ kinds: [AfterMeetingItem.Kind], everyone: Bool = false, custom: String? = nil) -> [String] {
-            AfterMeetingPlan.sends(kinds, everyone: everyone, customOn: kinds.contains(.custom), custom: custom, assistant: "Claude")
-        }
-        XCTAssertEqual(lines([]), [])
-        XCTAssertEqual(lines([.slack, .gmail]), ["You get a Slack message with the summary and action items.",
-                                                 "You get the same summary by email."])
-        XCTAssertEqual(lines([.gmail]), ["You get the summary and action items by email."])
-        XCTAssertEqual(lines([.gmail], everyone: true), ["Everyone invited gets the summary by email, you included."])
-        XCTAssertEqual(lines([.custom]), ["Claude does what you write above."])
-        XCTAssertEqual(lines([.custom], custom: "X"), ["Claude does this: X"])
+        settings.slackOn = false
+        settings.gmailOn = false
+        XCTAssertEqual(plan, [])
+        settings.gmailOn = true
+        XCTAssertEqual(plan, ["You get the summary and action items by email."])
+        settings.slackOn = true
+        XCTAssertEqual(plan, ["You get a Slack message with the summary and action items.",
+                              "You get the same summary by email."])
+        settings.slackOn = false
+        settings.emailsEveryone = true
+        XCTAssertEqual(plan, ["Everyone invited gets the summary by email, you included."])
+        settings.gmailOn = false
+        settings.customOn = true
+        settings.customText = "X"
+        settings.customTools = ["mcp__notion__add"]
+        XCTAssertEqual(plan, ["Claude does this: X"])
+    }
+
+    /// It used to promise these, and then nothing came.
+    func test_plan_says_why_something_wont_happen() async {
+        settings.slackOn = false
+        settings.gmailOn = true
+        settings.emailsEveryone = true
+        connections.report(AssistantError.noServer, for: .calendar)
+        XCTAssertEqual(plan, ["! Nobody gets an email: without your calendar Mila can't see who was invited. "
+                              + "Connect it, or choose “Only me”."])
+        settings.emailsEveryone = false
+        XCTAssertEqual(plan, ["You get the summary and action items by email."], "its address is still known")
+        connections.disconnect(.calendar)
+        XCTAssertEqual(plan, ["! You don't get an email until Mila has your address."])
+        settings.myAddress = "dana@example.com"
+        XCTAssertEqual(plan, ["You get the summary and action items by email."])
+
+        settings.slackOn = true
+        connections.report(AssistantError.needsSignIn, for: .slack)
+        XCTAssertEqual(plan, ["! Slack isn't connected right now, so nothing is sent there. Connect it again.",
+                              "You get the summary and action items by email."])
+
+        settings.slackOn = false
+        settings.gmailOn = false
+        settings.customOn = true
+        XCTAssertEqual(plan, ["! Claude does your own step once you write what it should do."])
+        settings.customText = "X"
+        XCTAssertEqual(plan, ["! Claude can't do your own step until you choose what it may use."])
+        settings.customTools = ["mcp__gone__add"]
+        await connections.loadOtherServers()
+        XCTAssertEqual(plan, ["! Claude can't do your own step: what you chose for it isn't connected right now."])
     }
 }
 

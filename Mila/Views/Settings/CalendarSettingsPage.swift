@@ -15,6 +15,9 @@ struct CalendarSettingsPage: View {
                     .accessibilityIdentifier("calendar.connectAI")
             } else if !llm.tool.canUseTools {
                 SettingsNote(LLMTool.noToolsNote)
+                Button("Connect Claude") { SettingsNavigation.shared.pendingTab = .ai }
+                    .buttonStyle(.milaPrimary)
+                    .padding(.top, 16)
             } else {
                 CalendarRow()
                 if connections.isConnected(.calendar) { TodayList() } else { AccessNote() }

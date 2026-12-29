@@ -12,7 +12,10 @@ struct AfterMeetingsSettingsPage: View {
                     .buttonStyle(.milaPrimary)
                     .padding(.vertical, 16)
             } else if !llm.tool.canUseTools {
-                SettingsNote(LLMTool.noToolsNote).padding(.bottom, 8)
+                SettingsNote(LLMTool.noToolsNote)
+                Button("Connect Claude") { SettingsNavigation.shared.pendingTab = .ai }
+                    .buttonStyle(.milaPrimary)
+                    .padding(.vertical, 16)
             } else {
                 AfterMeetingRows()
                 AfterMeetingPlan()

@@ -332,10 +332,8 @@ final class AfterMeetingRunner: ObservableObject {
 
     // MARK: Who gets it
 
-    /// Where "Only me" goes. Never taken from the recording.
     func ownAddress() throws -> String {
-        let known = connections.connections[.calendar]?.account ?? calendar.myAddress ?? settings.myAddress
-        guard let address = EmailAddress.clean(known) else {
+        guard let address = settings.ownAddress(connections, calendar) else {
             throw Stop(state: .failed, text: "Add your email address in Settings → After meetings.")
         }
         return address
