@@ -289,6 +289,7 @@ private struct RemoveButton: View {
 private struct YourNameRow: View {
     @EnvironmentObject private var identity: SpeakerIdentitySettings
     @EnvironmentObject private var directory: SpeakerDirectory
+    @EnvironmentObject private var profileStore: SpeakerProfileStore
     /// Saved on Return or when leaving the field, not per letter: the
     /// settings object redraws every window (#280).
     @State private var draft = ""
@@ -310,11 +311,8 @@ private struct YourNameRow: View {
     }
 
     private func commit() {
-        let name = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Assigning an equal value would still announce a change.
-        if identity.myName != name { identity.myName = name }
-        draft = name
-        if !name.isEmpty { directory.add(name) }
+        identity.setMyName(draft, in: directory) { profileStore.storedVoice(forSpeakerNamed: $0) != .notStored }
+        draft = identity.myName
     }
 }
 
@@ -323,6 +321,8 @@ private struct KnownNamesSection: View {
     @EnvironmentObject private var directory: SpeakerDirectory
     @EnvironmentObject private var profileStore: SpeakerProfileStore
     @State private var newName = ""
+    /// What was typed is a label such as "Speaker A".
+    @State private var isLabel = false
     @State private var pending: PendingRemoval?
     @State private var removalProblem: String?
 
@@ -359,6 +359,7 @@ private struct KnownNamesSection: View {
             HStack(spacing: 8) {
                 MilaTextField("Add a name", text: $newName, width: 240)
                     .onSubmit(add)
+                    .onChange(of: newName) { isLabel = false }
                     .accessibilityIdentifier("speakers.known.addField")
                 Button("Add", action: add)
                     .buttonStyle(.milaNormal)
@@ -366,6 +367,10 @@ private struct KnownNamesSection: View {
                     .accessibilityIdentifier("speakers.known.addButton")
             }
             .padding(.top, 12)
+            if isLabel {
+                SettingsNote("That's a label Mila gives to people it can't name, not a name. Type the person's name.")
+                    .padding(.top, 6)
+            }
         }
         .alert(pending.map(title(for:)) ?? "",
                isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
@@ -376,7 +381,7 @@ private struct KnownNamesSection: View {
     }
 
     private func add() {
-        if directory.add(newName) != nil { newName = "" }
+        if directory.add(newName) != nil { newName = "" } else { isLabel = SpeakerLabels.isGeneric(newName) }
     }
 
     /// Names and voices are kept separately, and only the voices are used to

@@ -73,4 +73,37 @@ final class SpeakerDirectoryTests: XCTestCase {
         let third = SpeakerDirectory(directory: tempRoot)
         XCTAssertEqual(third.names, ["Noa"])
     }
+
+    // MARK: "Your name"
+
+    func test_your_name_replaces_the_spelling_it_added_and_does_not_come_back() {
+        let suite = "SpeakerDirectoryTests.myName"
+        UserDefaults().removePersistentDomain(forName: suite)
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let defaults = UserDefaults(suiteName: suite)!
+        let directory = SpeakerDirectory(directory: FileManager.default.temporaryDirectory.appendingPathComponent("names-\(UUID())"))
+        directory.add("Yossi")
+        var voices: Set<String> = []
+        func type(_ name: String) {
+            // New each time: it also has to work after a relaunch.
+            SpeakerIdentitySettings(defaults: defaults).setMyName(name, in: directory) { voices.contains($0) }
+        }
+        type("Dna")
+        XCTAssertEqual(directory.names, ["Dna", "Yossi"])
+        type("dana")
+        type(" Dana ")
+        XCTAssertEqual(directory.names, ["Dana", "Yossi"])
+        XCTAssertEqual(SpeakerIdentitySettings(defaults: defaults).myName, "Dana")
+        // Leaving the field again without a change.
+        directory.remove("Dana")
+        type("Dana")
+        XCTAssertEqual(directory.names, ["Yossi"])
+        // One that was there before isn't this field's to remove.
+        type("Yossi")
+        type("Dana")
+        XCTAssertEqual(directory.names, ["Dana", "Yossi"])
+        voices = ["Dana"]
+        type("Dana Cohen")
+        XCTAssertEqual(directory.names, ["Dana", "Dana Cohen", "Yossi"], "Mila recognizes Dana's voice")
+    }
 }
