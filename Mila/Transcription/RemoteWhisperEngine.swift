@@ -145,18 +145,27 @@ actor RemoteWhisperEngine: RemoteTranscribing {
             return (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
 
-        /// Pull a human-readable `error.message` out of an OpenAI-style error
-        /// body, falling back to a trimmed prefix of the raw body.
+        /// Pull the human-readable message out of an error body, falling back
+        /// to a trimmed prefix of the raw body.
         private static func shortMessage(from body: String) -> String? {
             let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
             if let data = trimmed.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let error = obj["error"] as? [String: Any],
-               let message = error["message"] as? String {
-                return message
+               let json = try? JSONSerialization.jsonObject(with: data),
+               let message = message(in: json) {
+                return String(message.prefix(200))
             }
             return String(trimmed.prefix(200))
+        }
+
+        /// OpenAI says `{"error": {"message": …}}`, other servers
+        /// `{"error": …}`, `{"message": …}`, or FastAPI's `{"detail": …}` and
+        /// `{"detail": [{"msg": …}]}`.
+        private static func message(in json: Any) -> String? {
+            if let text = json as? String { return text.isEmpty ? nil : text }
+            if let list = json as? [Any] { return list.lazy.compactMap(message(in:)).first }
+            guard let object = json as? [String: Any] else { return nil }
+            return ["error", "message", "detail", "msg"].lazy.compactMap { object[$0].flatMap(message(in:)) }.first
         }
     }
 

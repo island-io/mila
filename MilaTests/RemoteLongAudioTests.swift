@@ -245,6 +245,18 @@ final class RemotePieceTranscriptionTests: XCTestCase {
         XCTAssertEqual(fixture.server.requestCount, 1)
     }
 
+    func test_only_the_message_of_a_server_error_is_shown() {
+        for body in [#"{"error": {"message": "No such model", "type": "invalid_request_error"}}"#,
+                     #"{"error": "No such model"}"#,
+                     #"{"message": "No such model", "code": 404}"#,
+                     #"{"detail": "No such model"}"#,
+                     #"{"detail": [{"loc": ["body", "model"], "msg": "No such model"}]}"#] {
+            let shown = RemoteWhisperEngine.RemoteError.http(status: 404, body: body).errorDescription ?? ""
+            XCTAssertTrue(shown.contains("No such model"), shown)
+            XCTAssertFalse(shown.contains("{"), shown)
+        }
+    }
+
     /// A stretch of exact digital silence inside a real recording is not
     /// uploaded — `upload` would refuse it as "no audio was captured" and
     /// fail a perfectly good recording.
