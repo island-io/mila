@@ -895,6 +895,9 @@ final class LiveSpeakerDiarizer: ObservableObject {
         struct ReadyMsg: Decodable { let ready: Bool? }
         if let ready = try? JSONDecoder().decode(ReadyMsg.self, from: data), ready.ready == true {
             isReady = true
+            // Now, not when `launchDaemon` notices: a line said in between
+            // would get ahead of the ones that waited.
+            endStart()
             return
         }
         guard !pending.isEmpty else {

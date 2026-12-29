@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import Mila
 
@@ -73,6 +74,26 @@ final class LiveSpeakerLabelTests: XCTestCase {
         await diarizer.awaitPending()
         XCTAssertEqual(diarizer.intervals.map(\.start), [0, 3, 6])
         XCTAssertEqual(diarizer.intervals.map(\.speaker), ["SPEAKER_00", "SPEAKER_01", "SPEAKER_00"])
+    }
+
+    /// Nobody gets ahead of the lines that waited, not even by speaking the
+    /// moment the helper is ready.
+    func test_what_waited_comes_before_what_is_said_once_the_helper_is_ready() async {
+        let diarizer = LiveSpeakerDiarizer()
+        defer { diarizer.stop() }
+        let session = diarizer.beginSession()
+        say(diarizer, at: 0)
+        say(diarizer, at: 3)
+        var spoken: Task<Void, Never>?
+        let ready = diarizer.$isReady.filter { $0 }.first().sink { _ in
+            spoken = Task { @MainActor in self.say(diarizer, at: 6) }
+        }
+        await launch(diarizer, answersThree, session: session)
+        await spoken?.value
+        await diarizer.awaitPending()
+        XCTAssertEqual(diarizer.intervals.map(\.start), [0, 3, 6])
+        XCTAssertEqual(diarizer.intervals.map(\.speaker), ["SPEAKER_00", "SPEAKER_01", "SPEAKER_00"])
+        ready.cancel()
     }
 
     /// Stop never waits for a helper that is still loading, and what waited
