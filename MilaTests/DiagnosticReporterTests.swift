@@ -231,6 +231,20 @@ final class DiagnosticReporterTests: XCTestCase {
         XCTAssertEqual(scoped["llm.openai.baseURL"] as? String, "https://models.example.com/v1")
     }
 
+    /// Without "https://" it was in the report as typed, password included.
+    func test_scopedSettings_reports_an_address_only_when_it_is_a_full_one() {
+        for key in ["remote.endpoint", "llm.openai.baseURL"] {
+            for typed in ["me:not-real@asr.example.com/v1", "asr.example.com/v1", "ftp://me:not-real@asr.example.com",
+                          "https://me:12/not-real@asr.example.com", "https://me:12#not-real@asr.example.com",
+                          "https://"] {
+                XCTAssertEqual(DiagnosticReporter.scopedSettings(from: [key: typed])[key] as? String,
+                               "<\(typed.count) chars>", typed)
+            }
+            XCTAssertEqual(DiagnosticReporter.scopedSettings(from: [key: "http://localhost:11434/v1"])[key] as? String,
+                           "http://localhost:11434/v1")
+        }
+    }
+
     func test_buildReport_has_no_folder_names() async throws {
         let folder = try XCTUnwrap(store.createFolder("Acme layoffs"))
         store.add(Recording(title: "Demo", duration: 1, source: .microphone, audioFileName: "demo.wav", folder: folder))

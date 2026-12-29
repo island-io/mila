@@ -239,6 +239,9 @@ enum DiagnosticReporter {
         "selectedModelName", "transcription.backend", "whatsNew.lastSeenVersion"
     ]
 
+    /// Those of them that are a server's address, as the user typed it.
+    private static let addressSettings: Set<String> = ["llm.openai.baseURL", "remote.endpoint"]
+
     /// The `settings.json` payload for a defaults dictionary. Pure, so the
     /// tests can feed it a synthetic dictionary instead of the real
     /// `UserDefaults.standard`.
@@ -252,7 +255,9 @@ enum DiagnosticReporter {
     ///     names folders and projects: reported as set / not set;
     ///   - what is in `plainTextSettings` is there as it is, except that
     ///     the user's home folder and what an address can carry besides the
-    ///     server (a password, a token) are left out;
+    ///     server (a password, a token) are left out. An address that isn't
+    ///     a full one is reported as its length, because nobody can say which
+    ///     part of it is the password;
     ///   - any other text is `<N chars>` and any other list `<N entries>`.
     ///     The length still shows whether a prompt is set and whether it is
     ///     the default's size;
@@ -268,6 +273,8 @@ enum DiagnosticReporter {
                 scoped[key] = "<redacted>"
             } else if key == "llm.summary.contextFile", let path = value as? String {
                 scoped[key] = path.isEmpty ? "<not set>" : "<set>"
+            } else if addressSettings.contains(key), let text = value as? String {
+                scoped[key] = serverOnly(text) ?? "<\(text.count) chars>"
             } else {
                 scoped[key] = reported(value, asText: plainTextSettings.contains(key))
             }
@@ -290,9 +297,16 @@ enum DiagnosticReporter {
 
     private static func withoutPersonalParts(_ text: String) -> String {
         guard text.contains("://") else { return (text as NSString).abbreviatingWithTildeInPath }
-        guard var address = URLComponents(string: text) else { return "<\(text.count) chars>" }
+        return serverOnly(text) ?? "<\(text.count) chars>"
+    }
+
+    /// Nil when it isn't a full address, or may have a password in the wrong place.
+    private static func serverOnly(_ text: String) -> String? {
+        guard var address = URLComponents(string: text), ["http", "https"].contains(address.scheme?.lowercased()),
+              address.host?.isEmpty == false, address.user != nil || !text.contains("@") else { return nil }
         (address.user, address.password, address.query, address.fragment) = (nil, nil, nil, nil)
-        return address.string ?? "<\(text.count) chars>"
+        guard let rest = address.string, !rest.contains("@"), !rest.contains("%40") else { return nil }
+        return rest
     }
 
     private static func writeLogs(at dir: URL) async throws {
