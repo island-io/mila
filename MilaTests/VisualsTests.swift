@@ -256,4 +256,27 @@ final class VisualsTests: XCTestCase {
         }
         XCTAssertTrue(all[3].contains("\"add a step\""))
     }
+
+    @MainActor
+    func test_the_users_general_instructions_come_before_the_format_and_the_change() throws {
+        let suite = "VisualsTests.style"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let llm = LLMSettings(defaults: defaults, apiKeyKeychainKey: suite)
+        let change = VisualsPrompt.change(current: [flow], showing: "s1", changes: [], request: "make it a list", isTyped: true)
+        XCTAssertEqual(VisualsAI.fullPrompt(change, llm: llm), change)
+
+        llm.drawingStyle = "Prefer timelines."
+        XCTAssertEqual(LLMSettings(defaults: defaults, apiKeyKeychainKey: suite).drawingStyle, "Prefer timelines.")
+        for prompt in [VisualsPrompt.first(), VisualsPrompt.update(current: [flow], changes: []),
+                       VisualsPrompt.again(current: [flow], changes: []), change] {
+            let full = VisualsAI.fullPrompt(prompt, llm: llm)
+            let style = try XCTUnwrap(full.range(of: "Prefer timelines."))
+            XCTAssertTrue(full.hasSuffix(prompt))
+            XCTAssertLessThan(style.upperBound, try XCTUnwrap(full.range(of: VisualsPrompt.format)).lowerBound)
+        }
+        llm.drawingStyle = " \n"
+        XCTAssertEqual(VisualsAI.fullPrompt(change, llm: llm), change)
+    }
 }

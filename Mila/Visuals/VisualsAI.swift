@@ -15,8 +15,7 @@ enum VisualsAI {
             do {
                 let answer = try await LLMRunner.run(
                     tool: tool,
-                    prompt: SummaryPromptContext.prompt(
-                        prompt, withContext: SummaryPromptContext.background(aboutMe: llm.aboutMe, file: nil)),
+                    prompt: fullPrompt(prompt, llm: llm),
                     transcript: transcript,
                     executablePathOverride: llm.executablePath.isEmpty ? nil : llm.executablePath,
                     model: llm.model(for: .summary, liveAI: liveAI),
@@ -35,6 +34,12 @@ enum VisualsAI {
                 throw error
             }
         }
+    }
+
+    @MainActor
+    static func fullPrompt(_ prompt: String, llm: LLMSettings) -> String {
+        SummaryPromptContext.prompt(VisualsPrompt.prompt(prompt, style: llm.drawingStyle),
+                                    withContext: SummaryPromptContext.background(aboutMe: llm.aboutMe, file: nil))
     }
 
     /// Drawing needs only the prompt. The transcript is other people's words,

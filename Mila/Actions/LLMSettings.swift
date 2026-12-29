@@ -418,6 +418,14 @@ final class LLMSettings: ObservableObject {
         }
     }
 
+    /// How every drawing should look, in the user's words. Empty: Mila's own way.
+    @Published var drawingStyle: String {
+        didSet {
+            guard drawingStyle != oldValue else { return }
+            defaults.set(drawingStyle, forKey: Keys.drawingStyle)
+        }
+    }
+
     /// The model the user picked. Empty means automatic, see `model(for:)`.
     @Published var modelName: String {
         didSet {
@@ -620,6 +628,7 @@ final class LLMSettings: ObservableObject {
         self.cliTimeout = (defaults.object(forKey: Keys.cliTimeout) as? Double) ?? Self.defaultTimeout
         self.extraArgs = defaults.string(forKey: Keys.extraArgs) ?? ""
         self.aboutMe = defaults.string(forKey: Keys.aboutMe) ?? ""
+        self.drawingStyle = defaults.string(forKey: Keys.drawingStyle) ?? ""
         self.modelName = defaults.string(forKey: Keys.modelName) ?? ""
         self.needsAutomaticAINotice = Self.migrateSwitches(in: defaults)
         self.automaticSince = (defaults.object(forKey: Keys.automaticSince) as? Double)
@@ -694,6 +703,7 @@ final class LLMSettings: ObservableObject {
         static let cliTimeout = "llm.cli.timeout"
         static let extraArgs = "llm.extraArgs"
         static let aboutMe = "llm.about"
+        static let drawingStyle = "llm.drawing.style"
         static let modelName = "llm.model"
         static let openAIProvider = "llm.openai.provider"
         static let openAIBaseURL = "llm.openai.baseURL"

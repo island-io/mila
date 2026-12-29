@@ -33,6 +33,7 @@ struct AISettingsPage: View {
                         .accessibilityIdentifier("ai.disconnect")
                 }
                 about
+                if liveAI.allowsVisuals { drawing }
                 outputLanguage
                 SettingsAdvanced(isExpanded: $showAdvanced) { AIAdvancedOptions() }
             }
@@ -48,17 +49,31 @@ struct AISettingsPage: View {
     }
 
     private var about: some View {
+        words("About you and your work",
+              note: "Names, projects and terms that help Mila get things right in every meeting.",
+              example: "For example: I work on Mila with Dana and Yossi. “Pine” is our new design.",
+              text: $settings.aboutMe, minHeight: 120, id: "ai.about")
+    }
+
+    private var drawing: some View {
+        words("How to draw",
+              note: "For every drawing Mila makes from now on. What you ask for on a drawing itself comes first.",
+              example: "For example: Prefer timelines. Hebrew titles. At most 3 slides.",
+              text: $settings.drawingStyle, minHeight: 60, id: "ai.drawing")
+    }
+
+    private func words(_ title: String, note: String, example: String, text: Binding<String>,
+                       minHeight: CGFloat, id: String) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("About you and your work")
+            Text(title)
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(Theme.ink)
-            SettingsNote("Names, projects and terms that help Mila get things right in every meeting.")
+            SettingsNote(note)
                 .padding(.top, 2)
                 .padding(.bottom, 9)
-            DraftTextBox(placeholder: "For example: I work on Mila with Dana and Yossi. “Pine” is our new design.",
-                         text: $settings.aboutMe, minHeight: 120)
-                .accessibilityLabel("About you and your work")
-                .accessibilityIdentifier("ai.about")
+            DraftTextBox(placeholder: example, text: text, minHeight: minHeight)
+                .accessibilityLabel(title)
+                .accessibilityIdentifier(id)
         }
         .padding(.vertical, 18)
         .overlay(alignment: .bottom) { SettingsLine() }
