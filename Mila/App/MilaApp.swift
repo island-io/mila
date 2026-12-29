@@ -3281,7 +3281,9 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         // Before the first await.
         beginShutdown()
         // Stop any active recording / dictation cleanly so AVAudioEngine and
-        // SCStream release the user's mic / screen-recording grant.
+        // SCStream release the user's mic / screen-recording grant. The next
+        // launch saves the recording from its audio and this note.
+        actions?.saveRecordingNote()
         await session?.cancelAll()
         // The cancel stops the dictation's live transcriber before its first
         // await, so no new live pass starts on the engine that

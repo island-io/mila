@@ -2299,6 +2299,11 @@ final class RecordingStore: ObservableObject {
                     """)
                 libraryLoadIssue = LibraryLoadIssue(kind: .unreadable, droppedRows: 0, backup: nil)
                 storeIsUnreadable = true
+            } else if recordingsDirectory == defaultRecordingsDirectory {
+                // Mila quit during the very first recording. Not in a folder
+                // the user chose, whose library may only be out of reach.
+                let recovered = recoverOrphanRecordings(onlyWithNote: true)
+                if recovered.isEmpty || persistNow() { removeUsedNotes() }
             }
             return
         }
@@ -2408,8 +2413,9 @@ final class RecordingStore: ObservableObject {
         if needsMigration || !recovered.isEmpty || damage != nil {
             // Re-write JSON without inline fullText / with recovered entries /
             // without the rows that could not be decoded (kept in `backup`).
-            persistNow()
+            guard persistNow() else { return }
         }
+        removeUsedNotes()
     }
 
     /// What `load()` could not read from `recordings.json`. `nil` when
@@ -2554,6 +2560,10 @@ final class RecordingStore: ObservableObject {
     /// for transcription. Returns the list of newly-added recordings so
     /// the caller can decide whether to re-persist.
     ///
+    /// A recording that was running has a `RecordingNote` beside its audio,
+    /// with its name, folder, language and the rest. Without one it is a
+    /// "Recovered recording".
+    ///
     /// Only files Mila named (`isMintedAudioFileName`) or a dropped row names
     /// are taken. A recovered row is transcribed, then compressed, which
     /// deletes its WAV, or auto-dropped when short and silent, which deletes
@@ -2585,13 +2595,17 @@ final class RecordingStore: ObservableObject {
     /// between saving the `.m4a` and deleting the `.wav`, and recovering it
     /// would add a duplicate sharing that recording's sidecars.
     @discardableResult
-    private func recoverOrphanRecordings(salvaged: [String: Salvage] = [:]) -> [Recording] {
+    private func recoverOrphanRecordings(salvaged: [String: Salvage] = [:],
+                                         onlyWithNote: Bool = false) -> [Recording] {
         let referenced = Set(recordings.map { $0.audioFileName })
         guard let entries = try? fileManager.contentsOfDirectory(
             at: recordingsDirectory,
             includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else { return [] }
+        usedNotes = entries.filter {
+            $0.pathExtension == RecordingNote.fileExtension && Self.isMintedAudioFileName($0.lastPathComponent)
+        }
         // Skip captures that hold no audio. The threshold is a byte count
         // rather than a decoded frame count on purpose: a genuinely crashed
         // recording has an UNFINALIZED header claiming zero frames while
@@ -2627,6 +2641,8 @@ final class RecordingStore: ObservableObject {
             // Same for a dropped row recovered here: the file it names takes
             // the base name, and another file sharing it is a leftover.
             if salvage == nil, salvagedBases.contains(baseName(name)) { continue }
+            let note = salvage == nil ? RecordingNote.load(for: url) : nil
+            if onlyWithNote, note == nil { continue }
             let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
             var recovered = Recording(
                 title: recoveryTitle(at: mtime),
@@ -2637,6 +2653,7 @@ final class RecordingStore: ObservableObject {
                 audioFileName: name,
                 status: .pending
             )
+            note?.apply(to: &recovered)
             recovered.voiceMemoUniqueID = salvage?.voiceMemoUniqueID
             recovered.voiceMemoFolderUUID = salvage?.voiceMemoFolderUUID
             if let text = try? String(contentsOf: transcriptURL(for: recovered), encoding: .utf8),
@@ -2675,6 +2692,16 @@ final class RecordingStore: ObservableObject {
             recordings.sort { $0.createdAt > $1.createdAt }
         }
         return added
+    }
+
+    /// The notes the last recovery found in the folder. Every one is used or
+    /// useless by then: its recording is saved, or has no audio.
+    private var usedNotes: [URL] = []
+
+    /// Only once `recordings.json` has what was in them.
+    private func removeUsedNotes() {
+        usedNotes.forEach { try? fileManager.removeItem(at: $0) }
+        usedNotes = []
     }
 
     /// Length in seconds of an audio file with a finished header, or 0 when

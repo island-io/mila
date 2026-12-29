@@ -114,6 +114,11 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 - `TranscriptionService.reprocess` is the one way to run a recording again from the UI: transcript, then summary, then name. The wish is kept as `PendingOrganizing.isRedo`, so it survives a relaunch and also runs while the AI doesn't work by itself; a run that is stopped or fails puts back what was still to do before it (`restoreRetranscriptionPriorState`). Asking for it ends what `RecordingOrganizer` is doing about the old transcript (`reprocessingStarted`), and a run that ends without a new one gives that its turn back (`rerunEndedWithoutTranscript`).
 - It never replaces a name the user typed: `Recording.isNamedByUser`, set by `RecordingStore.rename`. A name Mila gives must pass `byUser: false`. Replacing any other name shows a message with Undo, because rows from before the flag can't say who named them.
 
+### Quitting while recording
+
+- Quit doesn't save a running recording as Stop does: it closes the audio, and the next start recovers it. What only the running app knows (name, folder, language, source, app, meeting, whether the AI may have it) is in `RecordingNote`, a small file beside the audio, written at the start and when one of these changes. A new thing the user can set for a running recording goes in there too, or a quit loses it.
+- The note is removed only once the row is in `recordings.json`. Recovery reads it as untrusted: a bad one gives a plain "Recovered recording".
+
 ### Folders and the calendar event
 
 - `FolderSorter` sorts old recordings when the user asks, `RecordingOrganizer` files new ones. Whatever moves recordings for the AI must tell `FiledHistory` (`add` or `moved`), or each move reads as a correction by the user and is taught to the AI.

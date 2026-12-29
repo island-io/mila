@@ -86,6 +86,11 @@ final class RecordStartingStateTests: XCTestCase {
         try await super.tearDown()
     }
 
+    private func notes() -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: store.recordingsDirectory, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == RecordingNote.fileExtension }
+    }
+
     // MARK: - Success path
 
     /// The click must be visible BEFORE the bring-up finishes, and the
@@ -128,9 +133,13 @@ final class RecordStartingStateTests: XCTestCase {
         XCTAssertTrue(session.mic.isRunning)
         XCTAssertEqual(published.jobs, [.starting(.microphone), .recording(withSystemAudio: false)],
                        "one flip in, one flip out — the dropped clicks must not have published anything")
+        XCTAssertEqual(notes().count, 1, "what is known about it, in case Mila quits before Stop")
 
         await controller.stopRecording()
         await controller.awaitFinalizeTails()
+        store.waitForPendingWrites()
+        let isNoteGone = await waitUntil { notes().isEmpty }
+        XCTAssertTrue(isNoteGone)
         await service.waitForIdle()
         XCTAssertEqual(controller.activeJob, .none)
     }

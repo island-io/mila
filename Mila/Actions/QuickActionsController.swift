@@ -636,6 +636,55 @@ final class QuickActionsController: ObservableObject {
         await session.startFakeForTesting(outputURL: outputURL)
         claimLivePipeline()
         activeJob = .recording(withSystemAudio: false)
+        keepNote(beside: outputURL, source: .microphone)
+    }
+
+    // MARK: - If Mila quits before Stop
+
+    /// The note beside the running recording's audio.
+    private struct OpenNote {
+        let audio: URL
+        var note: RecordingNote
+        let isForAI: Bool
+        var changes: AnyCancellable?
+    }
+    private var openNote: OpenNote?
+
+    private func keepNote(beside audio: URL, source: RecordingSource, app: SCRunningApplication? = nil) {
+        let isForAI = pendingOrganizing(defaultTitle: "", nameIsTheUsers: false, folder: nil) != nil
+        openNote = OpenNote(audio: audio,
+                            note: RecordingNote(startedAt: Date(), source: source, language: "",
+                                                appName: app?.applicationName, appBundleID: app?.bundleIdentifier),
+                            isForAI: isForAI)
+        saveRecordingNote()
+        var changes = [$nextRecordingTitle.map { _ in () }.eraseToAnyPublisher(),
+                       $nextRecordingFolder.map { _ in () }.eraseToAnyPublisher(),
+                       languageSettings.objectWillChange.eraseToAnyPublisher()]
+        if let calendar { changes.append(calendar.objectWillChange.eraseToAnyPublisher()) }
+        // Not for every letter of a name.
+        openNote?.changes = Publishers.MergeMany(changes)
+            .debounce(for: .milliseconds(500), scheduler: DispatchQueue.main)
+            .sink { [weak self] in self?.saveRecordingNote() }
+    }
+
+    /// Writes down what is known about the running recording, for the next
+    /// launch in case this one ends before Stop. Also called when Mila quits.
+    func saveRecordingNote() {
+        guard let open = openNote else { return }
+        var note = open.note
+        note.language = languageSettings.current.rawValue
+        note.name = nextRecordingTitle
+        note.folder = nextRecordingFolder
+        note.invite = calendar?.cachedInvite(start: note.startedAt)
+        note.isForAI = open.isForAI && pendingOrganizing(defaultTitle: "", nameIsTheUsers: false, folder: nil) != nil
+        guard note != open.note else { return }
+        do {
+            try note.save(for: open.audio)
+            openNote?.note = note
+        } catch {
+            let ns = error as NSError
+            quickActionsLog.error("couldn't save the note of the running recording (\(ns.domain, privacy: .public) \(ns.code, privacy: .public))")
+        }
     }
 
     /// The meeting may have been added or moved a minute ago.
@@ -772,6 +821,8 @@ final class QuickActionsController: ObservableObject {
         remoteProbeTask = nil
         await session.cancelAll()
         activeJob = .none
+        if let audio = openNote?.audio { RecordingNote.remove(for: audio) }
+        openNote = nil
         for _ in 0..<200 where session.onLiveSamples != nil {   // ≤ 10 s
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
@@ -904,6 +955,7 @@ final class QuickActionsController: ObservableObject {
             if await abandonStartIfRequested(discarding: url) { return }
             claimLivePipeline()
             activeJob = .recording(withSystemAudio: withSystemAudio)
+            keepNote(beside: url, source: source)
             sleepGuard.preventIdleSleep(reason: "Mila is recording")
             startSilenceWatch(watching: source)
             armRemoteProbe()
@@ -1153,6 +1205,7 @@ final class QuickActionsController: ObservableObject {
             if await abandonStartIfRequested(discarding: url) { return }
             claimLivePipeline()
             activeJob = .recordingApp(processID: app?.processID, includeMic: includeMic)
+            keepNote(beside: url, source: source, app: app)
             sleepGuard.preventIdleSleep(reason: "Mila is recording")
             startSilenceWatch(watching: source)
             armRemoteProbe()
@@ -1234,6 +1287,9 @@ final class QuickActionsController: ObservableObject {
             quickActionsLog.log("stopRecording ignored — a stop is already in progress")
             return
         }
+        // Mila can still quit before the row is saved.
+        saveRecordingNote()
+        openNote = nil
         // Cleared where `activeJob` is released below — the point a new
         // recording may start — not by a `defer`: the live-pipeline drain
         // after that must not hold record starts off (issue #356).
@@ -1485,6 +1541,7 @@ final class QuickActionsController: ObservableObject {
         if ownsLivePipeline { drainingID = recording.id }
         defer { if drainingID == recording.id { drainingID = nil } }
         store.add(recording)
+        store.whenSaved { RecordingNote.remove(for: outputURL) }
         afterMeetings?.prepare(recording.id)
         // The live sidecar is deliberately NOT closed here. `finish()`
         // publishes `completed` + `final_recording_id`, and that pair is a
@@ -2652,7 +2709,7 @@ final class QuickActionsController: ObservableObject {
     }
 
     /// "Recording at 14:05", from when it started.
-    static func defaultTitle(startedAt start: Date) -> String {
+    nonisolated static func defaultTitle(startedAt start: Date) -> String {
         "Recording at \(start.formatted(date: .omitted, time: .shortened))"
     }
 

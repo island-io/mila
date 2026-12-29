@@ -113,6 +113,12 @@ final class CalendarEvents: ObservableObject {
         return MeetingInvite(event)
     }
 
+    /// The meeting a running recording is of, by what is known now.
+    func cachedInvite(start: Date) -> MeetingInvite? {
+        guard case .one(let event) = cachedMatch(start: start) else { return nil }
+        return MeetingInvite(event)
+    }
+
     /// The event for a recording. Looks again when today's list doesn't
     /// cover it, or when `fresh` (before emailing the guests).
     func match(for recording: Recording, fresh: Bool = false) async throws -> CalendarEvent.Match {
