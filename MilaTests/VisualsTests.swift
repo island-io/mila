@@ -212,6 +212,47 @@ final class VisualsTests: XCTestCase {
         }
     }
 
+    /// In a window of 1000 by 700 and one 620 wide, text was 8 points.
+    func test_text_is_never_small_and_the_room_is_used() {
+        let words = "Is this refund over the limit"
+        var process = chain(12)
+        process.nodes[2].isQuestion = true
+        process.nodes[2].text = words
+        let list = Slide(id: "l", kind: .list, title: "L", items: (0..<10).map { .init(id: "\($0)", text: words) })
+        var dates = list, side = list
+        dates.kind = .timeline
+        side.kind = .timeline
+        side.items = Array(list.items.prefix(4))
+        for size in [CGSize(width: 700, height: 292), CGSize(width: 564, height: 242)] {
+            for slide in layoutSamples + [process, list, dates, side] {
+                let layout = SlideLayout(slide, in: size)
+                XCTAssertGreaterThanOrEqual(layout.smallestFont * layout.scale, 11.99, "\(slide.id) \(slide.kind) \(size)")
+                XCTAssertEqual(layout.size.width * layout.scale, size.width, accuracy: 1)
+                XCTAssertGreaterThanOrEqual(layout.size.height * layout.scale, size.height - 1)
+            }
+        }
+        let few = SlideLayout(Slide(id: "f", kind: .list, title: "L", items: Array(list.items.prefix(2))),
+                              in: CGSize(width: 700, height: 242))
+        XCTAssertGreaterThan(few.smallestFont * few.scale, 16)
+    }
+
+    func test_a_question_stays_inside_its_diamond() throws {
+        for words in ["Over $500?", "Step number 2", "Is it done?", "Is it approved?", "Is it a refund over the limit?", "Step number 2 with words", "Does the customer have a contract with us already?"] {
+            let node = Slide.Node(id: "q", text: words, isQuestion: true)
+            let box = try XCTUnwrap(FlowLayout(Slide(id: "s", kind: .flow, title: "T", nodes: [node])).boxes.first)
+            let space = FlowLayout.words(node, in: box)
+            XCTAssertLessThanOrEqual(space.width / 2 / box.half.width + space.height / 2 / box.half.height, 1.001, words)
+            XCTAssertLessThanOrEqual(SlideMetrics.height(words, font: FlowLayout.font, weight: .medium,
+                                                         lineHeight: FlowLayout.lineHeight, width: space.width), space.height, words)
+            // As it is drawn, where small letters stand wider apart.
+            let small = SlideLayout.smallestText / FlowLayout.font
+            let drawn = (words as NSString).boundingRect(
+                with: CGSize(width: space.width * small, height: .greatestFiniteMagnitude), options: .usesLineFragmentOrigin,
+                attributes: [.font: NSFont.systemFont(ofSize: SlideLayout.smallestText, weight: .medium)])
+            XCTAssertLessThanOrEqual(drawn.height, space.height * small + 1, words)
+        }
+    }
+
     func test_a_step_added_at_the_end_leaves_the_others_in_place() {
         /// Which column and row each box is in.
         func places(_ slide: Slide, first count: Int) -> [[Int]] {

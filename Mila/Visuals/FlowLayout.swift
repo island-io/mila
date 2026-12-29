@@ -26,18 +26,27 @@ struct FlowLayout: Equatable {
         var label: CGPoint
     }
 
+    /// The size of the words in boxes and on arrows.
+    static let font: CGFloat = 21
+    static let lineHeight = font * 1.193
+    /// Half sizes. A box grows with its words.
     static let box = CGSize(width: 84, height: 48)
     static let diamond = CGSize(width: 86, height: 74)
-    static let margin: CGFloat = 30
-    static let titleSpace: CGFloat = 104
+    /// The space between two rows of boxes, on a slide with room for it and
+    /// on one without.
+    static let rowGap: CGFloat = 62, tightRowGap: CGFloat = 26
     /// A longer flow continues on the next band, or the text gets too small.
     static let longestBand = 6, foldedBand = 4
 
     private(set) var size = CGSize.zero
+    /// The smallest slide that holds this flow.
+    private(set) var needed = CGSize.zero
     private(set) var boxes: [Box] = []
     private(set) var arrows: [Arrow] = []
 
-    init(_ slide: Slide, isRightToLeft: Bool = false) {
+    /// `perBand` folds the flow after that many columns, and `page` is the
+    /// space to fill. Without them the flow decides both.
+    init(_ slide: Slide, isRightToLeft: Bool = false, perBand folded: Int? = nil, page: CGSize? = nil) {
         let nodes = slide.nodes
         guard !nodes.isEmpty else { return }
         let index = Dictionary(nodes.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -51,7 +60,8 @@ struct FlowLayout: Equatable {
 
         // Bands: a long flow is folded, each part below the one before it.
         let levelCount = levels.max()! + 1
-        let bands = levelCount <= Self.longestBand ? 1 : (levelCount + Self.foldedBand - 1) / Self.foldedBand
+        let foldedBand = folded ?? Self.foldedBand
+        let bands = levelCount <= folded ?? Self.longestBand ? 1 : (levelCount + foldedBand - 1) / foldedBand
         let perBand = bands == 1 ? levelCount : (levelCount + bands - 1) / bands
         var firstRow = 0
         for band in 0..<bands {
@@ -66,21 +76,72 @@ struct FlowLayout: Equatable {
         // Walks need room: between the rows they run through, and in the gaps
         // between columns where they turn.
         let walks = edges.filter { !Self.isDirect($0, columns: columns, rows: rows) }
-        var lanes: [Int: Int] = [:]
-        for walk in walks { lanes[Self.gap(walk, columns: columns, rows: rows), default: 0] += 1 }
-        let isWalkLabeled = walks.contains { $0.edge.label != nil }
-        let rowHeight = 158 + CGFloat(max(0, (lanes.values.max() ?? 0) - 1)) * 22 + (isWalkLabeled ? 20 : 0)
+        var lanes: [Int: Int] = [:], labeled = Set<Int>()
+        for walk in walks {
+            let gap = Self.gap(walk, columns: columns, rows: rows)
+            lanes[gap, default: 0] += 1
+            if walk.edge.label != nil { labeled.insert(gap) }
+        }
+        let halves = nodes.map(Self.half)
 
-        let longest = edges.filter { columns[$0.to] == columns[$0.from] + 1 }.compactMap { $0.edge.label?.count }.max() ?? 0
-        let columnWidth = max(222, Self.box.width * 2 + CGFloat(longest) * 11 + 26 + (walks.isEmpty ? 0 : 30))
-        let columnCount = max(4, perBand)
-        let width = max(1100, CGFloat(columnCount) * columnWidth + Self.margin * 2)
-        let pitch = (width - Self.margin * 2) / CGFloat(columnCount)
+        // Each column is as wide as its widest box. What the page has on top
+        // of that goes to the spaces between them.
+        let columnCount = folded == nil ? max(4, perBand) : perBand
+        let columnHalves = (0..<columnCount).map { column in
+            nodes.indices.filter { columns[$0] == column }.map { halves[$0].width }.max() ?? Self.box.width
+        }
+        let columnGaps = (0..<columnCount - 1).map { column -> CGFloat in
+            let label = edges.filter { columns[$0.from] == column && columns[$0.to] == column + 1 }.compactMap { $0.edge.label?.count }.max()
+            let turns = walks.contains { columns[$0.from] == column || columns[$0.to] == column + 1 }
+            return max(walks.isEmpty ? 42 : 48, label.map { CGFloat($0) * 11 + 26 + (turns ? 20 : 0) } ?? 0)
+        }
+        let side: CGFloat = walks.isEmpty ? 24 : 46
+        let neededWidth = columnHalves.reduce(0) { $0 + $1 * 2 } + columnGaps.reduce(0, +) + side * 2
+        let width = page.map { max($0.width, neededWidth) } ?? max(1100, neededWidth)
+        // The outer spaces get half of what each one inside gets.
+        let spread = (width - neededWidth) / CGFloat(columnCount)
+        var columnCenters = [side + spread / 2 + columnHalves[0]]
+        for column in 1..<max(1, columnCount) {
+            columnCenters.append(columnCenters[column - 1] + columnHalves[column - 1] + columnGaps[column - 1] + spread + columnHalves[column])
+        }
+
+        // Each row is as high as its highest box, and the space between them
+        // shrinks before the slide has to get higher.
+        let rowNumbers = rows.min()!...rows.max()!
+        let rowHalves = Dictionary(uniqueKeysWithValues: rowNumbers.map { row in
+            (row, nodes.indices.filter { rows[$0] == row }.map { halves[$0].height }.max() ?? Self.box.height)
+        })
+        func lanesHeight(_ gap: Int) -> CGFloat {
+            CGFloat(max(0, lanes[gap, default: 0] - 1)) * 22 + (labeled.contains(gap) ? 20 : 0)
+        }
+        let innerGaps = rowNumbers.dropLast().map { $0 * 2 + 1 }
+        let outerHeight = [rowNumbers.lowerBound * 2 - 1, rowNumbers.upperBound * 2 + 1]
+            .filter { lanes[$0] != nil }.reduce(0) { $0 + lanesHeight($1) + 20 }
+        let titleSpace = SlideMetrics.titleTop(page?.height) + 64
+        let fixed = titleSpace + rowHalves.values.reduce(0) { $0 + $1 * 2 } + innerGaps.reduce(0) { $0 + lanesHeight($1) } + outerHeight + 20
+        needed = CGSize(width: neededWidth, height: fixed + CGFloat(innerGaps.count) * Self.tightRowGap)
+        let rowGap = page.map { page in
+            min(Self.rowGap, max(Self.tightRowGap, (page.height - fixed) / CGFloat(max(1, innerGaps.count))))
+        } ?? Self.rowGap
+
+        var rowCenters = [rowNumbers.lowerBound: CGFloat(0)]
+        for row in rowNumbers.dropFirst() {
+            rowCenters[row] = rowCenters[row - 1]! + rowHalves[row - 1]! + rowGap + lanesHeight(row * 2 - 1) + rowHalves[row]!
+        }
+        /// The middle of the space a walk runs through (`gap`).
+        func middle(ofGap gap: Int) -> CGFloat {
+            let above = Int((Double(gap) / 2).rounded(.down)), space = lanesHeight(gap)
+            if above < rowNumbers.lowerBound {
+                return rowCenters[above + 1]! - rowHalves[above + 1]! - 20 - space / 2
+            }
+            let isLast = above == rowNumbers.upperBound
+            return rowCenters[above]! + rowHalves[above]! + (isLast ? 20 : rowGap / 2) + space / 2
+        }
 
         boxes = nodes.indices.map { i in
             Box(id: nodes[i].id,
-                center: CGPoint(x: Self.margin + pitch * (CGFloat(columns[i]) + 0.5), y: CGFloat(rows[i]) * rowHeight),
-                half: nodes[i].isQuestion ? Self.diamond : Self.box)
+                center: CGPoint(x: columnCenters[columns[i]], y: rowCenters[rows[i]]!),
+                half: halves[i])
         }
         var used: [String: Int] = [:]
         arrows = edges.map { link in
@@ -94,12 +155,61 @@ struct FlowLayout: Equatable {
                 return CGFloat(used[name]! - 1)
             }
             // Several walks share the space evenly.
-            let y = CGFloat(gap) * rowHeight / 2 + (next("gap\(gap)") - CGFloat(lanes[gap]! - 1) / 2) * 22
+            let y = middle(ofGap: gap) + (next("gap\(gap)") - CGFloat(lanes[gap]! - 1) / 2) * 22
             return walk(link, y: y, out: next("out\(columns[link.from])"), into: next("in\(columns[link.to])"))
         }
 
-        place(width: width)
+        place(width: width, height: page?.height, titleSpace: titleSpace)
         if isRightToLeft { mirror() }
+    }
+
+    // MARK: Words
+
+    /// How large a box has to be for its words.
+    private static func half(_ node: Slide.Node) -> CGSize {
+        func words(_ width: CGFloat) -> CGSize {
+            let height = SlideMetrics.height(node.text, font: font, weight: .medium, lineHeight: lineHeight, width: width)
+            return CGSize(width: width, height: height)
+        }
+        let word = widestWord(node)
+        guard node.isQuestion else {
+            let text = words(max(150, word))
+            return CGSize(width: text.width / 2 + 9, height: max(box.height, text.height / 2 + 9))
+        }
+        // In a diamond, text is as wide and high as its corners allow. The
+        // best number of lines is the one with the smallest diamond.
+        let sizes = questionWidths(node).map { width -> CGSize in
+            let text = words(width)
+            let half = max(diamond.width, text.width / 2 + (text.height + 10) / 2 / diamondShape + 4)
+            return CGSize(width: half, height: max(diamond.height, half * diamondShape))
+        }
+        return sizes.min { $0.width < $1.width } ?? diamond
+    }
+
+    /// Up to the longest word, so that none is broken.
+    private static func widestWord(_ node: Slide.Node) -> CGFloat {
+        min(230, SlideMetrics.widestWord(node.text, font: font, weight: .medium) / SlideMetrics.spare + 1)
+    }
+
+    /// The widths tried for the words of a question. The diamond is made for
+    /// one of them, so one of them always fits.
+    private static func questionWidths(_ node: Slide.Node) -> [CGFloat] {
+        Array(stride(from: max(80, widestWord(node)), through: 240, by: 10))
+    }
+
+    /// A diamond's height for its width.
+    private static let diamondShape: CGFloat = 0.68
+
+    /// Where a box's words go: all of a box, and the widest part of a diamond
+    /// that is high enough for them.
+    static func words(_ node: Slide.Node, in box: Box) -> CGSize {
+        guard node.isQuestion else { return CGSize(width: box.half.width * 2 - 18, height: box.half.height * 2 - 6) }
+        let widths = questionWidths(node)
+        let fits = widths.last { width in
+            let height = SlideMetrics.height(node.text, font: font, weight: .medium, lineHeight: lineHeight, width: width)
+            return width / 2 / box.half.width + (height + 10) / 2 / box.half.height <= 1
+        } ?? widths[0]
+        return CGSize(width: fits, height: 2 * box.half.height * (1 - fits / 2 / box.half.width))
     }
 
     // MARK: Order
@@ -194,15 +304,15 @@ struct FlowLayout: Equatable {
     // MARK: On the page
 
     /// The straight-on row keeps one height for as long as everything fits.
-    private mutating func place(width: CGFloat) {
+    private mutating func place(width: CGFloat, height page: CGFloat?, titleSpace: CGFloat) {
         let ys = boxes.flatMap { [$0.frame.minY, $0.frame.maxY] } + arrows.flatMap { $0.points.map(\.y) }
         let top = ys.min()!, bottom = ys.max()!
-        var height = width * 0.532
+        var height = page ?? width * 0.532
         var shift = height * 0.56
-        shift = max(shift, Self.titleSpace - top)
-        if bottom + shift > height - 24 {
-            shift = max(Self.titleSpace - top, height - 24 - bottom)
-            height = max(height, bottom + shift + 24)
+        shift = max(shift, titleSpace - top)
+        if bottom + shift > height - 20 {
+            shift = max(titleSpace - top, height - 20 - bottom)
+            height = max(height, bottom + shift + 20)
         }
         move { CGPoint(x: $0.x, y: $0.y + shift) }
         size = CGSize(width: width, height: height)

@@ -253,15 +253,23 @@ struct VisualsControls: View {
     let place: VisualsPlace
     /// Lines said since the drawing, for a running recording.
     var newLines = 0
+    @State private var isWide = false
 
     var body: some View {
         if place == .present {
             buttons
         } else {
-            VStack(alignment: .leading, spacing: 12) {
+            // On one line where there is room: the drawing gets the height.
+            // One layout or the other, so the field keeps its text and focus.
+            let layout = isWide && place == .past
+                ? AnyLayout(HStackLayout(alignment: .bottom, spacing: 8))
+                : AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            layout {
                 if visuals.hasSlides { ChangeField(visuals: visuals) }
-                buttons
+                buttons.fixedSize(horizontal: isWide && place == .past, vertical: false)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: Bool.self) { $0.size.width >= 660 } action: { isWide = $0 }
         }
     }
 

@@ -1,20 +1,21 @@
 import SwiftUI
 
-/// Draws one slide, as large as its space allows. Everything is laid out in
-/// the slide's own 1240-wide space and scaled, so a slide looks the same in the
-/// page and in the Present window.
+/// Draws one slide in the space there is (`SlideLayout`), in the page and in
+/// the Present window.
 struct SlideView: View {
     let slide: Slide?
     /// New or changed parts, drawn in green (`SlideChanges`).
     var changed: Set<String> = []
 
     var body: some View {
-        let content = slide.map { SlideContent(slide: $0, changed: changed) }
         GeometryReader { space in
-            if let content {
-                let scale = max(0.01, min(space.size.width / content.size.width, space.size.height / content.size.height))
-                content.body(scale: scale, spare: (space.size.width - content.size.width * scale) / 2)
-                    .frame(width: space.size.width, height: space.size.height)
+            if let slide {
+                let content = SlideContent(layout: SlideLayout(slide, in: space.size), changed: changed)
+                if content.layout.scrolls(in: space.size) {
+                    ScrollView(.vertical) { content.body }
+                } else {
+                    content.body
+                }
             } else {
                 Text("The drawing appears here")
                     .font(.system(size: min(30, space.size.width / 40 + 6)))
@@ -32,53 +33,24 @@ struct SlideView: View {
 /// right-to-left slides.
 @MainActor
 private struct SlideContent {
-    let slide: Slide
+    let layout: SlideLayout
     let changed: Set<String>
-    let size: CGSize
-    private let isRTL: Bool
-    private let flow: FlowLayout?
-    private let rows: SlideMetrics.Rows?
-    private var isTallTimeline: Bool { slide.kind == .timeline && slide.items.count > 5 }
+    private var slide: Slide { layout.slide }
+    private var size: CGSize { layout.size }
+    private var isRTL: Bool { layout.isRTL }
 
-    init(slide: Slide, changed: Set<String>) {
-        self.slide = slide
-        self.changed = changed
-        isRTL = slide.isRightToLeft
-        let page = SlideMetrics.size
-        switch slide.kind {
-        case .flow:
-            let layout = FlowLayout(slide, isRightToLeft: isRTL)
-            (flow, rows, size) = (layout, nil, layout.boxes.isEmpty ? page : layout.size)
-        case .list:
-            let measured = SlideMetrics.rows(slide.items.map(\.text), width: page.width - 164)
-            (flow, rows, size) = (nil, measured, CGSize(width: page.width, height: measured.height))
-        case .timeline where slide.items.count > 5:
-            let measured = SlideMetrics.rows(slide.items.map(Self.oneLine), width: page.width - 390, sizes: [28, 25, 22])
-            (flow, rows, size) = (nil, measured, CGSize(width: page.width, height: measured.height))
-        case .timeline, .text:
-            (flow, rows, size) = (nil, nil, page)
-        }
-    }
-
-    private static func oneLine(_ item: Slide.Item) -> String {
-        [item.text, item.who].compactMap { $0 }.joined(separator: "  ")
-    }
-
-    /// `spare` is the empty space on each side of a slide in a wider frame.
-    /// The text starts at the frame's edge; only a flow stays in the middle.
-    func body(scale: CGFloat, spare: CGFloat) -> some View {
-        let toEdge = isRTL ? spare : -spare
+    var body: some View {
+        let scale = layout.scale
         return ZStack(alignment: .topLeading) {
-            title(scale).offset(x: slide.kind == .flow ? toEdge : 0)
+            title(scale)
             switch slide.kind {
             case .flow: flowView(scale)
             case .list: listView(scale)
-            case .timeline: if isTallTimeline { tallTimeline(scale) } else { timeline(scale) }
+            case .timeline: if let timeline = layout.timeline { timelineView(timeline, scale) } else { tallTimeline(scale) }
             case .text: textView(scale)
             }
         }
         .frame(width: size.width * scale, height: size.height * scale, alignment: .topLeading)
-        .offset(x: slide.kind == .flow ? 0 : toEdge)
     }
 
     // MARK: Text
@@ -92,7 +64,7 @@ private struct SlideContent {
         let frame = isRTL && !isCentered ? mirrored(box) : box
         // SwiftUI adds space between lines on top of the font's own height.
         let spacing = font * (leading - 1.193)
-        return Text(verbatim: string)
+        return Text(verbatim: string.directed(in: isRTL))
             .font(.system(size: font * scale, weight: weight))
             .foregroundStyle(color)
             .lineSpacing(spacing * scale)
@@ -119,7 +91,7 @@ private struct SlideContent {
         let font = SlideMetrics.fitting(slide.title, in: CGSize(width: width, height: 60), from: size.width / 29,
                                         to: 24, weight: .bold, leading: 1.25)
         return text(slide.title, font, .bold, isHot(SlideChanges.titleKey) ? Theme.accent : Theme.ink,
-                    in: CGRect(x: 58, y: 40, width: width, height: 60), scale)
+                    in: CGRect(x: 58, y: SlideMetrics.titleTop(size.height), width: width, height: 60), scale)
             .accessibilityAddTraits(.isHeader)
     }
 
@@ -127,7 +99,7 @@ private struct SlideContent {
 
     @ViewBuilder
     private func flowView(_ scale: CGFloat) -> some View {
-        if let flow {
+        if let flow = layout.flow {
             let nodes = Dictionary(slide.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             // Changed arrows last, so they are on top where two meet.
             let arrows = flow.arrows.filter { !isHot($0) } + flow.arrows.filter { isHot($0) }
@@ -150,9 +122,8 @@ private struct SlideContent {
 
     private func boxView(_ node: Slide.Node, _ box: FlowLayout.Box, _ scale: CGFloat) -> some View {
         let hot = isHot(node.id)
-        // A diamond's text has only its middle.
-        let inside = node.isQuestion ? CGSize(width: 118, height: 74) : CGSize(width: 150, height: 86)
-        let font = SlideMetrics.fitting(node.text, in: inside, from: 21, to: 12, weight: .medium, leading: 1.19)
+        let inside = FlowLayout.words(node, in: box)
+        let font = SlideMetrics.fitting(node.text, in: inside, from: FlowLayout.font, to: 12, weight: .medium, leading: 1.193)
         let shape = NodeShape(isDiamond: node.isQuestion, corner: 14 * scale)
         return ZStack(alignment: .topLeading) {
             shape.fill(hot ? Theme.softFill : node.isQuestion ? Theme.hover : Theme.background)
@@ -167,8 +138,8 @@ private struct SlideContent {
     }
 
     private func labelView(_ label: String, _ arrow: FlowLayout.Arrow, _ scale: CGFloat) -> some View {
-        Text(verbatim: label)
-            .font(.system(size: 21 * scale, weight: .semibold))
+        Text(verbatim: label.directed(in: isRTL))
+            .font(.system(size: FlowLayout.font * scale, weight: .semibold))
             .foregroundStyle(isHot(arrow) ? Theme.accent : Theme.muted)
             .lineLimit(1)
             .fixedSize()
@@ -181,7 +152,7 @@ private struct SlideContent {
 
     @ViewBuilder
     private func listView(_ scale: CGFloat) -> some View {
-        if let rows {
+        if let rows = layout.rows {
             ForEach(Array(zip(slide.items, rows.tops)), id: \.0.id) { item, top in
                 let color = isHot(item.id) ? Theme.accent : Theme.ink
                 dot(CGPoint(x: 74, y: top + rows.font * 0.62), radius: 8, color, scale)
@@ -192,9 +163,9 @@ private struct SlideContent {
     }
 
     private func textView(_ scale: CGFloat) -> some View {
-        let box = CGRect(x: 58, y: SlideMetrics.firstRow, width: size.width - 116, height: size.height - SlideMetrics.firstRow - 36)
-        let font = SlideMetrics.fitting(slide.text, in: box.size, from: 40, to: 22, weight: .regular, leading: 1.4)
-        return text(slide.text, font, .regular, isHot(SlideChanges.textKey) ? Theme.accent : Theme.ink,
+        let top = SlideMetrics.firstRow(size)
+        let box = CGRect(x: 58, y: top, width: size.width - 116, height: size.height - top)
+        return text(slide.text, layout.textFont, .regular, isHot(SlideChanges.textKey) ? Theme.accent : Theme.ink,
                     in: box, leading: 1.4, scale)
     }
 
@@ -202,21 +173,18 @@ private struct SlideContent {
 
     /// Up to five events side by side.
     @ViewBuilder
-    private func timeline(_ scale: CGFloat) -> some View {
-        let y: CGFloat = 330, width = (size.width - 100) / CGFloat(max(1, slide.items.count))
+    private func timelineView(_ timeline: SlideLayout.Timeline, _ scale: CGFloat) -> some View {
+        let y = timeline.line, width = SlideLayout.timelineColumn(size, count: slide.items.count)
         Capsule().fill(Theme.line)
             .frame(width: (size.width - 120) * scale, height: 6 * scale)
             .offset(x: 60 * scale, y: (y - 3) * scale)
         ForEach(Array(slide.items.enumerated()), id: \.element.id) { index, item in
             let x = 64 + width * CGFloat(index), inner = width - 22
             let color = isHot(item.id) ? Theme.accent : Theme.ink
-            let when = item.when ?? "", space = CGSize(width: inner, height: item.who == nil ? 236 : 200)
-            let date = SlideMetrics.fitting(when, in: CGSize(width: inner, height: 84), from: 31, to: 18, weight: .bold, leading: 1.2)
-            let dateHeight = SlideMetrics.height(when, font: date, weight: .bold, lineHeight: date * 1.2, width: inner)
-            let font = SlideMetrics.fitting(item.text, in: space, from: 26, to: 17, weight: .medium, leading: 1.27)
-            let height = SlideMetrics.height(item.text, font: font, weight: .medium, lineHeight: font * 1.27, width: inner)
+            let when = item.when ?? "", font = timeline.font
+            let dateHeight = timeline.dateHeights[index], height = timeline.heights[index]
             dot(CGPoint(x: x + 13, y: y), radius: 13, Theme.accent, scale)
-            text(when, date, .bold, color, in: CGRect(x: x, y: y - 34 - dateHeight, width: inner, height: dateHeight + 4), leading: 1.2, scale)
+            text(when, timeline.dateFont, .bold, color, in: CGRect(x: x, y: y - 34 - dateHeight, width: inner, height: dateHeight + 4), leading: 1.2, scale)
             text(item.text, font, isHot(item.id) ? .semibold : .regular, color,
                  in: CGRect(x: x, y: y + 36, width: inner, height: height + 4), leading: 1.27, scale)
             if let who = item.who {
@@ -229,27 +197,24 @@ private struct SlideContent {
     /// More events than fit side by side stand below each other.
     @ViewBuilder
     private func tallTimeline(_ scale: CGFloat) -> some View {
-        if let rows, let first = rows.tops.first, let last = rows.tops.last {
-            let middle = rows.font * 0.62, x: CGFloat = 288
+        if let rows = layout.rows, let first = rows.tops.first, let last = rows.tops.last {
+            let middle = rows.font * 0.62, dateWidth = layout.dateWidth, x = 58 + dateWidth + 24
             Capsule().fill(Theme.line)
                 .frame(width: 5 * scale, height: (last - first) * scale)
                 .offset(x: ((isRTL ? size.width - x : x) - 2.5) * scale, y: (first + middle) * scale)
             ForEach(Array(zip(slide.items, rows.tops)), id: \.0.id) { item, top in
                 let color = isHot(item.id) ? Theme.accent : Theme.ink
-                let when = item.when ?? ""
-                let date = SlideMetrics.fitting(when, in: CGSize(width: 200, height: rows.font * 1.3), from: rows.font, to: 15,
-                                                weight: .bold, leading: 1.3)
                 dot(CGPoint(x: x, y: top + middle), radius: 10, Theme.accent, scale)
-                text(when, date, .bold, color, in: CGRect(x: 58, y: top, width: 206, height: rows.font * 1.5), scale)
-                row(item, rows.font, color, in: CGRect(x: 324, y: top, width: size.width - 390, height: size.height - top), scale)
+                text(item.when ?? "", rows.font, .bold, color, in: CGRect(x: 58, y: top, width: dateWidth, height: size.height - top), scale)
+                row(item, rows.font, color, in: CGRect(x: x + 36, y: top, width: size.width - dateWidth - 184, height: size.height - top), scale)
             }
         }
     }
 
     private func row(_ item: Slide.Item, _ font: CGFloat, _ color: Color, in box: CGRect, _ scale: CGFloat) -> some View {
         let frame = isRTL ? mirrored(box) : box
-        let who = item.who.map { Text(verbatim: "  \($0)").foregroundStyle(Theme.muted) } ?? Text(verbatim: "")
-        return (Text(verbatim: item.text).foregroundStyle(color) + who)
+        let who = item.who.map { Text(verbatim: "  " + TextDirection.isolated($0)).foregroundStyle(Theme.muted) } ?? Text(verbatim: "")
+        return (Text(verbatim: item.text.directed(in: isRTL)).foregroundStyle(color) + who)
             .font(.system(size: font * scale))
             .lineSpacing(font * 0.107 * scale)
             .multilineTextAlignment(isRTL ? .trailing : .leading)
