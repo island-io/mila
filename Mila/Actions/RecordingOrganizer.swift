@@ -661,7 +661,7 @@ final class RecordingOrganizer: ObservableObject {
         static let marker = "###NAME_AND_FOLDER###"
 
         init(name: String = "", folder: String = "", newFolder: String = "") {
-            self.name = RecordingOrganizer.title(from: name)
+            self.name = RecordingOrganizer.recordingName(from: name)
             self.folder = RecordingOrganizer.title(from: folder)
             self.newFolder = String(RecordingOrganizer.title(from: newFolder).prefix(40))
         }
@@ -682,6 +682,14 @@ final class RecordingOrganizer: ObservableObject {
             .first { !$0.isEmpty } ?? ""
         let text = line.hasPrefix("#") ? String(line.drop { $0 == "#" }) : line
         return String(text.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`“”*_. ")).prefix(120))
+    }
+
+    /// A name for a recording, without the label a chatty answer puts ahead of
+    /// it. Empty when the line only introduces a list of names.
+    nonisolated static func recordingName(from raw: String) -> String {
+        let name = title(from: title(from: raw).replacingOccurrences(
+            of: #"^(?:here(?:['’]s| is) )?(?:an? |the )?(?:(?:suggested|proposed|meeting|recording) )*(?:title|name)\s*:"#, with: "", options: [.regularExpression, .caseInsensitive]))
+        return name.hasSuffix(":") ? "" : name
     }
 
     /// The existing folder this name means, ignoring case, spaces,

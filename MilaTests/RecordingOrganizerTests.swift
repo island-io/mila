@@ -505,6 +505,17 @@ final class RecordingOrganizerTests: XCTestCase {
         XCTAssertEqual(RecordingOrganizer.title(from: String(repeating: "a", count: 300)).count, 120)
     }
 
+    func test_a_label_is_not_part_of_the_name() {
+        for raw in ["**Suggested title:** \"Launch plan\"", "Suggested title: Launch plan", "Title: **Launch plan**",
+                    "Here's a title: **\"Launch plan\"**", "**Suggested title: \"Launch plan\"**"] {
+            XCTAssertEqual(RecordingOrganizer.recordingName(from: raw), "Launch plan", raw)
+        }
+        for name in ["Launch: the plan", "Naming the new product", "Domain name: what we pay"] {
+            XCTAssertEqual(RecordingOrganizer.recordingName(from: name), name)
+        }
+        XCTAssertEqual(RecordingOrganizer.recordingName(from: "A few options, from most to least literal:"), "")
+    }
+
     func test_an_answer_may_have_text_around_it() {
         let answer = RecordingOrganizer.Answer("Sure!\n```json\n{\"name\": \"Launch plan\", \"folder\": null}\n```")
         XCTAssertEqual(answer?.name, "Launch plan")

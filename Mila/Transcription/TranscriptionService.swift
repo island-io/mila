@@ -96,7 +96,17 @@ final class TranscriptionService: ObservableObject {
     /// is queued.
     @Published private(set) var preparingTranscriptIDs: Set<UUID> = []
     @Published private(set) var progress: Double = 0
-    @Published var lastError: String?
+    @Published var lastError: String? {
+        didSet { lastErrorTitle = Self.transcriptionErrorTitle }
+    }
+    /// The alert is shared: recording and importing report here too.
+    private(set) var lastErrorTitle = transcriptionErrorTitle
+    private static let transcriptionErrorTitle = "Couldn't transcribe"
+
+    func report(_ message: String, title: String) {
+        lastError = message
+        lastErrorTitle = title
+    }
 
     /// True while the underlying whisper engine is doing a "noticeable"
     /// first-time load — currently means a sibling `-encoder.mlmodelc`

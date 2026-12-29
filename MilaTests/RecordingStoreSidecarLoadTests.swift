@@ -56,4 +56,21 @@ final class RecordingStoreSidecarLoadTests: XCTestCase {
             XCTAssertEqual(r.fullText, expected[r.id])
         }
     }
+
+    func test_a_name_an_AI_left_Markdown_in_is_cleaned_once() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MilaTests-names-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = RecordingStore(rootDirectory: root)
+        var typed = Recording(title: "**Mine**", source: .microphone, audioFileName: "b.wav")
+        typed.isNamedByUser = true
+        first.add(Recording(title: "**Suggested title:** \"Launch plan\"", source: .microphone, audioFileName: "a.wav"))
+        first.add(typed)
+        first.add(Recording(title: "****", source: .microphone, audioFileName: "c.wav"))
+
+        _ = RecordingStore(rootDirectory: root)
+
+        let saved = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: root.appendingPathComponent("recordings.json"))) as? [[String: Any]]
+        XCTAssertEqual(Set((saved ?? []).compactMap { $0["title"] as? String }), ["Launch plan", "**Mine**", "****"])
+    }
 }

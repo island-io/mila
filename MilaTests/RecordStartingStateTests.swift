@@ -163,6 +163,9 @@ final class RecordStartingStateTests: XCTestCase {
         XCTAssertEqual(session.state, .idle)
         XCTAssertFalse(session.mic.isRunning, "the session tore its partial bring-up down")
         XCTAssertNotNil(service.lastError, "the failure is reported to the user, not swallowed")
+        XCTAssertEqual(service.lastErrorTitle, "Couldn't start recording")
+        service.lastError = "Transcription failed: no model"
+        XCTAssertEqual(service.lastErrorTitle, "Couldn't transcribe", "the next error has its own title")
         XCTAssertTrue(store.recordings.isEmpty, "nothing was captured, so nothing may be saved")
         XCTAssertEqual(published.jobs, [.starting(.microphone), .none])
 

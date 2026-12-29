@@ -1400,7 +1400,7 @@ struct MilaApp: App {
                 diarization: diarizationSettings
             )
         } catch {
-            transcription.lastError = "Could not build diagnostic report: \(error.localizedDescription)"
+            transcription.report(error.localizedDescription, title: "Couldn't make the diagnostic report")
         }
     }
 

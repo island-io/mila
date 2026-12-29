@@ -2395,6 +2395,14 @@ final class RecordingStore: ObservableObject {
                     .joinedFullText(segments: decoded[i].segments)
             }
         }
+        // Names older versions took from an AI's answer as they came:
+        // `**Suggested title:** "Launch plan"`.
+        for i in decoded.indices where decoded[i].title.contains("**") && !decoded[i].isNamedByUser {
+            let name = RecordingOrganizer.recordingName(from: decoded[i].title)
+            guard !name.isEmpty else { continue }
+            decoded[i].title = name
+            needsMigration = true
+        }
         self.recordings = decoded.sorted { $0.createdAt > $1.createdAt }
         // A row that could not be decoded is not in `recordings`, so its
         // audio counts as an orphan here and comes back as a "Recovered

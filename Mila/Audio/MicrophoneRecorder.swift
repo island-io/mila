@@ -19,7 +19,7 @@ enum MicrophoneError: Error, Equatable {
 }
 
 extension MicrophoneError: LocalizedError {
-    /// Shown verbatim in the "Could not start recording: …" banner, so it has
+    /// Shown verbatim under "Couldn't start recording", so it has
     /// to carry the diagnosis on its own. Without this conformance Foundation
     /// renders "The operation couldn't be completed. (Mila.MicrophoneError
     /// error 1.)" — which is all a user had to go on in #291.

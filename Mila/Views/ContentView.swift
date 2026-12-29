@@ -224,7 +224,7 @@ struct ContentView: View {
             if !Task.isCancelled { debouncedSearch = search }
         }
         .alert(
-            "Couldn't transcribe",
+            transcription.lastErrorTitle,
             isPresented: Binding(
                 get: { transcription.lastError != nil },
                 set: { if !$0 { transcription.lastError = nil } }

@@ -205,7 +205,7 @@ final class FolderSorter: ObservableObject {
             .sorted { ($1.1, $0.0) < ($0.1, $1.0) }
     }
 
-    var canUndo: Bool { job?.isOver == true }
+    var canUndo: Bool { job.map { $0.isOver && !$0.filed.isEmpty } ?? false }
 
     /// The last sort looked at everything that is in no folder now.
     var foundNoFolderForTheRest: Bool {
@@ -476,7 +476,10 @@ final class FolderSorter: ObservableObject {
     private func sortNext(_ job: Job, _ size: Int) async throws {
         let recordings = Array(remaining(job).prefix(size))
         let folders = available(job)
-        guard !folders.isEmpty else { return try finish() }
+        guard !folders.isEmpty else {
+            self.job?.misfits = Set(remaining(job).map(\.id))
+            return try finish()
+        }
         guard !recordings.isEmpty else { return try endOfList() }
         let list = recordings.enumerated().map { Self.describe($1, number: $0 + 1) }.joined(separator: "\n\n")
         let raw = try await call(filingPrompt(job, folders), list).answer(from: runLLM, llm: llm)
@@ -547,7 +550,8 @@ final class FolderSorter: ObservableObject {
         }
         let outcome = outcome(of: job)
         sorterLog.log("done: \(outcome.sorted, privacy: .public) of \(outcome.total, privacy: .public)")
-        guard outcome.sorted > 0 else {
+        // One that moved nothing is kept for what it says about the rest.
+        guard outcome.sorted > 0 || !outcome.misfits.isEmpty else {
             forget()
             self.outcome = outcome
             toasts.show(outcome.text, icon: .folder)
@@ -561,10 +565,11 @@ final class FolderSorter: ObservableObject {
         store.refile(cleared, removing: emptied)
         self.outcome = outcome
         show(.idle)
-        toasts.show(outcome.text, icon: .folder) { [weak self] in
+        let undo: @MainActor () -> Void = { [weak self] in
             guard self?.job?.id == job.id else { return }
             self?.undo()
         }
+        toasts.show(outcome.text, icon: .folder, undo: outcome.sorted > 0 ? undo : nil)
     }
 
     /// Folders this sort took the last recording out of. Ones that were empty

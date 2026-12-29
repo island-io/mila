@@ -473,9 +473,9 @@ final class QuickActionsController: ObservableObject {
         let used = store.currentUsageBytes()
         guard used >= storageSettings.limitBytes else { return false }
         let usedGB = Double(used) / 1_073_741_824.0
-        transcription.lastError = String(
+        transcription.report(String(
             format: "Storage limit reached (%.1f of %.0f GB used). Free up space or raise the limit in Settings ▸ Storage.",
-            usedGB, storageSettings.limitGigabytes)
+            usedGB, storageSettings.limitGigabytes), title: "Couldn't start recording")
         quickActionsLog.error("recording blocked — storage cap reached (used=\(used, privacy: .public) limit=\(storageSettings.limitBytes, privacy: .public))")
         return true
     }
@@ -919,7 +919,7 @@ final class QuickActionsController: ObservableObject {
             if withSystemAudio, SystemAudioRecorder.isPermissionError(error) {
                 screenRecordingPermissionMissing = true
             } else {
-                transcription.lastError = "Could not start recording: \(error.localizedDescription)"
+                transcription.report(error.localizedDescription, title: "Couldn't start recording")
             }
         }
     }
@@ -1031,7 +1031,7 @@ final class QuickActionsController: ObservableObject {
         case .screenLock: cause = "the screen was locked"
         }
         quickActionsLog.log("record start abandoned — \(cause, privacy: .public) while capture was being set up")
-        transcription.lastError = "Recording did not start — \(cause) while capture was being set up."
+        transcription.report("Recording did not start — \(cause) while capture was being set up.", title: "Couldn't start recording")
         return true
     }
 
@@ -1152,7 +1152,7 @@ final class QuickActionsController: ObservableObject {
             if SystemAudioRecorder.isPermissionError(error) {
                 screenRecordingPermissionMissing = true
             } else {
-                transcription.lastError = "Could not start app recording: \(error.localizedDescription)"
+                transcription.report(error.localizedDescription, title: "Couldn't start recording")
             }
         }
     }
@@ -1408,7 +1408,7 @@ final class QuickActionsController: ObservableObject {
             // specific error.
             let isEmptyMicRecording = source == .microphone && session.lastMicFrameCount == 0
             if stopProblem != nil || isEmptyMicRecording || transcription.lastError == nil {
-                transcription.lastError = message
+                transcription.report(message, title: "There was a problem with the recording")
             }
         }
         recordingStopNotice = stopProblem == nil ? nil : transcription.lastError
@@ -2470,7 +2470,7 @@ final class QuickActionsController: ObservableObject {
             )
             transcription.enqueue(recording)
         } catch {
-            transcription.lastError = "Could not import \(url.lastPathComponent): \(error.localizedDescription)"
+            transcription.report(error.localizedDescription, title: "Couldn't import \(url.lastPathComponent)")
         }
     }
 

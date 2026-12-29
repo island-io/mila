@@ -304,7 +304,10 @@ final class FolderSorterTests: XCTestCase {
         XCTAssertFalse(sorter.canUndo)
         XCTAssertEqual(toasts.toasts.map(\.text), ["No folder clearly fits these recordings, so nothing was moved"])
         XCTAssertNil(toasts.toasts.first?.undo)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("folder-sort.json").path))
+        sorter = makeSorter()
+        XCTAssertTrue(sorter.foundNoFolderForTheRest, "Mila still knows after a relaunch")
+        XCTAssertFalse(sorter.canUndo)
+        XCTAssertFalse(sorter.isActive)
     }
 
     /// Folders the AI makes up while filing are not used.
