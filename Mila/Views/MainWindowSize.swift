@@ -31,6 +31,15 @@ enum MainWindowSize {
             defaults.set(saved, forKey: new)
         }
     }
+
+    /// How wide a window that just opened should be, when showing the sidebar
+    /// made it wider than `opened`. macOS adds the sidebar's width to a window
+    /// it remembers without one, which it is after a quit on the live page: so
+    /// the window got wider with every such start. Nil when it is right.
+    static func widthAfterOpening(_ opened: CGFloat, now: CGFloat, showsSidebar: Bool) -> CGFloat? {
+        let right = max(opened, minWidth(showsSidebar: showsSidebar))
+        return showsSidebar && now > right ? right : nil
+    }
 }
 
 extension View {
@@ -43,6 +52,7 @@ extension View {
 
 /// Opening the sidebar can widen a narrow window, and macOS widens it to the
 /// right: half of it could be off the screen when it was on the right half.
+/// A window that opens with the sidebar also gets its own width back here.
 struct WidenedWindowStaysOnScreen: NSViewRepresentable {
     let showsSidebar: Bool
 
@@ -52,6 +62,8 @@ struct WidenedWindowStaysOnScreen: NSViewRepresentable {
     final class Keeper: NSView {
         private var before = NSRect.zero
         private var openedAt = Date.distantPast
+        /// The window's width when it opened, until that was looked at.
+        private var openedWidth: CGFloat?
         var showsSidebar = true {
             didSet {
                 guard showsSidebar, !oldValue, let window else { return }
@@ -68,7 +80,24 @@ struct WidenedWindowStaysOnScreen: NSViewRepresentable {
                                                    name: NSWindow.didResizeNotification, object: new)
         }
 
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            // An open window keeps the size the user gives it.
+            openedWidth = window?.isVisible == false ? window?.frame.width : nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.openedWidth = nil }
+        }
+
         @objc private func resized() {
+            if let window, let opened = openedWidth, !window.inLiveResize, !window.styleMask.contains(.fullScreen),
+               let width = MainWindowSize.widthAfterOpening(opened, now: window.frame.width, showsSidebar: showsSidebar) {
+                openedWidth = nil
+                // Next turn: the window is in the middle of its layout.
+                DispatchQueue.main.async {
+                    window.setFrame(NSRect(origin: window.frame.origin,
+                                           size: NSSize(width: width, height: window.frame.height)), display: true)
+                }
+                return
+            }
             guard let window, let screen = window.screen?.visibleFrame, !window.inLiveResize,
                   Date().timeIntervalSince(openedAt) < 1,
                   let x = MainWindowSize.leftEdge(of: window.frame, before: before, on: screen) else { return }

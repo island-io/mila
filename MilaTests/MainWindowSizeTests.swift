@@ -43,6 +43,35 @@ final class MainWindowSizeTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: "NSWindow Frame main"), "newer")
     }
 
+    /// macOS adds the sidebar to a window it remembers without one.
+    func test_aWindowThatOpensWithTheSidebar_keepsItsWidth() {
+        XCTAssertEqual(MainWindowSize.widthAfterOpening(1000, now: 1244, showsSidebar: true), 1000)
+        XCTAssertEqual(MainWindowSize.widthAfterOpening(700, now: 944, showsSidebar: true), 840, "it has to fit")
+        XCTAssertNil(MainWindowSize.widthAfterOpening(700, now: 840, showsSidebar: true))
+        XCTAssertNil(MainWindowSize.widthAfterOpening(1000, now: 1000, showsSidebar: true))
+        XCTAssertNil(MainWindowSize.widthAfterOpening(1000, now: 900, showsSidebar: true))
+        XCTAssertNil(MainWindowSize.widthAfterOpening(1000, now: 1244, showsSidebar: false))
+    }
+
+    /// The window is never shown.
+    func test_aWindowThatGrowsWhileItOpens_getsItsWidthBack_once() async throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let keeper = WidenedWindowStaysOnScreen.Keeper()
+        window.contentView?.addSubview(keeper)
+        let opened = window.frame.width
+        window.setContentSize(NSSize(width: 1244, height: 700))
+        for _ in 0..<100 where window.frame.width != opened { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(window.frame.width, opened)
+
+        // From then on it is the user's.
+        window.setContentSize(NSSize(width: 1244, height: 700))
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertGreaterThan(window.frame.width, opened)
+    }
+
     private final class Sidebar: ObservableObject { @Published var isShown = true }
     private struct Page: View {
         @ObservedObject var sidebar: Sidebar
