@@ -220,6 +220,9 @@ struct Recording: Identifiable, Codable, Hashable {
         var language: String
         var modelName: String?
         var transcriptionDeferredAt: Date?
+        /// What the AI still had to do. "Re-process" replaces it with a wish
+        /// of its own, which ends with the re-run.
+        var pendingOrganizing: PendingOrganizing?
     }
 
     /// See `RetranscriptionPriorState`. Omitted from recordings.json when nil,
@@ -378,7 +381,7 @@ struct Recording: Identifiable, Codable, Hashable {
         modelName = before.modelName
         transcriptionDeferredAt = before.transcriptionDeferredAt
         // The new name was to come from the transcript that isn't coming.
-        if pendingOrganizing?.isRedo == true { pendingOrganizing = nil }
+        if pendingOrganizing?.isRedo == true { pendingOrganizing = before.pendingOrganizing }
         return true
     }
 

@@ -90,7 +90,7 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 
 ### Re-process
 
-- `TranscriptionService.reprocess` is the one way to run a recording again from the UI: transcript, then summary, then name. The wish is kept as `PendingOrganizing.isRedo`, so it survives a relaunch and also runs while the AI doesn't work by itself; a run that is stopped or fails drops it (`restoreRetranscriptionPriorState`).
+- `TranscriptionService.reprocess` is the one way to run a recording again from the UI: transcript, then summary, then name. The wish is kept as `PendingOrganizing.isRedo`, so it survives a relaunch and also runs while the AI doesn't work by itself; a run that is stopped or fails puts back what was still to do before it (`restoreRetranscriptionPriorState`). Asking for it ends what `RecordingOrganizer` is doing about the old transcript (`reprocessingStarted`), and a run that ends without a new one gives that its turn back (`rerunEndedWithoutTranscript`).
 - It never replaces a name the user typed: `Recording.isNamedByUser`, set by `RecordingStore.rename`. A name Mila gives must pass `byUser: false`. Replacing any other name shows a message with Undo, because rows from before the flag can't say who named them.
 
 ### Speaker name suggestions (#348)

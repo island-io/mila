@@ -2424,7 +2424,7 @@ final class TranscriptionService: ObservableObject {
             // one alert, and a background pass (a Voice Memo import, the
             // launch recovery) usually raises it with nobody looking.
             let reason = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            mergePassResult(id: recording.id) { $0.settleFailedPass(reason: reason) }
+            settleFailedPass(id: recording.id, reason: reason)
             lastError = "Transcription failed: \(reason)"
         }
     }
@@ -2521,13 +2521,18 @@ final class TranscriptionService: ObservableObject {
         // row's own wording, not the alert's: the alert reports what this
         // re-run did, the row says what is wrong with the recording, and the
         // header shows it after "Transcription failed:".
-        mergePassResult(id: id) { $0.settleFailedPass(reason: rowReason) }
+        settleFailedPass(id: id, reason: rowReason)
         if !probe.isTrashed { lastError = alert }
         return true
     }
 
+    private func settleFailedPass(id: UUID, reason: String?) {
+        mergePassResult(id: id) { $0.settleFailedPass(reason: reason) }
+        store.rerunEndedWithoutTranscript.send(id)
+    }
+
     private func markFailed(_ recording: Recording, reason: String) {
-        mergePassResult(id: recording.id) { $0.settleFailedPass(reason: reason) }
+        settleFailedPass(id: recording.id, reason: reason)
     }
 
     /// Kept on a row whose pass finished without a single word.

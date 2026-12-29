@@ -97,6 +97,12 @@ final class RecordingStore: ObservableObject {
     let permanentlyDeleted = PassthroughSubject<[UUID], Never>()
     /// Recordings that just came back from "Recently Deleted".
     let restored = PassthroughSubject<[UUID], Never>()
+    /// "Re-process" was asked for: what the AI is doing for this recording
+    /// is about the old transcript.
+    let reprocessingStarted = PassthroughSubject<UUID, Never>()
+    /// A transcription was stopped or failed, so the recording is what it was
+    /// before.
+    let rerunEndedWithoutTranscript = PassthroughSubject<UUID, Never>()
 
     private let fileManager = FileManager.default
     /// Writes `recordings.json` off the main actor; see `persist()`.
@@ -793,7 +799,8 @@ final class RecordingStore: ObservableObject {
                 ? .init(status: before.status,
                         language: before.language,
                         modelName: before.modelName,
-                        transcriptionDeferredAt: before.transcriptionDeferredAt)
+                        transcriptionDeferredAt: before.transcriptionDeferredAt,
+                        pendingOrganizing: before.pendingOrganizing)
                 : nil
         }
         if let language { recordings[idx].language = language }
@@ -816,13 +823,11 @@ final class RecordingStore: ObservableObject {
         // still owes the recording was noted when it was saved.
         guard withAI, prepared.hasTranscript else { return prepared }
         setPendingOrganizing(for: id) { pending in
-            if let waiting = pending, !waiting.isGivenUp, waiting.isRedo != true {
-                pending?.attempts = 0
-            } else {
-                pending = PendingOrganizing(defaultTitle: prepared.title, wantsName: !prepared.isNamedByUser,
-                                            wantsFolder: pending?.wantsFolder ?? false, isRedo: true)
-            }
+            pending = PendingOrganizing(defaultTitle: prepared.title, wantsName: !prepared.isNamedByUser,
+                                        wantsFolder: pending?.wantsFolder ?? false, isRedo: true,
+                                        isFirstName: prepared.isNameTemporary ? true : nil)
         }
+        reprocessingStarted.send(id)
         return recordings.first { $0.id == id }
     }
 
@@ -1976,6 +1981,7 @@ final class RecordingStore: ObservableObject {
         // On disk now, as in `stopTranscription`: a row still `.pending` or
         // `.running` in the file is one the launch sweep restarts.
         persistNow()
+        rerunEndedWithoutTranscript.send(id)
     }
 
     /// Move to "Recently Deleted". The audio file stays on disk until permanent delete.

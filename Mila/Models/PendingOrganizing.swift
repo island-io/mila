@@ -17,6 +17,8 @@ struct PendingOrganizing: Codable, Hashable {
     /// name, whoever gave it but the user, is replaced, and the summary is
     /// written even where Mila would not do it by itself.
     var isRedo: Bool?
+    /// With `isRedo`: the name to replace is still the time-based one.
+    var isFirstName: Bool?
 
     static let maxAttempts = 3
 
@@ -27,6 +29,6 @@ extension Recording {
     /// The title is a placeholder the AI is about to replace.
     var isNameTemporary: Bool {
         guard let pending = pendingOrganizing else { return false }
-        return pending.isRedo != true && pending.wantsName && pending.attempts == 0 && title == pending.defaultTitle
+        return (pending.isRedo != true || pending.isFirstName == true) && pending.wantsName && pending.attempts == 0 && title == pending.defaultTitle
     }
 }

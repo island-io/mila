@@ -70,7 +70,10 @@ final class StoredRecordingDriftTests: XCTestCase {
             // prior state) — this fixture is about every key being present.
             retranscriptionPriorState: .init(status: .completed, language: "he",
                                              modelName: "Earlier model",
-                                             transcriptionDeferredAt: fixtureDeferred),
+                                             transcriptionDeferredAt: fixtureDeferred,
+                                             pendingOrganizing: PendingOrganizing(
+                                                 defaultTitle: "Recording at 14:05",
+                                                 wantsName: true, wantsFolder: true)),
             speakerNameSuggestions: [
                 SpeakerNameSuggestion(speaker: "SPEAKER_01", name: "John",
                                       evidence: "hi there, John here", origin: .transcript),
@@ -261,8 +264,9 @@ final class StoredRecordingDriftTests: XCTestCase {
             // Nothing. `ActionItem` is mirrored in full — see the note above
             // for what the gap here used to cost.
             "actionItems": [],
-            // Nothing. `RetranscriptionPriorState` is mirrored in full.
-            "retranscriptionPriorState": [],
+            // What the AI still had to do: left out here for the same reason
+            // as the recording's own `pendingOrganizing`.
+            "retranscriptionPriorState": ["pendingOrganizing"],
             // Nothing. `UntranscribedSpan` is mirrored in full.
             "untranscribedSpans": [],
         ]
@@ -371,7 +375,8 @@ final class StoredRecordingDriftTests: XCTestCase {
                        + "whether the new key belongs in StoredRecording.ActionItem")
 
         let prior = try XCTUnwrap(appJSON["retranscriptionPriorState"] as? [String: Any])
-        XCTAssertEqual(Set(prior.keys), ["status", "language", "modelName", "transcriptionDeferredAt"],
+        XCTAssertEqual(Set(prior.keys), ["status", "language", "modelName", "transcriptionDeferredAt",
+                                         "pendingOrganizing"],
                        "RetranscriptionPriorState's persisted shape changed — update the fixture "
                        + "and decide whether the new key belongs in "
                        + "StoredRecording.RetranscriptionPriorState")

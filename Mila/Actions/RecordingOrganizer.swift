@@ -56,6 +56,9 @@ final class RecordingOrganizer: ObservableObject {
     private var asked: Set<UUID> = []
     /// Recordings whose turn came while they were in Recently Deleted.
     private var skipped: Set<UUID> = []
+    /// Recordings whose turn was taken away by "Re-process". They get it back
+    /// if that ends without a new transcript.
+    private var interrupted: Set<UUID> = []
     private var queue: [UUID] = []
     private var running: (id: UUID, task: Task<Void, Never>)?
     private var cancellables: Set<AnyCancellable> = []
@@ -81,6 +84,12 @@ final class RecordingOrganizer: ObservableObject {
         store.restored
             .sink { [weak self] ids in ids.forEach { self?.wasRestored($0) } }
             .store(in: &cancellables)
+        store.reprocessingStarted
+            .sink { [weak self] in self?.interrupt($0) }
+            .store(in: &cancellables)
+        store.rerunEndedWithoutTranscript
+            .sink { [weak self] in self?.rerunEnded($0) }
+            .store(in: &cancellables)
         // Held back by a usage limit or a notice: go on when that is over.
         llm.objectWillChange
             .receive(on: DispatchQueue.main)
@@ -92,8 +101,16 @@ final class RecordingOrganizer: ObservableObject {
 
     /// The summary for this recording is written, failed, or not coming.
     func summaryFinished(_ recording: Recording) {
+        let current = live(recording.id)
+        let isRedo = current?.pendingOrganizing?.isRedo == true
+        // A summary of the old transcript. The one that counts comes later.
+        if isRedo, current?.isRetranscriptionInFlight == true {
+            interrupted.insert(recording.id)
+            return
+        }
+        interrupted.remove(recording.id)
         summarized.insert(recording.id)
-        if live(recording.id)?.pendingOrganizing?.isRedo == true { asked.insert(recording.id) }
+        if isRedo { asked.insert(recording.id) }
         if llm.isConfigured, !llm.runsByItself, recording.summary?.isEmpty != false, !recording.fullText.isEmpty {
             awaitingSummary.insert(recording.id)
         } else {
@@ -109,14 +126,30 @@ final class RecordingOrganizer: ObservableObject {
     /// summary come in through `summaryFinished` when theirs is made.
     func resume() {
         for recording in store.recordings where !recording.isTrashed && isUnfinished(recording) {
-            // Processed again, but Mila quit before the new summary.
-            if let pending = recording.pendingOrganizing, pending.isRedo == true, pending.attempts == 0,
-               let writeSummary {
-                writeSummary(recording)
-            } else {
-                summaryFinished(recording)
-            }
+            resume(recording)
         }
+    }
+
+    private func resume(_ recording: Recording) {
+        // Processed again, but Mila quit before the new summary.
+        if let pending = recording.pendingOrganizing, pending.isRedo == true, pending.attempts == 0,
+           let writeSummary {
+            writeSummary(recording)
+        } else {
+            summaryFinished(recording)
+        }
+    }
+
+    private func interrupt(_ id: UUID) {
+        let hadATurn = queue.contains(id) || running?.id == id
+        cancel(id)
+        if hadATurn { interrupted.insert(id) }
+    }
+
+    private func rerunEnded(_ id: UUID) {
+        let hadATurn = interrupted.remove(id) != nil
+        guard let recording = live(id), hadATurn || isUnfinished(recording) else { return }
+        resume(recording)
     }
 
     private func isUnfinished(_ recording: Recording) -> Bool {
@@ -163,6 +196,7 @@ final class RecordingOrganizer: ObservableObject {
         awaitingSummary.remove(id)
         asked.remove(id)
         skipped.remove(id)
+        interrupted.remove(id)
         failures[id] = nil
         if running?.id == id { running?.task.cancel() }
     }
@@ -301,7 +335,8 @@ final class RecordingOrganizer: ObservableObject {
         store.rename(recording, to: title, byUser: false)
         // The first name needs no message. One that replaces another does:
         // the user may have liked the old one.
-        guard recording.pendingOrganizing?.isRedo == true, title != old else { return }
+        guard let pending = recording.pendingOrganizing, pending.isRedo == true, pending.isFirstName != true,
+              title != old else { return }
         toasts.show("Renamed to \u{201C}\(title)\u{201D}", icon: .pen) { [weak store] in
             guard let store, let current = store.recordings.first(where: { $0.id == id }),
                   current.title == title else { return }

@@ -206,6 +206,74 @@ final class RecordingOrganizerTests: XCTestCase {
         }
     }
 
+    /// Named for the summary prompt, but not filed yet, when the user asks.
+    func test_reprocessing_an_unfinished_recording_makes_everything_again() async {
+        let id = add("Launch plan", wantsName: false)
+        XCTAssertNotNil(store.prepareForReprocessing(id: id, withAI: true))
+        XCTAssertEqual(row(id).pendingOrganizing?.isRedo, true, "or a paused AI writes no new summary")
+        finish(id)
+        llm.noteFailure(limitReached)
+        answer(name: "Budget review", newFolder: "Finance")
+        await organize(id)
+        XCTAssertEqual(row(id).title, "Budget review")
+        XCTAssertEqual(row(id).folder, "Finance", "still owed from the first time")
+    }
+
+    func test_the_first_real_name_needs_no_message_after_a_reprocess_either() async {
+        let id = add(folder: "Work")
+        XCTAssertNotNil(store.prepareForReprocessing(id: id, withAI: true))
+        XCTAssertTrue(row(id).isNameTemporary)
+        finish(id)
+        await organize(id)
+        XCTAssertEqual(row(id).title, "Launch plan")
+        XCTAssertTrue(toasts.toasts.isEmpty)
+    }
+
+    /// Stopped or failed, so the recording is back to what it was: waiting
+    /// for its first name.
+    func test_a_stopped_reprocess_goes_back_to_what_was_still_to_do() async throws {
+        llm.noteFailure(limitReached)
+        let id = add()
+        await organize(id)
+        let before = row(id).pendingOrganizing
+        XCTAssertNotNil(store.prepareForReprocessing(id: id, withAI: true))
+        // The limit is over, but the new transcript isn't there yet.
+        llm.noteSuccess()
+        await settle()
+        XCTAssertTrue(calls.isEmpty)
+        store.waitForPendingWrites()
+        let reopened = RecordingStore(rootDirectory: root)
+        reopened.markTranscriptionDeferred(id)
+        XCTAssertEqual(reopened.recordings.first?.pendingOrganizing, before, "also after a relaunch")
+
+        store.markTranscriptionDeferred(id)
+        XCTAssertEqual(row(id).pendingOrganizing, before)
+        await settle()
+        XCTAssertEqual(row(id).title, "Launch plan")
+        XCTAssertEqual(settled, [id])
+    }
+
+    /// An answer about the old transcript must not use up the request.
+    func test_reprocessing_while_the_ai_is_still_naming_it() async {
+        let id = add()
+        respond = { [unowned self] in
+            XCTAssertNotNil(store.prepareForReprocessing(id: id, withAI: true))
+            return #"{"name": "Old name"}"#
+        }
+        await organize(id)
+        // Its first summary, which was still being written.
+        await organize(id)
+        XCTAssertEqual(row(id).title, temporary)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertTrue(settled.isEmpty)
+
+        answer(name: "Budget review")
+        finish(id)
+        await organize(id)
+        XCTAssertEqual(row(id).title, "Budget review")
+        XCTAssertEqual(settled, [id])
+    }
+
     func test_reprocessing_without_an_ai_only_transcribes() {
         let recording = Recording(title: "Plan", source: .meeting, audioFileName: "a.wav", status: .completed, fullText: "hi")
         store.add(recording)
