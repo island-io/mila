@@ -26,26 +26,16 @@ name: E2E Hebrew Remote Transcription
 # the publish workflow, so the model bake is paid once and reused.
 #
 # This is heavier and inherently more network-dependent than the default
-# `e2e-remote-transcription` mock-server E2E. It is path-gated and also
-# manually dispatchable so it doesn't run on every push.
+# `e2e-remote-transcription` mock-server E2E.
 
+# OFF FOR NOW: only runs when started by hand. Since 2026-12-29 Cloudflare hands
+# out tunnel names that its own name servers then don't know, so the client never
+# reaches the server and the check fails whatever the code does. To turn it on
+# again, put back the `push` (main, paths as in PATTERN) and `pull_request` triggers. Leave
+# `pull_request` without `paths:` if these jobs ever become required checks: the
+# `changes` job below decides what is relevant.
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'Mila/Transcription/RemoteWhisperEngine.swift'
-      - 'Mila/Models/RemoteTranscriptionSettings.swift'
-      - 'Mila/Transcription/TranscriptionService.swift'
-      - 'MilaTests/RemoteTranscriptionE2ETests.swift'
-      - 'docker/speaches-hebrew/**'
-      - '.github/workflows/e2e-hebrew-remote.yml'
-  # NOTE: deliberately NOT path-filtered. These jobs are REQUIRED status checks,
-  # and GitHub blocks a PR forever on a required check that never reports — which
-  # is exactly what a workflow-level `paths:` filter causes on an unrelated PR.
-  # The relevance test moved into the `changes` job below; the heavy jobs skip
-  # when it says no, and a skipped job satisfies a required check.
-  pull_request:
 
 permissions:
   contents: read
@@ -90,7 +80,7 @@ jobs:
             echo "event=$EVENT -> always run"
             exit 0
           fi
-          # Keep this list in sync with the `push` paths filter above.
+          # A `push` trigger with `paths:` needs the same list.
           PATTERN='^(Mila/Transcription/RemoteWhisperEngine\.swift|Mila/Models/RemoteTranscriptionSettings\.swift|Mila/Transcription/TranscriptionService\.swift|MilaTests/RemoteTranscriptionE2ETests\.swift|docker/speaches-hebrew/|\.github/workflows/e2e-hebrew-remote\.yml)'
           # THREE-dot (merge-base) diff — the same comparison GitHub's own
           # "Files changed" tab shows: what THIS branch did, ignoring whatever
