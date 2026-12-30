@@ -180,6 +180,32 @@ final class RecordingShareImporterTests: XCTestCase {
 
     // MARK: - Fresh add
 
+    /// macOS answers 0 to "space for important use" for any disk but the one
+    /// it starts from, and every import there was refused as "not enough free
+    /// disk space".
+    func test_a_recordings_folder_on_another_disk_takes_an_import() async throws {
+        let image = scratch.appendingPathComponent("disk.dmg"), disk = scratch.appendingPathComponent("disk")
+        func hdiutil(_ arguments: String...) async throws -> Int32 {
+            try await SubprocessRunner.run(executable: URL(fileURLWithPath: "/usr/bin/hdiutil"),
+                                           arguments: arguments, timeout: 60).exitCode
+        }
+        let created = try await hdiutil("create", "-quiet", "-size", "40m", "-fs", "HFS+", image.path)
+        try XCTSkipUnless(created == 0, "no disk image")
+        let attached = try await hdiutil("attach", "-quiet", "-nobrowse", "-mountpoint", disk.path, image.path)
+        try XCTSkipUnless(attached == 0, "the disk image didn't open")
+        addTeardownBlock { _ = try await hdiutil("detach", "-quiet", "-force", disk.path) }
+
+        storeB = RecordingStore(rootDirectory: disk.appendingPathComponent("Mila"))
+        let original = try makeCompletedRecording(in: storeA)
+        let bundle = try await export(original, from: storeA)
+        let importer = makeImporter()
+        await stage(bundle, with: importer)
+        XCTAssertNil(importer.errorMessage)
+        await importer.confirm()
+        XCTAssertEqual(importer.lastImport?.recordingID, original.id)
+        storeB.waitForPendingWrites()
+    }
+
     func test_fresh_import_adds_the_recording_with_attribution_audio_and_sidecars() async throws {
         let original = try makeCompletedRecording(in: storeA)
         let bundle = try await export(original, from: storeA)
@@ -321,6 +347,12 @@ final class RecordingShareImporterTests: XCTestCase {
         let first = try XCTUnwrap(storeB.recordings.first)
         XCTAssertNotNil(storeB.createFolder("Clients"))
         storeB.assign(first, toFolder: "Clients")
+        // Only on this Mac: a shared file has no drawings and nothing sent.
+        var drawn = try XCTUnwrap(storeB.recordings.first)
+        drawn.visuals = VisualBoard(versions: [.init(slides: [], note: "First")])
+        storeB.update(drawn)
+        let sent = AfterMeetingItem(kind: .slack, state: .sent, date: Date(timeIntervalSince1970: 1_800_000_000))
+        storeB.setAfterMeeting([sent, AfterMeetingItem(kind: .gmail, date: Date())], recordingID: first.id)
 
         // The sender renames a speaker and the title, then shares again.
         storeA.rename(original, to: "Weekly sync (final)")
@@ -334,6 +366,8 @@ final class RecordingShareImporterTests: XCTestCase {
         XCTAssertEqual(after.title, "Weekly sync (final)")
         XCTAssertEqual(after.speakerNames["SPEAKER_01"], "Grace")
         XCTAssertEqual(after.folder, "Clients", "the receiver's filing wins")
+        XCTAssertEqual(after.visuals, drawn.visuals)
+        XCTAssertEqual(after.afterMeeting, [sent], "what was still waiting would send the other text")
         XCTAssertNotEqual(after.audioFileName, first.audioFileName)
 
         let names = recordingsDirectoryNames(storeB)

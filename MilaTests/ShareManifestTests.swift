@@ -225,11 +225,13 @@ final class ShareManifestTests: XCTestCase {
             fullText: "hello hi there", deletedAt: created, folder: "Work",
             appName: "zoom.us", appBundleID: "us.zoom.xos", summary: "A summary.",
             actionItems: [ActionItem(id: "a1", text: "Ship it", speaker: "SPEAKER_00",
-                                     timestampSeconds: 3, source: .voiceCommand, addedAt: created)],
+                                     timestampSeconds: 3, source: .voiceCommand, addedAt: created,
+                                     isDone: true)],
             voiceMemoUniqueID: "VM-1", voiceMemoFolderUUID: "VMF-1",
             speakerNames: ["SPEAKER_00": "Daniel", "SPEAKER_01": "John Doe"],
             summaryLanguage: "en",
             sharedBy: "Someone Else", sharedAt: created,
+            transcriptionDeferredAt: created,
             // Mid-re-run bookkeeping; set so the key-set test below sees the
             // key and can hold it to the allowlist.
             retranscriptionPriorState: .init(status: .completed, language: "he",
@@ -243,7 +245,14 @@ final class ShareManifestTests: XCTestCase {
             // Local repair bookkeeping; set so the key-set test sees the key.
             untranscribedSpans: [UntranscribedSpan(start: 12, end: 15.5)],
             // The sender's last failure; set so the key-set test sees the key.
-            transcriptionFailureReason: "Remote server returned HTTP 400.")
+            transcriptionFailureReason: "Remote server returned HTTP 400.",
+            pendingOrganizing: PendingOrganizing(defaultTitle: "Recording at 14:05",
+                                                 wantsName: true, wantsFolder: true),
+            visuals: VisualBoard(versions: [.init(slides: [Slide(id: "s1", kind: .text, title: "T", text: "t")], note: "n")]),
+            // What the sender's Mila sent; set so the key-set test sees the key.
+            afterMeeting: [AfterMeetingItem(kind: .slack, state: .sent, date: created)],
+            isNamedByUser: true,
+            meetingInvite: MeetingInvite(CalendarEvent(id: "e", title: "Weekly", start: created, end: created)))
     }
 
     func test_payload_strips_machine_specific_fields_and_keeps_content() throws {
@@ -258,6 +267,7 @@ final class ShareManifestTests: XCTestCase {
         XCTAssertEqual(payload.summary, "A summary.")
         XCTAssertEqual(payload.summaryLanguage, "en", "the summary travels with its language")
         XCTAssertEqual(payload.actionItems?.first?.source, "voice_command")
+        XCTAssertEqual(payload.actionItems?.first?.isDone, true)
         XCTAssertEqual(payload.appBundleID, "us.zoom.xos")
 
         let json = try JSONSerialization.jsonObject(
@@ -287,6 +297,7 @@ final class ShareManifestTests: XCTestCase {
         XCTAssertEqual(made.sharedAt, exported)
         XCTAssertEqual(made.segments.count, 2)
         XCTAssertEqual(made.actionItems?.first?.source, .voiceCommand)
+        XCTAssertEqual(made.actionItems?.first?.isDone, true)
         XCTAssertEqual(made.speakerNames["SPEAKER_01"], "John Doe")
         XCTAssertEqual(made.summaryLanguage, "en")
         XCTAssertEqual(made.summaryLanguageOverride, .english)
@@ -302,6 +313,18 @@ final class ShareManifestTests: XCTestCase {
                      "a language this build can't summarise in is dropped, not stored")
         m.recording.summaryLanguage = nil
         XCTAssertNil(try m.validated().recording.summaryLanguage)
+    }
+
+    /// From a Mila that knows more languages: kept, never turned into Hebrew.
+    func test_the_language_travels_even_when_this_build_doesnt_know_it() throws {
+        for code in ["fr", "xx"] {
+            var m = sampleManifest()
+            m.recording.language = code
+            m.recording.summaryLanguage = "fr"
+            let read = try JSONDecoder().decode(ShareManifest.RecordingPayload.self, from: JSONEncoder().encode(m.validated().recording))
+            XCTAssertEqual(read.language, code)
+            XCTAssertEqual(read.summaryLanguage, "fr")
+        }
     }
 
     func test_unknown_source_and_action_source_fall_back_instead_of_failing() {
@@ -332,6 +355,9 @@ final class ShareManifestTests: XCTestCase {
             "voiceMemoFolderUUID",
             "sharedBy",             // a re-share attributes to the re-sharer
             "sharedAt",
+            // The sender put transcribing off. Only a transcribed
+            // recording can be shared, so it says nothing to the receiver.
+            "transcriptionDeferredAt",
             // What the sender's row looked like before a re-transcription the
             // sender has not finished (or stopped) yet. The receiver imports a
             // completed transcript in the language the manifest states; the
@@ -352,10 +378,28 @@ final class ShareManifestTests: XCTestCase {
             // the receiver imports a completed transcript, which has no
             // failure to explain.
             "transcriptionFailureReason",
+            // The drawings (#476), with every earlier version and the words
+            // said to change them. The sender isn't asked about those, so they
+            // stay; the receiver can draw the transcript again.
+            "visuals",
+            // Where the SENDER's Mila sent the summary. The receiver sent
+            // nothing, and a shared recording never sends by itself.
+            "afterMeeting",
+            // Who was invited, out of the SENDER's calendar. The sender isn't
+            // asked about it, so it stays.
+            "meetingInvite",
+            // Whether the user typed the name: only decides if processing the
+            // recording again may replace it.
+            "isNamedByUser",
+            // The SENDER's app still wants to name or file this recording.
+            // The receiver gets it under the name it has, and files it.
+            "pendingOrganizing",
         ]
         let storeEncoder = JSONEncoder()
         storeEncoder.dateEncodingStrategy = .iso8601
         let recording = fullyPopulatedRecording()
+        XCTAssertEqual(recording.unsetFields, [],
+                       "Set these in the fixture: an unset field isn't encoded, so this test can't see it.")
         let recordingKeys = Set((try JSONSerialization.jsonObject(
             with: storeEncoder.encode(recording)) as! [String: Any]).keys)
         let payloadKeys = Set((try JSONSerialization.jsonObject(

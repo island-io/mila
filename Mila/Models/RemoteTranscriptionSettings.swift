@@ -18,7 +18,7 @@ enum TranscriptionBackend: String, CaseIterable, Identifiable, Codable {
     var displayName: String {
         switch self {
         case .local:  return "On-device"
-        case .remote: return "Remote API"
+        case .remote: return "A server"
         }
     }
 }
@@ -427,6 +427,14 @@ final class RemoteTranscriptionSettings: ObservableObject {
         return url
     }
 
+    /// Why the connection can't be checked yet, or nil when it can.
+    var addressProblem: String? {
+        guard endpointURL == nil else { return nil }
+        return endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Write the server's address first."
+            : "The server's address isn't right. It has to start with http:// or https://."
+    }
+
     /// "Enabled AND ready to use" — the invariant the routing layer relies on
     /// before it skips the local-model gate. The endpoint must parse, and
     /// OpenAI's own endpoint additionally needs an API key (self-hosted servers
@@ -444,7 +452,8 @@ final class RemoteTranscriptionSettings: ObservableObject {
     /// on-device backend.
     ///
     /// * `he` (and legacy `iw`/unrecognised codes) → `model`, the primary.
-    /// * `en` → `englishModel`.
+    /// * `en` and every other language → `englishModel`. It is filled in when
+    ///   the primary knows only Hebrew, and is then the multilingual one.
     /// * legacy `auto` → `englishModel`, the only one that can serve a
     ///   detect-the-language request. Auto-detect was retired as a user
     ///   choice (see `RecordingLanguage`), but recordings made under it keep
@@ -457,10 +466,7 @@ final class RemoteTranscriptionSettings: ObservableObject {
         let english = englishModel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !english.isEmpty else { return primary }
         if languageCode.lowercased() == "auto" { return english }
-        switch RecordingLanguage.fromCode(languageCode) {
-        case .hebrew:   return primary
-        case .english:  return english
-        }
+        return RecordingLanguage.fromCode(languageCode) == .hebrew ? primary : english
     }
 
     /// Trim a user-entered model id, falling back to the default when blank.

@@ -7,24 +7,36 @@ import MilaKit
 
 struct RecordingDetailView: View {
     let recording: Recording
+    @EnvironmentObject private var languageSettings: RecordingLanguageSettings
     @EnvironmentObject private var store: RecordingStore
     @EnvironmentObject private var transcription: TranscriptionService
     @EnvironmentObject private var modelManager: ModelManager
     @EnvironmentObject private var llmSettings: LLMSettings
     @EnvironmentObject private var summarizer: RecordingSummarizer
+    @EnvironmentObject private var organizer: RecordingOrganizer
     @EnvironmentObject private var liveAI: LiveAISettings
     @EnvironmentObject private var speakerProfileStore: SpeakerProfileStore
     @EnvironmentObject private var voiceRecognition: VoiceRecognitionSettings
     /// Accepting a suggested speaker name routes it through the directory,
     /// exactly as the rename popover does (issue #348).
     @EnvironmentObject private var speakerDirectory: SpeakerDirectory
+    @EnvironmentObject private var visualsHub: VisualsHub
 
     /// Non-nil while the `.milashare` export sheet is up (see
     /// `recordingShareSheet`).
     @State private var shareSelection: SharedSpeakersExportSelection?
 
     @State private var player: AVPlayer?
-    @State private var currentTime: Double = 0
+    /// Not observed here: it changes 30 times a second, and each change would
+    /// draw the whole page again. Only `PlaybackBar` follows it. Not private,
+    /// so a test can move it without playing anything.
+    @State var clock = PlaybackClock()
+    /// The line being played, and whether playback is somewhere between the
+    /// start and the end. Both change only when the answer does.
+    @State private var activeLineID: TranscriptSegment.ID?
+    @State private var isUnderway = false
+    @State private var isAudioMissing = false
+    @State var reading = TranscriptReading()
     @State private var timeObserver: Any?
     /// Persisted so a chosen speed carries across recordings and app launches
     /// (the menu in `playbackBar`). Stored as a plain `Double`; the menu reads
@@ -50,83 +62,89 @@ struct RecordingDetailView: View {
     /// the confirmation alert, which is what actually performs the merge.
     @State private var pendingMerge: PendingSpeakerMerge?
     /// Transcript lines picked with click / shift-click / command-click, the
-    /// targets of "Delete Segments" and ⌘⌫ (#357).
+    /// targets of "Delete lines" and ⌘⌫ (#357).
     @State private var selection = TranscriptSelection()
     /// A trim the user asked for and has not yet confirmed. Like a merge,
     /// it is destructive and has no undo, so it is always confirmed.
     @State private var pendingTrim: PendingTranscriptEdit?
 
+    /// The tab the user picked. Until then `shownTab` decides.
+    @State private var pickedTab: Tab?
+    @State private var justCopied = false
+
     @FocusState private var titleFieldFocused: Bool
 
-    /// Every raw speaker id the transcript uses, in first-appearance order.
-    private var distinctSpeakerIDs: [String] {
-        var seen = Set<String>()
-        return recording.segments.compactMap(\.speaker).filter { seen.insert($0).inserted }
+    enum Tab: Hashable { case notes, visuals, transcript }
+
+    /// A recording opens on its notes. One without a usable transcript opens
+    /// on the transcript, where the page says what happened and what to do.
+    static func openingTab(hasNotes: Bool, isAIConnected: Bool, needsAttention: Bool) -> Tab {
+        if hasNotes { return .notes }
+        return isAIConnected && !needsAttention ? .notes : .transcript
     }
 
-    /// How many lines each raw speaker id carries. Drives whether "Split this
-    /// line" is offered at all: `RecordingStore.splitSegmentSpeaker` no-ops on
-    /// a speaker's only line (splitting it would just rename the id and
-    /// strand the old one), so offering it there is an enabled menu item that
-    /// does nothing.
-    private var lineCountsBySpeaker: [String: Int] {
-        recording.segments.reduce(into: [:]) { counts, seg in
-            guard let raw = seg.speaker else { return }
-            counts[raw, default: 0] += 1
-        }
+    private var hasNotes: Bool {
+        hasOverviewToCopy || summarizer.isSummarizing(recording.id)
     }
+
+    private var tabs: [(value: Tab, title: String)] {
+        let slides = recording.visuals?.latest?.slides.count ?? 0
+        guard hasNotes || llmSettings.isConfigured || slides > 0 else { return [(.transcript, "Transcript")] }
+        var tabs: [(value: Tab, title: String)] = [(.notes, "Notes")]
+        if slides > 0 {
+            tabs.append((.visuals, "Visuals \(slides)"))
+        } else if visualsHub.canDraw {
+            tabs.append((.visuals, "Visuals"))
+        }
+        return tabs + [(.transcript, "Transcript")]
+    }
+
+    private var shownTab: Tab {
+        if let pickedTab, tabs.contains(where: { $0.value == pickedTab }) { return pickedTab }
+        return Self.openingTab(
+            hasNotes: hasNotes,
+            isAIConnected: llmSettings.isConfigured,
+            needsAttention: recording.isTranscriptionDeferred
+                || recording.visibleTranscriptionFailureReason != nil)
+    }
+
+    private var isRTL: Bool { reading.facts(about: recording).isRTL }
 
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider()
-            AIOverviewBanner(
-                summary: recording.summary,
-                items: recording.actionItems ?? [],
-                recordingLanguage: recording.language,
-                isSummarizing: summarizer.isSummarizing(recording.id),
-                onRegenerateSummary: canRegenerateSummary
-                    ? { summarizer.regenerate(recording) }
-                    : nil,
-                summaryLanguage: recording.summaryLanguageOverride,
-                globalOutputLanguage: liveAI.outputLanguage,
-                onSetSummaryLanguage: canRegenerateSummary
-                    ? { summarizer.setSummaryLanguage($0, for: recording.id) }
-                    : nil,
-                isTranscribing: isTranscriptionBusy
-            )
-            SpeakerNameSuggestionsBanner(
-                suggestions: recording.actionableSpeakerNameSuggestions,
-                language: recording.transcriptLanguage,
-                onAccept: { suggestion in
-                    // The normal rename path: directory first (canonical
-                    // spelling, future pick-lists), then `setSpeakerName`.
-                    _ = store.acceptSpeakerNameSuggestion(forSpeaker: suggestion.speaker,
-                                                          recordingID: recording.id,
-                                                          canonicalName: { speakerDirectory.add($0) })
-                },
-                onDismiss: { suggestion in
-                    store.dismissSpeakerNameSuggestion(forSpeaker: suggestion.speaker,
-                                                       recordingID: recording.id)
+            if !recording.actionableSpeakerNameSuggestions.isEmpty {
+                nameSuggestions.pageColumn().padding(.bottom, 14)
+            }
+            // The content scrolls inside the space that is left. Sized to its
+            // own height, a long transcript pushed the page past the title bar.
+            Group {
+                switch shownTab {
+                case .notes: notes
+                case .visuals: PastVisuals(recording: recording)
+                case .transcript: transcriptArea
                 }
-            )
-            transcriptArea
-                // Force the transcript area to take the remaining
-                // vertical space and scroll its OWN content rather than
-                // expanding to the segments' intrinsic height. Without
-                // this, a transcript with many segments made the VStack
-                // grow to ~1500 px in a 700 px window and the content
-                // overflowed upward past the title bar, leaving the
-                // user with a blank window. Reproduced via accessibility
-                // tree inspection.
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            Divider()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             playbackBar
         }
         // ContentView applies .id(rec.id) at the call site, so navigating
         // between recordings rebuilds this view and `onAppear` configures
         // the player for the new one.
         .onAppear { configurePlayer() }
+        .onReceive(clock.$time) { follow($0) }
+        .onChange(of: recording.segments) { follow(clock.time) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            checkAudioFile()
+        }
+        // It comes back with its drive, or once a cloud folder has it again.
+        .task(id: isAudioMissing) {
+            while isAudioMissing, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                let path = store.audioURL(for: recording).path
+                if await Task.detached(operation: { FileManager.default.fileExists(atPath: path) }).value { checkAudioFile() }
+            }
+        }
         .onDisappear {
             // The page can change by itself while a title is being typed,
             // and then the field never loses focus.
@@ -160,7 +178,7 @@ struct RecordingDetailView: View {
         // the player at the trimmed file only then.
         .onChange(of: store.audioRevisions[recording.id] ?? 0) { _, _ in
             configurePlayer()
-            currentTime = 0
+            clock.time = 0
         }
         // Drop selected ids that no longer name a line: after a delete
         // (count changes) or a re-transcription (new ids; status settles).
@@ -183,66 +201,311 @@ struct RecordingDetailView: View {
     }
 
     private var header: some View {
-        HStack(alignment: .firstTextBaseline) {
-            VStack(alignment: .leading, spacing: 4) {
-                titleEditor
-                HStack(spacing: 8) {
-                    HStack(spacing: 6) {
-                        RecordingSourceBadge(recording: recording, size: 18)
-                        Text(recording.detectedMeetingApp?.info.displayName
-                             ?? recording.source.displayName)
-                    }
-                    Text("·")
-                    Text(recording.createdAt, format: .dateTime)
-                    Text("·")
-                    Text(formatDuration(recording.duration))
-                    Text("·")
-                    RecordingFolderMenu(recordingID: recording.id,
-                                        currentFolder: recording.folder)
-                    if let sharedBy = recording.sharedBy {
-                        Text("·")
-                        Label("Shared by \(sharedBy)", systemImage: "person.crop.circle.badge.checkmark")
-                            .help(recording.sharedAt.map {
-                                "Shared \($0.formatted(date: .abbreviated, time: .shortened))"
-                            } ?? "Shared recording")
-                            .accessibilityIdentifier("detail.sharedBy")
-                    }
-                }
-                .font(.callout)
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            titleEditor
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 14) { details }
+                VStack(alignment: .leading, spacing: 6) { details }
             }
-            Spacer()
-            actionButtons
+            .font(Theme.text)
+            .foregroundStyle(Theme.muted)
+            .padding(.top, 6)
+            HStack(spacing: 8) {
+                MilaTabs(tabs: tabs, selection: Binding(get: { shownTab }, set: { pickedTab = $0 }))
+                Spacer(minLength: 12)
+                copyTranscriptButton
+                moreMenu
+            }
+            .padding(.top, 20)
+            .padding(.bottom, 16)
         }
-        .padding()
+        .padding(.top, 8)
+        .pageColumn()
     }
 
-    /// Click-to-edit title. Pressing Return or losing focus commits the new
-    /// title via `store.rename`. Escape reverts without saving. The display
-    /// state intentionally does not look like a TextField until the user
-    /// clicks it — we don't want a 20pt input bar dominating the header.
     @ViewBuilder
-    private var titleEditor: some View {
-        if isEditingTitle {
-            TextField("Title", text: $titleDraft)
-                .font(.title2.weight(.semibold))
-                .textFieldStyle(.roundedBorder)
-                .focused($titleFieldFocused)
-                .onSubmit { commitTitle() }
-                .onExitCommand { cancelTitleEdit() }
-                .onChange(of: titleFieldFocused) { _, focused in
-                    if !focused { commitTitle() }
-                }
-                .accessibilityIdentifier("detail.title.field")
-        } else {
-            Text(recording.title)
-                .font(.title2.weight(.semibold))
-                .contentShape(Rectangle())
-                .onTapGesture { beginTitleEdit() }
-                .help("Click to rename")
-                .accessibilityIdentifier("detail.title.label")
+    private var details: some View {
+        Text(recording.dayAndTime)
+        Text(LengthText.length(recording.duration))
+            .help(formatDuration(recording.duration))
+        if let people = recording.peopleSummary {
+            Text(people).lineLimit(1)
+        }
+        RecordingFolderMenu(recordingID: recording.id, currentFolder: recording.folder)
+        if let sharedBy = recording.sharedBy {
+            Text("Shared by \(sharedBy)")
+                .lineLimit(1)
+                .help(recording.sharedAt.map {
+                    "Shared \($0.formatted(date: .abbreviated, time: .shortened))"
+                } ?? "Shared recording")
+                .accessibilityIdentifier("detail.sharedBy")
+        }
+        if organizer.isNaming(recording) {
+            Text("Naming…")
+                .lineLimit(1)
+                .accessibilityIdentifier("detail.naming")
         }
     }
+
+    private var nameSuggestions: some View {
+        SpeakerNameSuggestionsCard(
+            suggestions: recording.actionableSpeakerNameSuggestions,
+            speakerNames: recording.speakerNames,
+            language: recording.transcriptLanguage,
+            onAccept: { suggestion in
+                // The normal rename path: directory first (canonical
+                // spelling, future pick-lists), then `setSpeakerName`.
+                _ = store.acceptSpeakerNameSuggestion(forSpeaker: suggestion.speaker,
+                                                      recordingID: recording.id,
+                                                      canonicalName: { speakerDirectory.add($0) })
+            },
+            onDismiss: { suggestion in
+                store.dismissSpeakerNameSuggestion(forSpeaker: suggestion.speaker,
+                                                   recordingID: recording.id)
+            }
+        )
+    }
+
+    private var copyTranscriptButton: some View {
+        Button {
+            copyTranscript()
+            justCopied = true
+            AccessibilityNotification.Announcement("Copied").post()
+        } label: {
+            HStack(spacing: 7) {
+                (justCopied ? MilaIcon.check : .copy).view(size: 16)
+                Text(justCopied ? "Copied" : "Copy transcript")
+            }
+            .frame(minWidth: 128)
+        }
+        .buttonStyle(.milaNormal)
+        .disabled(recording.fullText.isEmpty || transcription.hasUnfinishedTranscript(recording))
+        .task(id: justCopied) {
+            guard justCopied else { return }
+            try? await Task.sleep(for: .seconds(2))
+            justCopied = false
+        }
+        .accessibilityIdentifier("detail.copyTranscript")
+    }
+
+    /// Why some entries of a menu are gray.
+    @ViewBuilder
+    private var whyMenuWaits: some View {
+        if isTranscriptionBusy {
+            Text("Some of this waits for the transcript")
+        }
+    }
+
+    private var moreMenu: some View {
+        let hasAudio = store.hasAudioFile(recording)
+        return Menu {
+            whyMenuWaits
+            if hasNotes || llmSettings.isConfigured {
+                Button("Copy summary and action items") { copyOverview() }
+                    .disabled(!hasOverviewToCopy)
+                if canRegenerateSummary {
+                    Button(summarizer.isSummarizing(recording.id) ? "Writing the summary\u{2026}"
+                           : hasSummary ? "Write the summary again" : "Write the summary") {
+                        summarizer.regenerate(recording)
+                    }
+                        .disabled(isTranscriptionBusy || summarizer.isSummarizing(recording.id))
+                }
+                Divider()
+            }
+            Button("Share with another Mila user\u{2026}") { shareForMila() }
+                .disabled(!RecordingShareExporter.canExport(recording) || !hasAudio)
+            ShareLink(item: store.audioURL(for: recording)) { Text("Share audio\u{2026}") }
+                .disabled(!hasAudio)
+            Button("Save subtitles\u{2026}") { exportSRT() }
+                .disabled(recording.segments.isEmpty || transcription.hasUnfinishedTranscript(recording))
+            Divider()
+            Button("Re-process") { reprocess() }
+                .disabled(isTranscriptionBusy || !hasAudio)
+            reprocessInMenu
+            if !hasAudio { Text("The audio file is missing.") }
+        } label: {
+            MilaIcon.more.menuLabel(size: 18)
+        }
+        .milaMenu(.milaIcon)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("More")
+        .accessibilityLabel(Text("More"))
+        .accessibilityIdentifier("detail.more.menu")
+    }
+
+    private var reprocessInMenu: some View {
+        Menu("Re-process in") {
+            ForEach(languageSettings.choices(otherThan: recording.language)) { language in
+                Button(language.displayName) { reprocess(in: language) }
+            }
+            Divider()
+            MoreLanguagesButton()
+        }
+        .disabled(isTranscriptionBusy || !store.hasAudioFile(recording))
+    }
+
+    private func reprocess(in language: RecordingLanguage? = nil) {
+        transcription.reprocess(recording.id, in: language, withAI: llmSettings.isConfigured)
+    }
+
+    // MARK: - Notes
+
+    /// What the AI couldn't do for this recording, said once and quietly.
+    private var aiProblem: (text: String, retry: () -> Void)? {
+        guard llmSettings.isConfigured, !summarizer.isSummarizing(recording.id) else { return nil }
+        if let why = summarizer.failures[recording.id] {
+            return ("Mila couldn't write the summary. \(why)", { summarizer.regenerate(recording) })
+        }
+        let id = recording.id
+        if let why = organizer.failures[id] {
+            return ("Mila couldn't name and file this recording. \(why)", { organizer.retry(id) })
+        }
+        if recording.pendingOrganizing?.isGivenUp == true {
+            return ("Mila couldn't name and file this recording.", { organizer.retry(id) })
+        }
+        return nil
+    }
+
+    /// The notes are of the earlier transcript while a new one is made, so
+    /// the page says what is going on and has the button to stop it.
+    @ViewBuilder
+    private var runningNote: some View {
+        let queued = transcription.pendingIDs.contains(recording.id)
+        if queued {
+            waitingNote
+        } else if transcription.stoppingRecordingID == recording.id {
+            NoteCard(text: "Stopping\u{2026}") { ProgressView().controlSize(.small) }
+        } else if transcription.activeRecordingID == recording.id {
+            NoteCard(text: "Writing the transcript") {
+                Text("\(Int(transcription.progress * 100))%")
+                    .font(Theme.text.monospacedDigit())
+                    .foregroundStyle(Theme.muted)
+                stopTranscribingButton
+            }
+            .accessibilityIdentifier("detail.notes.transcribing")
+        } else if isPreparingTranscript {
+            NoteCard(text: "Getting the transcript ready") { ProgressView().controlSize(.small) }
+        }
+    }
+
+    private var waitingNote: some View {
+        NoteCard(text: recording.hasTranscript ? "Waiting to be transcribed again." : "Waiting to be transcribed.") {
+            stopTranscribingButton
+        }
+    }
+
+    private var notes: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                runningNote
+                if let aiProblem {
+                    NoteCard(text: aiProblem.text) {
+                        Button("Try again", action: aiProblem.retry)
+                            .buttonStyle(.milaNormal)
+                            .accessibilityIdentifier("detail.ai.retry")
+                    }
+                }
+                if hasNotes {
+                    AIOverviewSection(
+                        summary: recording.summary,
+                        items: recording.actionItems ?? [],
+                        recordingLanguage: recording.language,
+                        onRegenerateSummary: canRegenerateSummary ? { summarizer.regenerate(recording) } : nil,
+                        isSummarizing: summarizer.isSummarizing(recording.id),
+                        summaryLanguage: recording.summaryLanguageOverride,
+                        shownSummaryLanguage: shownSummaryLanguage,
+                        globalOutputLanguage: liveAI.outputLanguage,
+                        languages: summaryLanguages,
+                        onSetSummaryLanguage: canRegenerateSummary
+                            ? { summarizer.setSummaryLanguage($0, for: recording.id) }
+                            : nil,
+                        isTranscribing: isTranscriptionBusy,
+                        onToggleItem: { item in
+                            store.setActionItem(item.id, done: item.isDone != true, recordingID: recording.id)
+                        }
+                    )
+                } else if summarizer.failures[recording.id] != nil, llmSettings.isConfigured {
+                    EmptyView() // The note above says it, with its own button.
+                } else if isTranscriptionBusy || transcription.isAwaitingSpeakerFinalization(recording.id) {
+                    WritingLabel(text: "The summary is written when the transcript is ready")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("No summary yet.")
+                            .font(.system(size: 15))
+                            .foregroundStyle(Theme.muted)
+                        if canRegenerateSummary {
+                            Button("Write the summary") { summarizer.regenerate(recording) }
+                                .buttonStyle(.milaNormal)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                AfterMeetingList(recording: recording)
+            }
+            .padding(.top, 2)
+            .padding(.bottom, 28)
+            .pageColumn()
+        }
+    }
+
+    /// The user's languages, with the one that is ticked and the one asked for.
+    private var summaryLanguages: [RecordingLanguage] {
+        let languages = languageSettings.choices(with: recording.summaryLanguageOverride)
+        guard let shown = shownSummaryLanguage.language, !languages.contains(shown) else { return languages }
+        return languages + [shown]
+    }
+
+    /// The language to tick. While a summary is being written, the one it
+    /// will be in.
+    private var shownSummaryLanguage: SummaryLanguageChoice {
+        summarizer.isSummarizing(recording.id)
+            ? SummaryLanguageChoice(recording.summaryLanguageOverride)
+            : reading.summaryLanguage(of: recording, global: liveAI.outputLanguage)
+    }
+
+    /// Click-to-edit title. Pressing Return, a click anywhere else or losing
+    /// focus commits the new title via `store.rename`. Escape reverts without
+    /// saving. The display state intentionally does not look like a TextField
+    /// until the user clicks it — we don't want a 20pt input bar dominating the
+    /// header.
+    private var titleEditor: some View {
+        Group {
+            if isEditingTitle {
+                TextField("Title", text: $titleDraft)
+                    .textFieldStyle(.plain)
+                    .focused($titleFieldFocused)
+                    .onSubmit { commitTitle() }
+                    .onExitCommand { cancelTitleEdit() }
+                    .onChange(of: titleFieldFocused) { _, focused in
+                        if !focused { commitTitle() }
+                    }
+                    // A click on something that takes no focus leaves the field
+                    // focused, so `titleFieldFocused` alone misses it.
+                    .background { ClickOutside(action: commitTitle) }
+                    .accessibilityIdentifier("detail.title.field")
+            } else {
+                Text(recording.title.directed(in: isTitleRTL))
+                    .lineLimit(2)
+                    .contentShape(Rectangle())
+                    .onTapGesture { beginTitleEdit() }
+                    .help("Click to rename")
+                    .accessibilityAddTraits([.isHeader, .isButton])
+                    .accessibilityLabel(Text(recording.title))
+                    // A tap gesture is not a press for VoiceOver.
+                    .accessibilityAction { beginTitleEdit() }
+                    .accessibilityIdentifier("detail.title.label")
+            }
+        }
+        .font(.system(size: 28, weight: .semibold))
+        .foregroundStyle(Theme.ink)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.layoutDirection, isTitleRTL ? .rightToLeft : .leftToRight)
+    }
+
+    /// By its own words: an English title of a Hebrew recording is English.
+    private var isTitleRTL: Bool { recording.title.readsRightToLeft(in: isRTL) }
 
     private func beginTitleEdit() {
         titleDraft = recording.title
@@ -266,73 +529,6 @@ struct RecordingDetailView: View {
     private func cancelTitleEdit() {
         isEditingTitle = false
         titleDraft = recording.title
-    }
-
-    private var actionButtons: some View {
-        let currentLang = RecordingLanguage.fromCode(recording.language)
-        let busy = isTranscriptionBusy
-        // Icon-only buttons with hover tooltips. Labeled buttons here
-        // competed with the title for header width and truncated ("Copy
-        // tra…"); icons keep all four actions visible at any window size.
-        // The Re-transcribe MENU keeps its full text labels in the dropdown.
-        return HStack(spacing: 10) {
-            Menu {
-                Button {
-                    // Route through the live-store chokepoint (same as the
-                    // language-switch action) so status + audioFileName handling
-                    // stays consistent and we never enqueue a stale snapshot
-                    // whose `.wav` a since-run compression already deleted.
-                    guard let prepared = store.prepareForRetranscription(id: recording.id) else { return }
-                    transcription.enqueue(prepared, isRetranscription: true)
-                } label: {
-                    Label("\(currentLang.flagEmoji) \(currentLang.displayName) (current)",
-                          systemImage: "arrow.clockwise")
-                }
-                Button {
-                    retranscribe(in: currentLang.other)
-                } label: {
-                    Label("\(currentLang.other.flagEmoji) \(currentLang.other.displayName)",
-                          systemImage: "arrow.triangle.2.circlepath")
-                }
-            } label: {
-                Image(systemName: "text.badge.checkmark")
-            }
-            .fixedSize()
-            .disabled(busy)
-            .help(recording.status == .completed ? "Re-transcribe" : "Transcribe")
-
-            Menu {
-                Button {
-                    shareForMila()
-                } label: {
-                    Label("Share for Mila…", systemImage: "square.and.arrow.up.on.square")
-                }
-                .disabled(!RecordingShareExporter.canExport(recording))
-                ShareLink(item: store.audioURL(for: recording)) {
-                    Label("Share Audio…", systemImage: "waveform")
-                }
-            } label: {
-                Image(systemName: "square.and.arrow.up")
-            }
-            .fixedSize()
-            .help("Share this recording with another Mila user, or share just the audio")
-
-            Button {
-                copyOverview()
-            } label: {
-                Image(systemName: "doc.on.doc")
-            }
-            .disabled(!hasOverviewToCopy)
-            .help("Copy summary + action items")
-
-            Button {
-                exportSRT()
-            } label: {
-                Image(systemName: "captions.bubble")
-            }
-            .disabled(recording.segments.isEmpty || transcription.hasUnfinishedTranscript(recording))
-            .help("Export subtitles (.srt) for the original video/audio")
-        }
     }
 
     /// Produce a `.milashare` for a colleague — the voice-profile opt-in
@@ -365,20 +561,8 @@ struct RecordingDetailView: View {
         }
     }
 
-    /// Re-run the transcription pipeline with a different language model.
-    /// Updates the persisted `Recording.language` so the downstream
-    /// `TranscriptionService` picks the right model on its own.
-    private func retranscribe(in language: RecordingLanguage) {
-        // Mutate only language+status on the LIVE record so we don't clobber a
-        // since-compressed `.m4a` audioFileName back to a deleted `.wav`.
-        guard let prepared = store.prepareForRetranscription(id: recording.id,
-                                                             language: language.rawValue)
-        else { return }
-        transcription.enqueue(prepared, isRetranscription: true)
-    }
-
     /// Whether the user can ask for a fresh summary right now. Gates the
-    /// "Regenerate summary" context-menu entry in `AIOverviewBanner` so
+    /// "Regenerate summary" entries so
     /// it never shows up for recordings without an LLM CLI configured
     /// or without anything to summarise. Mirrors `RecordingSummarizer`'s
     /// own predicate but adds the "force-allowed even if a summary
@@ -396,17 +580,11 @@ struct RecordingDetailView: View {
     }
 
     /// Queued for or inside a transcription pass, or about to be. One
-    /// predicate for the header's Re-transcribe menu and the AI overview's
+    /// predicate for the page's menu and the AI overview's
     /// regenerate / summary-language entries, so the two cannot disagree
     /// about whether the transcript is about to change under a summary call.
     private var isTranscriptionBusy: Bool {
-        isPreparingTranscript
-            || transcription.activeRecordingID == recording.id
-            || transcription.pendingIDs.contains(recording.id)
-            // An "End Conversation Here" audio cut is still running: a
-            // re-transcription now would read the full audio and write the
-            // removed lines back (#357). The store refuses it as well.
-            || store.audioTrimPendingIDs.contains(recording.id)
+        transcription.isBusy(recording.id)
     }
 
     /// Human-readable name of the whisper model that will run for the
@@ -427,7 +605,7 @@ struct RecordingDetailView: View {
     /// owns that state.
     enum EmptyTranscriptPlaceholder: Equatable {
         /// Queued behind the active transcription — the Transcribe menu is
-        /// disabled (see `busy` in `actionButtons`), so pointing the user
+        /// disabled (`isTranscriptionBusy`), so pointing the user
         /// at it would be a dead end.
         case waitingInQueue
         /// Just stopped: the transcript is still being put together, and
@@ -473,10 +651,11 @@ struct RecordingDetailView: View {
     /// transcribe it later. Shown only while there is a run to stop (active or
     /// queued); the service decides the rest.
     private var stopTranscribingButton: some View {
-        Button("Stop Transcribing") {
+        Button("Stop") {
             transcription.deferTranscription(of: recording.id)
         }
-        .help("Stop for now and keep the recording. Click Transcribe whenever you want to run it.")
+        .buttonStyle(.milaNormal)
+        .help("Stop for now and keep the recording. You can transcribe it later.")
         .accessibilityIdentifier("recording.stopTranscribing")
     }
 
@@ -495,35 +674,55 @@ struct RecordingDetailView: View {
         let isRetrying = transcription.spanRetryIDs.contains(recording.id)
         var message = ""
         if retryable > 0 {
-            message = "\(formatDuration(Double(retryable))) of this recording isn't in the transcript — the transcription server couldn't be reached or refused it."
+            message = "\(LengthText.length(Double(retryable))) of this recording isn't in the transcript. The transcription server couldn't be reached or refused it."
         }
         if unreadable > 0 {
             if !message.isEmpty { message += " " }
-            message += "\(formatDuration(Double(unreadable))) of audio couldn't be read back, so it can't be transcribed."
+            message += "\(LengthText.length(Double(unreadable))) of audio couldn't be read back, so it can't be transcribed."
         }
-        return HStack(spacing: 8) {
-            Label {
-                Text(message)
-            } icon: {
-                Image(systemName: "wifi.exclamationmark")
-                    .foregroundStyle(.orange)
-            }
-            .font(.callout)
-            .foregroundStyle(.secondary)
+        return NoteCard(text: message) {
             if isRetrying {
                 ProgressView().controlSize(.small)
             } else if retryable > 0 {
-                Button("Retry missing parts") {
+                Button("Try again") {
                     let id = recording.id
                     Task { await transcription.retryUntranscribedSpans(of: id) }
                 }
+                .buttonStyle(.milaNormal)
                 .disabled(isPreparingTranscript)
-                .controlSize(.small)
                 .help("Transcribe just the missing parts of the audio and add them to the transcript in place.")
                 .accessibilityIdentifier("recording.retryMissingParts")
             }
         }
         .accessibilityIdentifier("recording.untranscribedNote")
+    }
+
+    private var transcribeButton: some View {
+        Button("Transcribe") { reprocess() }
+            .buttonStyle(.milaNormal)
+            .disabled(isTranscriptionBusy)
+            .accessibilityIdentifier("recording.transcribe")
+    }
+
+    /// What the page says above a transcript that is about to change or isn't
+    /// the finished one.
+    @ViewBuilder
+    private var transcriptNote: some View {
+        if transcription.pendingIDs.contains(recording.id) {
+            waitingNote
+        } else if recording.isTranscriptionDeferred {
+            NoteCard(text: "You stopped the transcription. This is what was written during the recording.") {
+                transcribeButton
+            }
+            .accessibilityIdentifier("recording.transcriptionStopped")
+        } else if let reason = recording.visibleTranscriptionFailureReason {
+            NoteCard(text: "Transcription failed: \(reason)") {
+                if Recording.failureCanBeRetried(reason) { transcribeButton }
+            }
+            .accessibilityIdentifier("recording.transcriptionFailed")
+        } else if recording.untranscribedSpans?.isEmpty == false {
+            missingPartsNote
+        }
     }
 
     @ViewBuilder
@@ -536,37 +735,30 @@ struct RecordingDetailView: View {
         if transcription.stoppingRecordingID == recording.id, !queuedAgain {
             // Stop was clicked; the run is unwinding (possibly waiting out a
             // model load nothing can interrupt). No percentage, no second Stop.
-            VStack(spacing: 12) {
-                Spacer()
-                ProgressView()
-                    .controlSize(.small)
-                Text("Stopping…")
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            PageMessage(title: "Stopping\u{2026}") { ProgressView().controlSize(.small) }
         } else if transcription.activeRecordingID == recording.id, !queuedAgain {
-            VStack(spacing: 12) {
-                Spacer()
-                ProgressView(value: transcription.progress) {
-                    // Use the model for THIS recording's language, not
-                    // `modelManager.selectedModel()` (the user's
-                    // global default). Otherwise re-transcribing a
-                    // recording in English while the user has Hebrew
-                    // pinned globally still says "Transcribing with
-                    // ivrit-ai…" while actually running OpenAI Turbo,
-                    // which was the bug reported.
-                    Text("Transcribing with \(activeTranscriptionModelName)…")
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text("Writing the transcript")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                    Spacer()
+                    Text("\(Int(transcription.progress * 100))%")
+                        .font(Theme.text.monospacedDigit())
+                        .foregroundStyle(Theme.muted)
                 }
-                .progressViewStyle(.linear)
-                .frame(maxWidth: 360)
-                Text("\(Int(transcription.progress * 100))%")
-                    .foregroundStyle(.secondary)
-                stopTranscribingButton
-                    .padding(.top, 4)
-                Spacer()
+                ProgressView(value: transcription.progress)
+                    .progressViewStyle(.linear)
+                    .tint(Theme.accent)
+                    .padding(.vertical, 8)
+                // The model for THIS recording's language, not the default one.
+                Text("Using \(activeTranscriptionModelName)")
+                    .font(Theme.small)
+                    .foregroundStyle(Theme.muted)
+                stopTranscribingButton.padding(.top, 14)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: 420, maxHeight: .infinity, alignment: .topLeading)
+            .pageColumn()
         } else if recording.segments.isEmpty || transcription.hasUnfinishedTranscript(recording) {
             // Unfinished: hidden, as in the naming sheet, so nothing is
             // changed here only to be overwritten.
@@ -577,109 +769,34 @@ struct RecordingDetailView: View {
                 isDeferred: recording.isTranscriptionDeferred,
                 failureReason: recording.visibleTranscriptionFailureReason
             )
-            if case .failed(let reason, let canRetry) = placeholder {
-                ContentUnavailableView {
-                    Label("Transcription failed", systemImage: "exclamationmark.triangle")
-                } description: {
-                    VStack(spacing: 8) {
-                        Text(reason)
-                            .textSelection(.enabled)
-                        if canRetry {
-                            Text("Click \(Image(systemName: "text.badge.checkmark")) Transcribe to try again.")
-                        }
-                    }
+            switch placeholder {
+            case .failed(let reason, let canRetry):
+                PageMessage(title: "Transcription failed", detail: reason) {
+                    if canRetry { transcribeButton }
                 }
                 .accessibilityIdentifier("recording.transcriptionFailed")
-            } else if placeholder == .waitingInQueue {
-                ContentUnavailableView {
-                    Label("Waiting in queue", systemImage: "clock")
-                } description: {
-                    Text("Transcription will start when the recording ahead of it finishes.")
-                } actions: {
+            case .waitingInQueue:
+                PageMessage(title: "Waiting in line",
+                            detail: "The transcript starts when the recording ahead of it is done.") {
                     stopTranscribingButton
                 }
-            } else if placeholder == .preparing {
-                ContentUnavailableView {
-                    Label("Getting the transcript ready", systemImage: "hourglass")
-                } description: {
-                    Text("It will appear here when it's done.")
+            case .preparing:
+                PageMessage(title: "Getting the transcript ready",
+                            detail: "It will appear here when it's done.") { }
+            case .stopped:
+                PageMessage(title: "Not transcribed",
+                            detail: "You stopped the transcription. The recording is saved.") {
+                    transcribeButton
                 }
-            } else if placeholder == .stopped {
-                ContentUnavailableView {
-                    Label("Transcription stopped", systemImage: "pause.circle")
-                } description: {
-                    Text("Click \(Image(systemName: "text.badge.checkmark")) Transcribe when you're ready to run it.")
-                }
-            } else {
-                ContentUnavailableView(
-                    "No transcript yet",
-                    systemImage: "text.alignleft",
-                    description: Text("Click \(Image(systemName: "text.badge.checkmark")) Transcribe to start.")
-                )
+            case .clickTranscribe, nil:
+                PageMessage(title: "No transcript yet") { transcribeButton }
             }
         } else {
             VStack(spacing: 0) {
-                // Transcript-area copy button, on the right just below the
-                // AI-overview banner's divider. Mirrors the consolidated
-                // copy model: this grabs the transcript; the header button
-                // grabs the summary + action items.
-                HStack {
-                    // A re-transcription (or a live draft's full pass) waiting
-                    // behind another job keeps showing the current text, so
-                    // say it is queued — and let it be stopped from here, as
-                    // the empty-transcript state does.
-                    if transcription.pendingIDs.contains(recording.id) {
-                        Label("Waiting in queue to transcribe", systemImage: "clock")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        stopTranscribingButton
-                            .controlSize(.small)
-                    } else if recording.isTranscriptionDeferred {
-                        // A chunk-mode live draft whose first full pass was
-                        // stopped keeps its text on screen, so without this it
-                        // reads as a finished transcript. Same cue the
-                        // empty-transcript placeholder gives.
-                        Label {
-                            Text("Transcription stopped — click \(Image(systemName: "text.badge.checkmark")) Transcribe to run it.")
-                        } icon: {
-                            Image(systemName: "pause.circle")
-                        }
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("recording.transcriptionStopped")
-                    } else if let reason = recording.visibleTranscriptionFailureReason {
-                        // A live draft whose full pass failed keeps its text
-                        // on screen; without this it reads as a finished
-                        // transcript (#376).
-                        Label {
-                            Text("Transcription failed: \(reason)")
-                                .lineLimit(3)
-                                .help(reason)
-                        } icon: {
-                            Image(systemName: "exclamationmark.triangle")
-                                .foregroundStyle(.orange)
-                        }
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("recording.transcriptionFailed")
-                    } else if recording.untranscribedSpans?.isEmpty == false {
-                        missingPartsNote
-                    }
-                    Spacer()
-                    Button {
-                        copyTranscript()
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(recording.fullText.isEmpty)
-                    .help("Copy transcript")
-                }
-                .padding(.horizontal)
-                .padding(.top, 8)
+                transcriptNote.pageColumn().padding(.bottom, 10)
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 4) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
                             // Show the speaker column whenever ANY segment has a
                             // speaker label — that's how the user knows
                             // diarization actually ran for this recording.
@@ -688,24 +805,19 @@ struct RecordingDetailView: View {
                             // pyannote found only 1 speaker still shows
                             // "Speaker A" so the user gets feedback that the
                             // detection ran (vs. silently failing to detect).
-                            let hasSpeakers = recording.segments.contains { $0.speaker != nil }
+                            let facts = reading.facts(about: recording)
+                            let hasSpeakers = !facts.speakers.isEmpty
                             // Only color speaker labels once there's more than
                             // one distinct speaker to tell apart — a single-
                             // speaker recording keeps the plain tint color.
-                            let hasMultipleSpeakers = recording.segments.hasMultipleSpeakers
-                            // Distinct raw ids in transcript order — the targets
-                            // offered for "move this line" and "merge into".
-                            // Hoisted out of the row so it is computed once, not
-                            // once per segment.
-                            let distinctSpeakers = distinctSpeakerIDs
-                            let lineCounts = lineCountsBySpeaker
+                            let hasMultipleSpeakers = facts.speakers.count > 1
                             let isPreparing = isPreparingTranscript
                             // One active id per render drives BOTH the highlight and
                             // the scroll target, so they can never disagree.
-                            let activeID = activeSegmentID
+                            let activeID = activeLineID
                             // Hoisted for the same reason: the row menus below
-                            // are built on every render (≈30 Hz during
-                            // playback), so each one may only do O(1) work.
+                            // are built on every render, so each one may only
+                            // do O(1) work.
                             let rowMenu = RowMenuContext(
                                 canTrim: canEditTranscript,
                                 canSplit: canSplit,
@@ -720,18 +832,19 @@ struct RecordingDetailView: View {
                                            showSpeaker: hasSpeakers,
                                            useSpeakerColor: hasMultipleSpeakers,
                                            language: recording.transcriptLanguage,
+                                           isRTL: facts.isRTL,
                                            speakerNames: recording.speakerNames,
-                                           allSpeakers: distinctSpeakers,
+                                           allSpeakers: facts.speakers,
                                            onTap: { rowClicked(seg) },
                                            onAssignName: { raw, name in
                                                store.setSpeakerName(name, forSpeaker: raw,
                                                                     recordingID: recording.id)
                                            },
                                            // Only when the speaker has another
-                                           // line to keep — see `lineCountsBySpeaker`.
+                                           // line to keep — see `TranscriptReading`.
                                            // None of these three while a pass that
                                            // would undo them is still running.
-                                           onSplit: !isPreparing && (seg.speaker.map { lineCounts[$0] ?? 0 } ?? 0) > 1
+                                           onSplit: !isPreparing && (seg.speaker.map { facts.lineCounts[$0] ?? 0 } ?? 0) > 1
                                                ? {
                                                    store.splitSegmentSpeaker(segmentID: seg.id,
                                                                              recordingID: recording.id)
@@ -777,7 +890,11 @@ struct RecordingDetailView: View {
                                 }
                             }
                         }
-                        .padding()
+                        // The rows' own padding, taken back so that the text
+                        // lines up with the title.
+                        .padding(.horizontal, -10)
+                        .padding(.bottom, 24)
+                        .pageColumn()
                         .background {
                             // Must live INSIDE the ScrollView: the probe locates its
                             // NSScrollView via `enclosingScrollView`, which only
@@ -797,9 +914,7 @@ struct RecordingDetailView: View {
                         // it to the right exactly once. `transcriptLanguage`,
                         // not `language`: while a re-run in the other language
                         // is in flight the text is still the earlier one (#330).
-                        .environment(\.layoutDirection,
-                                     (recording.transcriptLanguage == "he" || recording.fullText.isPredominantlyHebrew)
-                                     ? .rightToLeft : .leftToRight)
+                        .environment(\.layoutDirection, isRTL ? .rightToLeft : .leftToRight)
                     }
                     .contextMenu { transcriptMenuItems }
                     .coordinateSpace(name: Self.transcriptSpace)
@@ -809,10 +924,7 @@ struct RecordingDetailView: View {
                         // the transcript each time.
                         follow.activeRowFrame = rect
                     }
-                    // Keyed on the segment ID, NOT on currentTime: the periodic
-                    // time observer ticks 30x/sec, so keying on time would start
-                    // 30 scroll animations a second.
-                    .onChange(of: activeSegmentID) { _, id in
+                    .onChange(of: activeLineID) { _, id in
                         guard isFollowing, let id else { return }
                         scrollToActive(proxy, id: id)
                     }
@@ -934,9 +1046,9 @@ struct RecordingDetailView: View {
     /// trashed one would bring what the user deleted back. The store refuses
     /// it too.
     ///
-    /// Format only, no file check: this is read on every render (≈30 Hz
-    /// during playback), and a stat per render on a network-mounted library
-    /// would stall the main thread. `requestSplit` checks the file is there.
+    /// Format only, no file check: this is read on every render, and a stat
+    /// per render on a network-mounted library would stall the main thread.
+    /// `requestSplit` checks the file is there.
     private var canSplit: Bool {
         canEditTranscript && !recording.isTrashed
             && AudioTrimmer.supports(store.audioURL(for: recording))
@@ -990,7 +1102,7 @@ struct RecordingDetailView: View {
         // Right-clicking a line inside the selection acts on the selection;
         // any other line acts on itself (`deletionTarget`).
         let count = selection.contains(segmentID) ? context.selectionCount : 1
-        let deleteLabel: String = count > 1 ? "Delete \(count) Segments" : "Delete Segment"
+        let deleteLabel: String = count > 1 ? "Delete \(count) lines" : "Delete line"
         Button("Split Conversation Here") { requestSplit(at: segmentID) }
             .disabled(!context.canSplit || segmentID == context.firstID)
         Button("End Conversation Here") { requestEndConversation(after: segmentID) }
@@ -1005,15 +1117,11 @@ struct RecordingDetailView: View {
 
     /// The transcript-wide entries, shared by the menu on the transcript's
     /// background and every line's menu (which replaces it under the
-    /// pointer). Re-transcribe is gated on a pass being queued or running,
-    /// as the header's Re-transcribe menu is.
+    /// pointer). Transcribing again waits for a pass that is queued or running.
     @ViewBuilder
     private var transcriptMenuItems: some View {
-        let other = RecordingLanguage.fromCode(recording.language).other
-        Button("Re-transcribe in \(other.flagEmoji) \(other.displayName)") {
-            retranscribe(in: other)
-        }
-        .disabled(isTranscriptionBusy)
+        whyMenuWaits
+        reprocessInMenu
         Button("Copy transcript") { copyTranscript() }
             .disabled(recording.fullText.isEmpty)
     }
@@ -1058,7 +1166,7 @@ struct RecordingDetailView: View {
     /// when there is one to replace and the user has summaries on. Otherwise
     /// the confirmation says the summary is left as it is.
     private var trimRegeneratesOverview: Bool {
-        hasOverviewToCopy && llmSettings.isConfigured && llmSettings.summaryEnabled
+        hasOverviewToCopy && llmSettings.runsByItself
     }
 
     private func trimConfirmationMessage(for edit: PendingTranscriptEdit) -> String {
@@ -1068,7 +1176,7 @@ struct RecordingDetailView: View {
             parts.append(edit.lineCount == 1
                 ? "The line is removed from the transcript, its text and subtitle files, and what Mila serves to connected AI tools."
                 : "The lines are removed from the transcript, its text and subtitle files, and what Mila serves to connected AI tools.")
-            parts.append("The audio is kept, so re-transcribing this recording brings them back.")
+            parts.append("The audio is kept, so Re-process brings \(edit.lineCount == 1 ? "it" : "them") back.")
         case .endHere(_, let cut):
             let lines = edit.lineCount == 1 ? "The line after this one is" : "All \(edit.lineCount) lines after this one are"
             if let cut {
@@ -1084,6 +1192,9 @@ struct RecordingDetailView: View {
             parts.append(trimRegeneratesOverview
                 ? "The AI summary and action items will be regenerated from what remains."
                 : "The AI summary and action items are not updated and may still mention what was removed.")
+        }
+        if recording.visuals?.isEmpty == false {
+            parts.append("The visuals are removed too, and you can draw them again.")
         }
         parts.append("This can't be undone.")
         return parts.joined(separator: " ")
@@ -1113,7 +1224,7 @@ struct RecordingDetailView: View {
             }
         case .split(let segmentID, _, _):
             selection = TranscriptSelection()
-            let summarizeNew = llmSettings.isConfigured && llmSettings.summaryEnabled
+            let summarizeNew = regenerate || llmSettings.runsByItself && !llmSettings.isFromBefore(recording)
             Task { @MainActor in
                 guard let result = await store.splitConversation(atSegment: segmentID,
                                                                  recordingID: recordingID) else { return }
@@ -1130,23 +1241,12 @@ struct RecordingDetailView: View {
     @ViewBuilder
     private var playbackBar: some View {
         if let player {
-            HStack {
-                PlayPauseButton(player: player, reopenFile: continuePlayingFromNewFile)
-                Slider(value: Binding(get: { currentTime },
-                                      set: { seek(to: $0) }),
-                       in: 0...max(recording.duration, 0.1))
-                Text(formatDuration(currentTime))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .frame(width: 60, alignment: .trailing)
-                speedMenu
-            }
-            .padding()
+            PlaybackBar(clock: clock, player: player, duration: recording.duration, isAudioMissing: isAudioMissing,
+                        seek: seek, reopenFile: continuePlayingFromNewFile, checkFile: checkAudioFile) { speedMenu }
         }
     }
 
-    /// Playback speed picker. Borderless menu labelled with the current rate,
-    /// matching `LanguagePickerToolbarItem` in ContentView.
+    /// Playback speed picker, labelled with the current rate.
     private var speedMenu: some View {
         // The selection goes through `nearest(to:)` for the same reason the
         // label does: the stored default is a plain `Double`, and one that
@@ -1168,10 +1268,13 @@ struct RecordingDetailView: View {
             // Fixed width so switching between "1×" and "1.25×" doesn't resize
             // the seek slider next to it.
             Text(PlaybackSpeed.nearest(to: playbackSpeed).label)
-                .monospacedDigit()
-                .frame(width: 46, alignment: .trailing)
+                .font(Theme.small.monospacedDigit())
+                .foregroundStyle(Theme.muted)
+                .frame(width: 44, height: Theme.Height.button)
+                .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .milaMenu(.plain)
+        .menuIndicator(.hidden)
         .fixedSize()
         .help("Playback speed")
         .accessibilityIdentifier("detail.playback.speed")
@@ -1191,8 +1294,17 @@ struct RecordingDetailView: View {
         segments.first { time >= $0.start && time < $0.end }?.id
     }
 
-    private var activeSegmentID: TranscriptSegment.ID? {
-        Self.activeSegmentID(segments: recording.segments, at: currentTime)
+    /// Between the start and the end: after the last word there is nothing
+    /// left to follow.
+    static func isUnderway(at time: Double, end: Double?) -> Bool {
+        time > 0 && (end.map { $0 - time > 0.1 } ?? true)
+    }
+
+    private func follow(_ time: Double) {
+        let id = time > 0 ? Self.activeSegmentID(segments: recording.segments, at: time) : nil
+        if activeLineID != id { activeLineID = id }
+        let underway = Self.isUnderway(at: time, end: player?.currentItem?.length)
+        if isUnderway != underway { isUnderway = underway }
     }
 
     private func scrollToActive(_ proxy: ScrollViewProxy, id: TranscriptSegment.ID) {
@@ -1232,25 +1344,20 @@ struct RecordingDetailView: View {
     }
 
     /// Floating "Follow playback" affordance, shown only while following is off
-    /// AND playback has actually moved. Without the `currentTime` gate, scrolling
-    /// a transcript you never played would pop a button with nothing to follow.
+    /// AND playback is under way. Without that gate, scrolling a transcript you
+    /// never played, or played to the end, would pop a button with nothing to
+    /// follow.
     @ViewBuilder
     private func followPill(_ proxy: ScrollViewProxy) -> some View {
-        if !isFollowing, currentTime > 0 {
+        if !isFollowing, isUnderway {
             Button {
                 isFollowing = true
-                if let id = activeSegmentID { scrollToActive(proxy, id: id) }
+                if let id = activeLineID { scrollToActive(proxy, id: id) }
             } label: {
-                Label("Follow playback", systemImage: "arrow.down.circle.fill")
-                    .font(.callout)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(.regularMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08),
-                                                    lineWidth: 1))
-                    .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+                Text("Follow along")
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.milaNormal)
+            .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
             .padding(.bottom, 16)
             .help("Resume following playback in the transcript")
             .accessibilityIdentifier("detail.transcript.followPlayback")
@@ -1266,6 +1373,19 @@ struct RecordingDetailView: View {
         p.defaultRate = Float(PlaybackSpeed.nearest(to: playbackSpeed).rawValue)
         observeTime(of: p)
         player = p
+        checkAudioFile()
+    }
+
+    /// Asked when something could have changed and never while drawing: on a
+    /// network drive the answer can take a while.
+    @discardableResult
+    private func checkAudioFile() -> Bool {
+        let isMissing = !FileManager.default.fileExists(atPath: store.audioURL(for: recording).path)
+        if isAudioMissing != isMissing { isAudioMissing = isMissing }
+        // A file that is already open plays on after it is gone, and the
+        // button to stop it is off then.
+        if isMissing { player?.pause() }
+        return !isMissing
     }
 
     /// The player itself stays, and with it the speed, playing or paused, and
@@ -1275,12 +1395,13 @@ struct RecordingDetailView: View {
         let item = makePlayerItem()
         // Before the swap, so nothing plays from the start. `AVPlayer` stops
         // at the end of the file if this is past it.
-        item.seek(to: CMTime(seconds: currentTime, preferredTimescale: 600),
+        item.seek(to: CMTime(seconds: clock.time, preferredTimescale: 600),
                   toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
         // Observed anew: the old observer would report 0:00 during the swap.
         stopObservingTime()
         player.replaceCurrentItem(with: item)
         observeTime(of: player)
+        checkAudioFile()
     }
 
     private func makePlayerItem() -> AVPlayerItem {
@@ -1294,8 +1415,8 @@ struct RecordingDetailView: View {
 
     private func observeTime(of player: AVPlayer) {
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30),
-                                                      queue: .main) { time in
-            currentTime = time.seconds.isFinite ? time.seconds : 0
+                                                      queue: .main) { [clock] time in
+            MainActor.assumeIsolated { clock.time = time.seconds.isFinite ? time.seconds : 0 }
         }
     }
 
@@ -1315,13 +1436,13 @@ struct RecordingDetailView: View {
     private func seek(to seconds: Double) {
         let time = CMTime(seconds: seconds, preferredTimescale: 600)
         player?.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
-        currentTime = seconds
+        clock.time = seconds
     }
 
     private func copyTranscript() {
         let text = TranscriptFormatter.plainText(segments: recording.segments,
                                                  fallback: recording.fullText,
-                                                 names: recording.speakerNames)
+                                                 names: recording.shownSpeakerNames)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
     }
@@ -1329,11 +1450,11 @@ struct RecordingDetailView: View {
     /// Whether there's any AI overview content (summary or action items)
     /// to copy. Gates the header's "Copy summary + action items" button.
     private var hasOverviewToCopy: Bool {
-        let hasSummary = recording.summary?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .isEmpty == false
-        let hasItems = !(recording.actionItems ?? []).isEmpty
-        return hasSummary || hasItems
+        hasSummary || !(recording.actionItems ?? []).isEmpty
+    }
+
+    private var hasSummary: Bool {
+        recording.summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
     /// Copy the AI overview (summary + action items) as plain text: the
@@ -1357,10 +1478,65 @@ struct RecordingDetailView: View {
     }
 }
 
+/// Where playback is. An object of its own, so that only the views that show
+/// it are drawn again 30 times a second.
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published var time: Double = 0
+}
+
+private extension AVPlayerItem {
+    /// Nil until the file has been read.
+    var length: Double? { duration.isNumeric ? duration.seconds : nil }
+}
+
+/// The player at the bottom of the page.
+private struct PlaybackBar<SpeedMenu: View>: View {
+    @ObservedObject var clock: PlaybackClock
+    let player: AVPlayer
+    let duration: Double
+    let isAudioMissing: Bool
+    let seek: (Double) -> Void
+    let reopenFile: () -> Void
+    let checkFile: () -> Bool
+    @ViewBuilder let speedMenu: SpeedMenu
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Theme.line.frame(height: 1)
+            HStack(spacing: 12) {
+                PlayPauseButton(player: player, reopenFile: reopenFile, checkFile: checkFile)
+                    .disabled(isAudioMissing)
+                if isAudioMissing {
+                    Text("The audio file is missing")
+                        .font(Theme.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("detail.playback.missing")
+                } else {
+                    Text(formatDuration(clock.time))
+                        .frame(minWidth: 38, alignment: .trailing)
+                    Slider(value: Binding(get: { clock.time }, set: { seek($0) }), in: 0...max(duration, 0.1))
+                        .controlSize(.small)
+                        .tint(Theme.accent)
+                        .accessibilityLabel(Text("Position"))
+                    Text(formatDuration(duration))
+                    speedMenu
+                }
+            }
+            .font(Theme.small.monospacedDigit())
+            .foregroundStyle(Theme.muted)
+            .padding(.horizontal, 20)
+            .frame(height: 56)
+        }
+    }
+}
+
 private struct PlayPauseButton: View {
     let player: AVPlayer
     /// Gives the player a new item for the recording's file.
     let reopenFile: () -> Void
+    /// Whether it is there.
+    let checkFile: () -> Bool
     /// Stable local state. The previous design wrapped the player in a
     /// `PlayerBridge` ObservableObject and used `@ObservedObject`,
     /// which RE-INSTANTIATED the bridge (and a fresh KVO observer)
@@ -1380,6 +1556,7 @@ private struct PlayPauseButton: View {
             if player.timeControlStatus == .playing {
                 player.pause()
             } else {
+                guard checkFile() else { return }
                 // An item whose file couldn't be read, such as on a drive
                 // that was unplugged, stays failed when the file is back.
                 if player.currentItem?.status == .failed { reopenFile() }
@@ -1387,17 +1564,16 @@ private struct PlayPauseButton: View {
                 // a bare play() there is a no-op — the button looked dead
                 // after a memo played to the end until the user dragged the
                 // slider back. Rewind first in that case.
-                if let item = player.currentItem, item.duration.isNumeric,
-                   item.duration.seconds - player.currentTime().seconds <= 0.1 {
+                if let length = player.currentItem?.length, length - player.currentTime().seconds <= 0.1 {
                     player.seek(to: .zero)
                 }
                 player.play()
             }
         } label: {
-            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                .frame(width: 18, height: 18)
+            (isPlaying ? MilaIcon.pause : .play).view(size: 17)
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.milaIcon)
+        .accessibilityLabel(Text(isPlaying ? "Pause" : "Play"))
         .onAppear {
             isPlaying = (player.timeControlStatus == .playing)
             // KVO on timeControlStatus is enough — fires on every
@@ -1412,259 +1588,6 @@ private struct PlayPauseButton: View {
             observer?.invalidate()
             observer = nil
         }
-    }
-}
-
-/// Live-AI summary + action items, captured at recording stop time and
-/// persisted onto the Recording. Extracted into its own `View` rather
-/// than a `@ViewBuilder` var on the parent so the body's type inference
-/// is contained: a SwiftUI hiccup inside this section never silently
-/// blanks the rest of the detail screen, which is the symptom the user
-/// was hitting when both the sidebar and the detail pane went empty
-/// after transcription completed.
-/// Detail-screen wrapper around the shared `AIOverviewSection` (which
-/// renders Summary + Action items). The wrapper caps the section at
-/// 240 pt inside a `ScrollView` and adds a trailing `Divider` so a
-/// recording with many action items or a long summary can NEVER push
-/// the transcript / playback bar off-screen.
-private struct AIOverviewBanner: View {
-    let summary: String?
-    let items: [ActionItem]
-    let recordingLanguage: String
-    /// Forwarded to `AIOverviewSection` so the summary block shows a
-    /// "Summarizing…" spinner while a regenerate / backfill call is in
-    /// flight.
-    var isSummarizing: Bool = false
-    /// Forwarded to `AIOverviewSection`'s context-menu wiring. nil
-    /// hides the "Regenerate summary" item (e.g. when no LLM is
-    /// configured or the transcript is empty).
-    var onRegenerateSummary: (() -> Void)? = nil
-    /// Forwarded to `AIOverviewSection` for its "Summary language" submenu.
-    var summaryLanguage: RecordingLanguage? = nil
-    var globalOutputLanguage: LiveAISettings.OutputLanguage = .auto
-    var onSetSummaryLanguage: ((RecordingLanguage?) -> Void)? = nil
-    /// Forwarded to `AIOverviewSection.isTranscribing`.
-    var isTranscribing: Bool = false
-
-    var body: some View {
-        let section = AIOverviewSection(
-            summary: summary,
-            items: items,
-            recordingLanguage: recordingLanguage,
-            onRegenerateSummary: onRegenerateSummary,
-            isSummarizing: isSummarizing,
-            // The detail view consolidates copy into two location-based
-            // buttons (Summary+Action-items up top, transcript in the
-            // transcript area), so the per-block header copy buttons are
-            // hidden here. The blocks' right-click copy entries stay.
-            showsBlockCopyButtons: false,
-            summaryLanguage: summaryLanguage,
-            globalOutputLanguage: globalOutputLanguage,
-            onSetSummaryLanguage: onSetSummaryLanguage,
-            isTranscribing: isTranscribing
-        )
-        if section.hasContent {
-            VStack(spacing: 0) {
-                ScrollView {
-                    section
-                        .padding(.horizontal)
-                        .padding(.vertical, 12)
-                }
-                // Hard cap so a recording with many action items or a
-                // long summary can NEVER push the transcript /
-                // playback bar off-screen. The inner content scrolls
-                // independently inside this slot if it exceeds 240 pt.
-                .frame(maxHeight: 240)
-                Divider()
-            }
-        }
-    }
-}
-
-/// Pending speaker-name suggestions (issue #348), one row each, with a
-/// one-click Accept and a Dismiss. Renders nothing when there are none, so a
-/// recording without suggestions looks exactly as before.
-///
-/// Each row shows WHY: the transcript quote the model pointed at (verified to
-/// be in the transcript), or, for "Your name", that it is the only voice on a
-/// recording from this Mac's microphone. A suggestion is never applied on its
-/// own — see `SpeakerNameSuggestion`.
-private struct SpeakerNameSuggestionsBanner: View {
-    let suggestions: [SpeakerNameSuggestion]
-    /// Transcript language, for the "Speaker A" / "דובר א׳" label.
-    let language: String
-    let onAccept: (SpeakerNameSuggestion) -> Void
-    let onDismiss: (SpeakerNameSuggestion) -> Void
-
-    /// Rows shown at their natural height. Beyond this the list scrolls
-    /// inside a fixed slot, so a recording with many speakers can never push
-    /// the transcript or the playback bar off-screen — the same guarantee
-    /// `AIOverviewBanner` gives the summary. Each row is at most three lines
-    /// (`lineLimit(2)` on the reason), so up to this many stay small.
-    static let maxUnscrolledRows = 3
-    /// Height of the scrolling slot once there are more rows than that.
-    static let scrollingHeight: CGFloat = 150
-
-    var body: some View {
-        if !suggestions.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("Suggested speaker names", systemImage: "person.crop.circle.badge.questionmark")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    if suggestions.count > Self.maxUnscrolledRows {
-                        ScrollView {
-                            rows
-                        }
-                        .frame(height: Self.scrollingHeight)
-                    } else {
-                        rows
-                    }
-                }
-                .padding(.horizontal)
-                .padding(.vertical, 10)
-                Divider()
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("detail.speakerNameSuggestions")
-        }
-    }
-
-    private var rows: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(suggestions) { suggestion in
-                row(suggestion)
-            }
-        }
-    }
-
-    private func row(_ suggestion: SpeakerNameSuggestion) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(suggestion.speaker.friendlySpeakerLabel(language: language)) \u{2192} \(suggestion.name)")
-                    .font(.callout)
-                Text(reason(for: suggestion))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Button("Accept") { onAccept(suggestion) }
-                .controlSize(.small)
-                .help("Name this speaker \u{201C}\(suggestion.name)\u{201D}")
-                .accessibilityIdentifier("detail.speakerNameSuggestion.accept.\(suggestion.speaker)")
-            Button {
-                onDismiss(suggestion)
-            } label: {
-                Image(systemName: "xmark")
-            }
-            .buttonStyle(.borderless)
-            .controlSize(.small)
-            .help("Dismiss this suggestion")
-            .accessibilityLabel(Text("Dismiss"))
-            .accessibilityIdentifier("detail.speakerNameSuggestion.dismiss.\(suggestion.speaker)")
-        }
-    }
-
-    private func reason(for suggestion: SpeakerNameSuggestion) -> String {
-        switch suggestion.origin {
-        case .localUser:
-            return "Your name \u{2014} the only voice in a recording from your microphone."
-        case .transcript:
-            return "\u{201C}\(suggestion.evidence)\u{201D}"
-        }
-    }
-}
-
-private struct SegmentRow: View {
-    let segment: TranscriptSegment
-    let isActive: Bool
-    /// Picked for "Delete Segments" / ⌘⌫. Drawn as an outline so it stays
-    /// distinguishable from — and combinable with — the playback highlight.
-    var isSelected: Bool = false
-    let showSpeaker: Bool
-    /// Whether to color the speaker label per-speaker rather than the
-    /// default tint — set by the caller once it's seen more than one
-    /// distinct speaker across the recording.
-    let useSpeakerColor: Bool
-    /// Recording's language so we can render the raw `SPEAKER_00`
-    /// label from pyannote as `Speaker A` / `דובר א׳` in the user's
-    /// language — matching the labels the live view + post-recording
-    /// action items already show.
-    let language: String
-    /// User-assigned speaker names for this recording (raw ID → name).
-    let speakerNames: [String: String]
-    /// Every distinct raw speaker id in the recording, in transcript order.
-    /// The popover offers the ones that aren't this row's as move/merge
-    /// targets.
-    let allSpeakers: [String]
-    let onTap: () -> Void
-    /// Persists a rename picked from the label's popover:
-    /// (raw speaker ID, chosen name or nil-to-reset).
-    let onAssignName: (String, String?) -> Void
-    /// Split this segment into a new unnamed speaker.
-    var onSplit: (() -> Void)?
-    /// Move just this segment to the given raw speaker id.
-    var onMoveLine: ((String) -> Void)?
-    /// Ask to merge this row's speaker (first argument) into another raw id.
-    /// The caller confirms before anything happens.
-    var onRequestMerge: ((_ from: String, _ into: String) -> Void)?
-
-    /// The other speakers, resolved to what the transcript shows for them.
-    private func otherSpeakers(besides raw: String) -> [SpeakerChoice] {
-        allSpeakers.filter { $0 != raw }.map {
-            SpeakerChoice(rawID: $0,
-                          displayName: $0.displaySpeakerName(names: speakerNames,
-                                                             language: language))
-        }
-    }
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            // Speaker prefix sits TIGHT against the text — fixed-width
-            // columns introduced a gap (~30 pt) between the friendly
-            // label "Speaker A" / "דובר א׳" and the actual content.
-            // `fixedSize` keeps the label at its natural width.
-            if showSpeaker, let raw = segment.speaker, !raw.isEmpty {
-                SpeakerLabelButton(
-                    rawID: raw,
-                    names: speakerNames,
-                    language: language,
-                    color: useSpeakerColor ? raw.speakerColor(names: speakerNames) : Color.accentColor,
-                    suffix: ":",
-                    onAssign: { name in onAssignName(raw, name) },
-                    onSplit: onSplit,
-                    otherSpeakers: otherSpeakers(besides: raw),
-                    onMoveLine: onMoveLine,
-                    // Bind this row's speaker as the merge SOURCE; the picker
-                    // only supplies the target.
-                    onRequestMerge: onRequestMerge == nil ? nil : { target in
-                        onRequestMerge?(raw, target)
-                    }
-                )
-                .fixedSize(horizontal: true, vertical: false)
-            }
-            Text(segment.text)
-                .font(.body)
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Text(formatDuration(segment.start))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .fixedSize()
-        }
-        .padding(8)
-        .background(isActive ? Color.accentColor.opacity(0.18) : .clear,
-                    in: RoundedRectangle(cornerRadius: 6))
-        .overlay {
-            if isSelected {
-                RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(Color.accentColor, lineWidth: 1.5)
-            }
-        }
-        .contentShape(Rectangle())
-        .onTapGesture { onTap() }
     }
 }
 

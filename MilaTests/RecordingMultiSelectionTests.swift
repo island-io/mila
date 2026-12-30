@@ -113,6 +113,36 @@ final class RecordingMultiSelectionTests: XCTestCase {
         XCTAssertNil(sel.anchor, "a ⇧-click range can't start from a row that's gone")
     }
 
+    func test_the_arrow_keys_check_one_row_after_the_other() {
+        let multi = RecordingMultiSelection(), rows = (0..<4).map { _ in UUID() }
+        XCTAssertFalse(multi.move(down: true), "an empty list")
+        multi.setVisible(rows)
+        func row(_ down: Bool) -> Int? {
+            XCTAssertTrue(multi.move(down: down))
+            XCTAssertEqual(multi.count, 1)
+            XCTAssertEqual(multi.movedTo, multi.ids.first)
+            return multi.ids.first.flatMap(rows.firstIndex)
+        }
+        XCTAssertEqual([row(true), row(true), row(false), row(false)], [0, 1, 0, 0])
+        multi.clear()
+        XCTAssertEqual([row(false), row(true)], [3, 3])
+        multi.toggle(rows[1])
+        XCTAssertEqual(row(false), 0, "from the first checked one")
+        multi.extend(to: rows[2])
+        XCTAssertEqual(row(true), 3, "from the last checked one")
+    }
+
+    func test_the_arrow_keys_and_return_count_only_alone() {
+        let keys: [(UInt16, RecordingListKey)] = [(125, .down), (126, .up), (36, .open), (76, .open)]
+        for (code, key) in keys {
+            // Arrow keys carry these two.
+            XCTAssertEqual(RecordingListKey.classify(keyCode: code, characters: nil, modifiers: [.function, .numericPad]), key)
+            for modifier: NSEvent.ModifierFlags in [.command, .shift, .option, .control] {
+                XCTAssertNil(RecordingListKey.classify(keyCode: code, characters: nil, modifiers: modifier))
+            }
+        }
+    }
+
     /// The bar's Select All is disabled while every visible row is checked.
     /// A recording arriving in such a list changes that without changing
     /// `ids`, so the selection must publish for the bar to re-enable it.
@@ -189,11 +219,21 @@ final class RecordingMultiSelectionTests: XCTestCase {
     /// trashing the open recording either way ends in the same list.
     func test_trashing_the_open_recording_returns_to_its_folder() {
         var rec = Recording(title: "A", source: .meeting, audioFileName: "A.m4a")
-        XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: ["Work"]), .defaultFolder)
+        XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: ["Work"]), .unfiled)
         rec.folder = "Work"
         XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: ["Work"]), .folder("Work"))
         XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: []), .defaultFolder,
-                       "a folder deleted meanwhile falls back to All Transcriptions")
+                       "a folder deleted meanwhile falls back to All recordings")
+    }
+
+    /// The sidebar's highlighted row, and the way back above an open recording.
+    func test_a_recording_belongs_to_its_folder_or_to_no_folder() {
+        var rec = Recording(title: "A", source: .meeting, audioFileName: "A.m4a")
+        XCTAssertEqual(SidebarSelection.place(of: rec), .unfiled)
+        rec.folder = "Work"
+        XCTAssertEqual(SidebarSelection.place(of: rec), .folder("Work"))
+        rec.deletedAt = Date()
+        XCTAssertEqual(SidebarSelection.place(of: rec), .category(.recentlyDeleted))
     }
 
     func test_an_empty_permanent_delete_request_is_ignored() {

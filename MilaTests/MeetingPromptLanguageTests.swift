@@ -104,7 +104,7 @@ final class MeetingPromptLanguageTests: XCTestCase {
     // MARK: - What is preselected
 
     func test_the_prompt_shows_the_current_language_and_doing_nothing_keeps_it() async throws {
-        for current in RecordingLanguage.allCases {
+        for current in [RecordingLanguage.hebrew, .english, try XCTUnwrap(RecordingLanguage(rawValue: "fr"))] {
             makeCoordinator()
             language.current = current
             let card = try beginCall()
@@ -453,9 +453,12 @@ final class MeetingPromptLanguageTests: XCTestCase {
     }
 
     @discardableResult
-    private func setMenuOpen(_ open: Bool, titles: [String] = ["🇮🇱 Hebrew", "🇬🇧 English"]) -> Menu {
+    private func setMenuOpen(_ open: Bool, titles: [String] = ["Hebrew", "English", "More languages…"]) -> Menu {
         let menu = Menu()
+        // SwiftUI puts a separator before and after a picker.
+        menu.addItem(.separator())
         titles.forEach { menu.addItem(withTitle: $0, action: nil, keyEquivalent: "") }
+        menu.addItem(.separator())
         NotificationCenter.default.post(
             name: open ? NSMenu.didBeginTrackingNotification : NSMenu.didEndTrackingNotification, object: menu)
         return menu
@@ -480,6 +483,46 @@ final class MeetingPromptLanguageTests: XCTestCase {
         XCTAssertEqual(automatic.prompt.app, other)
         XCTAssertTrue(menu.closed, "an automatic start took the place of the prompt that asks")
         XCTAssertFalse(automatic.isPaused)
+    }
+
+    /// The language of this call isn't in the menu yet.
+    func test_the_prompt_waits_for_a_language_added_in_settings_and_takes_it() async throws {
+        let french = try XCTUnwrap(RecordingLanguage(rawValue: "fr"))
+        let card = try beginCall()
+        wait(seconds: 9)
+        card.addLanguage()
+        XCTAssertEqual(SettingsNavigation.shared.pendingAnchor, .languages)
+        XCTAssertEqual(SettingsNavigation.shared.pendingTab, .recording)
+        wait(seconds: 60)
+        XCTAssertTrue(coordinator.card === card)
+        language.add(french)
+        XCTAssertEqual(card.language, french)
+        XCTAssertEqual(card.languages, [.hebrew, .english, french])
+        XCTAssertFalse(card.isPaused)
+        XCTAssertEqual(card.remaining, 10)
+        XCTAssertEqual(language.current, .hebrew, "only this call, until it is recorded")
+        await start(card)
+        XCTAssertEqual(recorder.starts, [french])
+    }
+
+    /// Adding or removing one elsewhere isn't a choice for this call.
+    func test_a_change_to_the_list_keeps_the_pick() throws {
+        let french = try XCTUnwrap(RecordingLanguage(rawValue: "fr"))
+        let card = try beginCall()
+        card.language = .english
+        language.add(french)
+        XCTAssertEqual(card.language, .english)
+        language.remove(french)
+        XCTAssertEqual(card.language, .english)
+    }
+
+    func test_an_automatic_start_doesnt_wait_for_settings_for_good() async throws {
+        settings.setMode(.auto, forBundleID: zoom.bundleID)
+        let card = try beginCall()
+        card.addLanguage()
+        wait(seconds: 39)
+        await settle()
+        XCTAssertEqual(recorder.starts, [.hebrew])
     }
 
     func test_the_prompt_waits_while_the_menu_is_open() throws {
@@ -663,8 +706,7 @@ final class MeetingPromptLanguageTranscriptionTests: XCTestCase {
         let controller = QuickActionsController(
             session: session, store: store, transcription: service, languageSettings: language,
             postRecording: PostRecordingCoordinator(
-                store: store, transcription: service,
-                llm: LLMSettings(defaults: UserDefaults(suiteName: "\(suitePrefix).llm")!)))
+                store: store, transcription: service))
         controller.microphonePermissionOverride = { true }
         return (controller, service)
     }
@@ -914,22 +956,38 @@ final class MeetingPromptLanguageMenuTests: XCTestCase {
 
     private func menu(in panel: NSPanel) -> NSObject? {
         (panel.contentView?.accessibilityChildren() ?? []).compactMap { $0 as? NSObject }
-            .first { string("accessibilityRole", of: $0) == "AXPopUpButton" }
+            .first { string("accessibilityIdentifier", of: $0) == "meetingPrompt.language" }
     }
 
     private func string(_ name: String, of element: NSObject) -> String {
         let selector = Selector((name))
         guard element.responds(to: selector) else { return "" }
-        return element.perform(selector)?.takeUnretainedValue() as? String ?? ""
+        let value = element.perform(selector)?.takeUnretainedValue()
+        return value as? String ?? (value as? NSAttributedString)?.string ?? ""
+    }
+
+    /// The name VoiceOver reads. SwiftUI puts a menu's in the title or in the
+    /// label, depending on the macOS version.
+    private func name(of element: NSObject) -> String {
+        let title = string("accessibilityTitle", of: element)
+        return title.isEmpty ? string("accessibilityLabel", of: element) : title
+    }
+
+    /// What the card tells VoiceOver, for a failure on a Mac that isn't at hand.
+    private func description(of panel: NSPanel) -> String {
+        (panel.contentView?.accessibilityChildren() ?? []).compactMap { $0 as? NSObject }.map { element in
+            ["Identifier", "Role", "Title", "Label", "Value"]
+                .map { "\($0)=\(string("accessibility\($0)", of: element))" }.joined(separator: " ")
+        }.joined(separator: "\n")
     }
 
     func test_every_start_prompt_has_the_menu_and_voiceover_can_read_it() throws {
         for (automatic, failed) in [(false, false), (true, false), (false, true)] {
             let (_, panel) = makePanel(automatic: automatic, startFailed: failed)
             let menu = try XCTUnwrap(menu(in: panel), "automatic: \(automatic), failed: \(failed)")
-            XCTAssertEqual(string("accessibilityIdentifier", of: menu), "meetingPrompt.language")
-            XCTAssertEqual(string("accessibilityLabel", of: menu), "Recording language")
-            XCTAssertEqual(string("accessibilityValue", of: menu), "🇮🇱 Hebrew")
+            XCTAssertEqual(string("accessibilityRole", of: menu), "AXMenuButton")
+            XCTAssertEqual(name(of: menu), "Recording language", description(of: panel))
+            XCTAssertEqual(string("accessibilityValue", of: menu), "Hebrew")
             XCTAssertEqual(menu.value(forKey: "accessibilityEnabled") as? Bool, true)
         }
     }
@@ -937,10 +995,19 @@ final class MeetingPromptLanguageMenuTests: XCTestCase {
     func test_a_managed_language_is_shown_disabled_and_says_why() throws {
         let (_, panel) = makePanel(managed: .init(recordingLanguage: .english))
         let menu = try XCTUnwrap(menu(in: panel))
-        XCTAssertEqual(string("accessibilityValue", of: menu), "🇬🇧 English")
+        XCTAssertEqual(string("accessibilityValue", of: menu), "English")
         XCTAssertEqual(menu.value(forKey: "accessibilityEnabled") as? Bool, false)
         let help = string("accessibilityHelp", of: menu)
         XCTAssertTrue(help.contains("managed by your organization"), help)
+    }
+
+    /// The menu that turns the prompt off for an app shows only an icon.
+    func test_voiceover_finds_the_more_menu() {
+        let (_, panel) = makePanel()
+        let titles = (panel.contentView?.accessibilityChildren() ?? []).compactMap { $0 as? NSObject }
+            .filter { string("accessibilityIdentifier", of: $0) == "meetingPrompt.chevron" }
+            .map { name(of: $0) }
+        XCTAssertEqual(titles, ["More options"], description(of: panel))
     }
 
     func test_the_stop_prompt_has_no_menu() {
@@ -972,7 +1039,7 @@ final class MeetingPromptLanguageMenuTests: XCTestCase {
             // Inside the menu's own event loop, as the countdown's timer is.
             RunLoop.main.perform(inModes: [.common, .eventTracking]) {
                 MainActor.assumeIsolated {
-                    titles = menu.items.map(\.title)
+                    titles = menu.items.filter { !$0.isSeparatorItem }.map(\.title)
                     expired = (0..<60).contains { _ in card.advance(by: 1) }
                     card.closeLanguageMenu()
                 }
@@ -988,13 +1055,14 @@ final class MeetingPromptLanguageMenuTests: XCTestCase {
             RunLoop.main.add(fallback, forMode: .common)
         }
         defer { NotificationCenter.default.removeObserver(opened) }
-        _ = button.perform(Selector(("accessibilityPerformPress")))
+        let pressed = (button as AnyObject).accessibilityPerformPress?()
         let deadline = Date().addingTimeInterval(10)
         while expired == nil || card.isPaused, Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         }
 
-        XCTAssertEqual(titles, ["🇮🇱 Hebrew", "🇬🇧 English"])
+        XCTAssertEqual(titles, ["Hebrew", "English", "More languages…"],
+                       "press: \(String(describing: pressed))\n\(description(of: panel))")
         XCTAssertEqual(expired, false, "a minute with the menu open doesn't use up the countdown")
         XCTAssertTrue(closedByThePrompt)
         XCTAssertFalse(card.isPaused, "it goes on once the menu is closed")

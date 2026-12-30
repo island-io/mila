@@ -245,6 +245,34 @@ final class RemotePieceTranscriptionTests: XCTestCase {
         XCTAssertEqual(fixture.server.requestCount, 1)
     }
 
+    func test_only_the_message_of_a_server_error_is_shown() {
+        for body in [#"{"error": {"message": "No such model", "type": "invalid_request_error"}}"#,
+                     #"{"error": "No such model"}"#,
+                     #"{"message": "No such model", "code": 404}"#,
+                     #"{"detail": "No such model"}"#,
+                     #"{"detail": [{"loc": ["body", "model"], "msg": "No such model"}]}"#] {
+            let shown = RemoteWhisperEngine.RemoteError.http(status: 404, body: body).errorDescription ?? ""
+            XCTAssertTrue(shown.contains("No such model"), shown)
+            XCTAssertFalse(shown.contains("{"), shown)
+        }
+    }
+
+    func test_the_part_of_a_server_error_that_says_what_is_wrong_is_shown() {
+        for (body, message) in [
+            (#"{"error": "Bad Request", "message": "Model large-v3 is not loaded"}"#, "Model large-v3 is not loaded"),
+            (#"{"error": "Bad Request", "detail": "Model large-v3 is not loaded"}"#, "Model large-v3 is not loaded"),
+            (#"{"error": "Bad Request", "message": ""}"#, "Bad Request"),
+            (#"{"error": {"message": "No such model"}, "message": "Not Found"}"#, "No such model"),
+            (#"{"detail": [{"loc": ["body", "model"], "msg": "Field required"}]}"#, "model: Field required"),
+            (#"{"detail": [{"loc": ["body"], "msg": "Field required"}]}"#, " Field required"),
+        ] {
+            let shown = RemoteWhisperEngine.RemoteError.http(status: 400, body: body).errorDescription ?? ""
+            XCTAssertTrue(shown.contains(message), "\(shown) for \(body)")
+            XCTAssertFalse(shown.contains("Bad Request") && message != "Bad Request", shown)
+            XCTAssertFalse(shown.contains("body"), shown)
+        }
+    }
+
     /// A stretch of exact digital silence inside a real recording is not
     /// uploaded — `upload` would refuse it as "no audio was captured" and
     /// fail a perfectly good recording.
@@ -702,10 +730,10 @@ final class RemoteLongRecordingServiceTests: XCTestCase {
         XCTAssertEqual(row.status, .failed)
         XCTAssertEqual(row.fullText, "live draft", "the draft is kept")
         // The row's own wording — the header prefixes it with "Transcription
-        // failed:" — not the alert's "Re-transcription skipped: …".
+        // failed:" — not the alert's "Re-process skipped: …".
         XCTAssertEqual(row.visibleTranscriptionFailureReason, Recording.unusableAudioFailureReason)
         let alert = try XCTUnwrap(service.lastError)
-        XCTAssertTrue(alert.hasPrefix("Re-transcription skipped"), alert)
+        XCTAssertTrue(alert.hasPrefix("Re-process skipped"), alert)
         XCTAssertEqual(fixture?.server.requestCount, 0, "nothing was sent")
     }
 }

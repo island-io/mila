@@ -1080,7 +1080,7 @@ final class MilaMCPToolHandlersTests: XCTestCase {
                 actionItems: [
                     .init(id: "a1", text: "Ship it", speaker: "SPEAKER_00",
                           timestampSeconds: 12.5, source: "voice_command",
-                          addedAt: Date(timeIntervalSince1970: 1_700_000_100)),
+                          addedAt: Date(timeIntervalSince1970: 1_700_000_100), isDone: true),
                     .init(id: "a2", text: "Maybe refactor", timestampSeconds: 30,
                           source: "inferred"),
                 ],
@@ -1096,6 +1096,8 @@ final class MilaMCPToolHandlersTests: XCTestCase {
         XCTAssertEqual(items[0]["speaker"] as? String, "Dana")
         XCTAssertEqual(items[0]["source"] as? String, "voice_command")
         XCTAssertEqual(items[0]["timestamp_seconds"] as? Double, 12.5)
+        XCTAssertEqual(items[0]["done"] as? Bool, true)
+        XCTAssertNil(items[1]["done"])
 
         XCTAssertEqual(items[1]["source"] as? String, "inferred")
         XCTAssertNil(items[1]["speaker"], "an unattributed item must not invent a speaker")

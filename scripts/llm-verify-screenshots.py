@@ -10,26 +10,23 @@ reports a layout regression.
 What the LLM is told to look for
 --------------------------------
 For HOME shots (filename contains "home" or "launch"):
-  * Left sidebar list visible with rows: Home, Queue, More, Folders,
-    All Transcriptions, Trash, Settings.
-  * Main pane shows a "Mila / by Island" wordmark and a Record button.
+  * Left sidebar visible with Home, All recordings, Folders, Settings, Trash.
+  * Main pane shows a Record button and the recent recordings.
   * No visibly-empty main pane.
 
 For DETAIL shots (filename contains "detail"):
-  * Sidebar list still visible (same rows as above).
-  * Main pane shows the recording's title at the TOP, a transcript
-    or progress indicator in the middle, and a playback bar at the
-    bottom.
+  * Sidebar still visible (same rows as above).
+  * Main pane shows the recording's title at the TOP, notes or a transcript
+    in the middle, and a playback bar at the bottom.
   * Nothing collapsed / nothing pushed off-screen.
 
 For LIST shots (filename contains "transcriptions" or "list"):
-  * Sidebar list visible.
+  * Sidebar visible.
   * Main pane shows a list header + at least one recording row.
 
 For SETTINGS shots (filename contains "settings"):
-  * Left sidebar lists the nine section rows (General … Storage), one
-    selected.
-  * Right pane shows that section's real controls, not a blank card.
+  * Left sidebar lists the seven pages (AI … Storage), one selected.
+  * Right pane shows that page's real controls, not a blank card.
   * No tab strip and no ">>" overflow chevron.
 
 The script exits non-zero if Claude reports ANY of: sidebar items
@@ -94,21 +91,20 @@ def classify(name: str) -> str:
 EXPECTATIONS = {
     "home": (
         "This should be Mila's HOME view. Expected layout:\n"
-        "  - LEFT SIDEBAR shows a list of rows: at minimum Home, Queue, More, "
-        "Folders, All Transcriptions, Settings, Trash. The sidebar should NOT "
+        "  - LEFT SIDEBAR shows a list of rows: at minimum Home, All "
+        "recordings, Folders, Settings, Trash. The sidebar should NOT "
         "be empty.\n"
-        "  - MAIN PANE shows a centered 'Mila / by Island' wordmark and a "
-        "primary Record button (or 'Transcribe' / 'Transcribe and Summarize' "
-        "label).\n"
+        "  - MAIN PANE shows a primary Record button, and below it the most "
+        "recent recordings.\n"
         "  - No content should be cut off, overflowing the window, or "
         "displaced to one tiny corner."
     ),
     "list": (
         "This should be Mila's RECORDINGS LIST view (e.g. All "
-        "Transcriptions, a folder). Expected layout:\n"
-        "  - LEFT SIDEBAR with the standard rows (Home, Queue, More, Folders, "
-        "Settings, Trash).\n"
-        "  - MAIN PANE shows a header (e.g. 'All Transcriptions') and at "
+        "recordings, a folder). Expected layout:\n"
+        "  - LEFT SIDEBAR with the standard rows (Home, All recordings, "
+        "Folders, Settings, Trash).\n"
+        "  - MAIN PANE shows a header (e.g. 'All recordings') and at "
         "least one recording row beneath it. The main pane should NOT be "
         "empty when there is a seeded recording.\n"
         "  - Layout should not be overflowing or misaligned."
@@ -117,8 +113,8 @@ EXPECTATIONS = {
         "This should be Mila's SETTINGS window (a separate, smaller window "
         "from the main one). Expected layout:\n"
         "  - LEFT SIDEBAR is a list of section rows, each an icon plus a "
-        "label, reading top to bottom: General, Audio, Models, AI Provider, "
-        "AI Features, Speakers, Meetings, Voice Memos, Storage. One row is "
+        "label, reading top to bottom: AI, Calendar, After meetings, "
+        "Recording, Speakers, General, Storage. One row is "
         "highlighted as selected. The sidebar MUST NOT be empty — an empty "
         "sidebar is the exact regression this check exists for.\n"
         "  - RIGHT PANE shows the selected section's controls: a heading and "
@@ -134,12 +130,12 @@ EXPECTATIONS = {
     ),
     "detail": (
         "This should be Mila's RECORDING DETAIL view. Expected layout:\n"
-        "  - LEFT SIDEBAR with the standard rows (Home, Queue, More, Folders, "
-        "Settings, Trash) — these MUST still be visible; the sidebar going "
+        "  - LEFT SIDEBAR with the standard rows (Home, All recordings, "
+        "Folders, Settings, Trash) — these MUST still be visible; the sidebar going "
         "empty is the bug we are looking for.\n"
         "  - MAIN PANE shows: a title strip at the top with the recording's "
-        "name, a transcript area or 'No transcript yet' placeholder in the "
-        "middle, and a playback bar with a play button + slider at the "
+        "name, its notes or transcript (or a line saying there is none yet) "
+        "in the middle, and a playback bar with a play button + slider at the "
         "bottom.\n"
         "  - Nothing should be pushed off-screen, no large empty areas, the "
         "title strip must NOT be missing."

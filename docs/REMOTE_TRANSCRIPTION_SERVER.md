@@ -5,7 +5,7 @@ Mila can offload transcription to any server that implements OpenAI's
 endpoint. This guide shows how to stand up such a server with an **[ivrit.ai](https://www.ivrit.ai/)**
 Hebrew model — but the same setup works for any Whisper model.
 
-Once it's running, point Mila at it under **Settings → Models → Backend → Remote API**.
+Once it's running, point Mila at it under **Settings → Recording → Transcribe on → A server**.
 
 ---
 
@@ -65,7 +65,7 @@ runs reuse it.
 ### 2. Verify it's up
 
 ```bash
-# Lists available models — Mila's "Test connection" button hits this too.
+# Lists available models — Mila's "Check the connection" button hits this too.
 curl http://localhost:8000/v1/models
 
 # Transcribe a sample file end-to-end.
@@ -78,23 +78,23 @@ curl http://localhost:8000/v1/audio/transcriptions \
 
 ### 3. Point Mila at it
 
-In **Settings → Models**:
+In **Settings → Recording**:
 
-| Field      | Value                                          |
-|------------|------------------------------------------------|
-| Backend    | **Remote API**                                 |
-| Endpoint   | `http://localhost:8000/v1`                     |
-| Model      | **ivrit.ai large-v3-turbo (Hebrew)**            |
-| API key    | *(leave blank — speaches doesn't require auth)* |
+| Field          | Value                                           |
+|----------------|-------------------------------------------------|
+| Transcribe on  | **A server**                                    |
+| Server address | `http://localhost:8000/v1`                      |
+| Model          | **ivrit.ai large-v3-turbo (Hebrew)**            |
+| Key            | *(leave blank — speaches doesn't require auth)* |
 
 **Model** is a picker of the configurations Mila is known to work with, grouped
 into OpenAI-hosted and self-hosted. Choosing the ivrit.ai entry sets the model
-id (`ivrit-ai/whisper-large-v3-turbo-ct2`), fills in the endpoint above, and
-pre-fills the English model — see *Language* under Notes. If your server serves
-a model id that isn't in the list, pick **Custom…** and type it under
-**Advanced**; free text is still fully supported.
+id (`ivrit-ai/whisper-large-v3-turbo-ct2`), fills in the address above, and
+fills in **Model for other languages** — see *Language* under Notes. If your server serves
+a model id that isn't in the list, pick **Other model** and type it in the
+field that appears.
 
-Click **Test connection**, then record. Mila uploads each recording as a compact
+Click **Check the connection**, then record. Mila uploads each recording as a compact
 `.m4a` and asks for `verbose_json`, so per-segment timestamps (and therefore
 SRT export + speaker diarization) keep working exactly as with the local engine.
 
@@ -102,7 +102,7 @@ SRT export + speaker diarization) keep working exactly as with the local engine.
 
 ## Option B — OpenAI's hosted Whisper API
 
-No server to run. In **Settings → Models**:
+No server to run. In **Settings → Recording**:
 
 | Field      | Value                          |
 |------------|--------------------------------|
@@ -145,9 +145,9 @@ than letting the missing timings turn up in the transcript.
   host, terminate TLS (e.g. behind a reverse proxy) and require an API key —
   then set that key in Mila. Don't send audio over plaintext HTTP across a
   network you don't trust.
-- **Language.** Mila forwards the recording language (`he` / `en`), and uses it
-  to pick which model id to send when you've set an **English model** (Settings
-  → Models). Leave that field empty — as this quickstart does — and *every*
+- **Language.** Mila forwards the recording language (`he`, `en`, `fr`, …), and
+  uses it to pick which model id to send when you've set a **Model for other
+  languages** (every language but Hebrew; Settings → Recording). Leave that field empty — as this quickstart does — and *every*
   language uses **Model**, which is what you want for a multilingual server.
   There's no auto-detect: the speaker picks the language in the toolbar, because
   the model is chosen *from* that choice.

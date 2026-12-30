@@ -81,8 +81,7 @@ final class LiveTranscriptLineDeleteTests: XCTestCase {
             defaults: UserDefaults(suiteName: "\(suitePrefix).language")!)
         postRecording = PostRecordingCoordinator(
             store: store,
-            transcription: service,
-            llm: LLMSettings(defaults: UserDefaults(suiteName: "\(suitePrefix).llm")!))
+            transcription: service)
         controller = QuickActionsController(session: session,
                                             store: store,
                                             transcription: service,
@@ -100,7 +99,7 @@ final class LiveTranscriptLineDeleteTests: XCTestCase {
         // one: `stopRecording` then saves the live segments instead of
         // enqueuing the WAV for a batch pass that would overwrite them. It is
         // also the only mode in which the UI offers the delete control (see
-        // `liveTranscriptIsSaved` in LiveAIRecordingView).
+        // `isSaved` in LiveRecordingView).
         liveAISettings.useVAD = true
         controller.liveAISettings = liveAISettings
 
@@ -198,50 +197,6 @@ final class LiveTranscriptLineDeleteTests: XCTestCase {
     }
 
     // MARK: -
-
-    /// The signal the Live AI feed loop watches to know a deletion happened
-    /// (issue #239). It has to be a COUNT, not a Bool: the loop compares it
-    /// against the value it last saw, so a second deletion after the session
-    /// has already been restarted once still registers. `hasUserDeletedSegments`
-    /// cannot do that job — it latches true on the first delete and never
-    /// changes again.
-    func test_deletionCount_tracks_each_delete_and_resets_per_recording() async throws {
-        let url = store.freshAudioURL(suggestedName: "DeletionCount")
-        try TestSupport.writeStereo48kSineWav(at: url, durationSeconds: 0.6)
-        await controller.startFakeRecordingForTesting(outputURL: url)
-
-        await stub.setDefaultCanned([
-            TranscriptSegment(start: 0, end: 1, text: "one"),
-            TranscriptSegment(start: 2, end: 3, text: "two"),
-            TranscriptSegment(start: 4, end: 5, text: "three"),
-        ])
-        transcriber.start(language: "en")
-        XCTAssertEqual(transcriber.deletionCount, 0, "a fresh recording starts at zero")
-
-        transcriber.ingest(ArraySlice(Array(repeating: Float(0.3), count: 32_000)))
-        await transcriber.transcribeNow()
-        XCTAssertEqual(transcriber.segments.count, 3, "precondition")
-        XCTAssertEqual(transcriber.deletionCount, 0, "transcribing must not look like a deletion")
-
-        transcriber.removeSegment(id: try XCTUnwrap(transcriber.segments.first).id)
-        XCTAssertEqual(transcriber.deletionCount, 1)
-
-        transcriber.removeSegment(id: try XCTUnwrap(transcriber.segments.first).id)
-        XCTAssertEqual(transcriber.deletionCount, 2,
-                       "a second delete has to be distinguishable from the first")
-
-        // A no-op delete is not a deletion: the loop would otherwise abandon a
-        // perfectly good LLM session for an id that matched nothing.
-        transcriber.removeSegment(id: UUID())
-        XCTAssertEqual(transcriber.deletionCount, 2,
-                       "removing an unknown id must not bump the count")
-
-        // Per-recording, like `deletedRanges` — otherwise the next recording's
-        // feed loop starts out of step and restarts its session on tick one.
-        transcriber.start(language: "en")
-        XCTAssertEqual(transcriber.deletionCount, 0)
-        XCTAssertFalse(transcriber.hasUserDeletedSegments)
-    }
 
     /// The load-bearing test. Delete a line, stop the recording, then check
     /// every artifact the transcript is copied into.
@@ -385,59 +340,6 @@ final class LiveTranscriptLineDeleteTests: XCTestCase {
                        "the second recording was never transcribed — the previous recording's "
                        + "emptying leaked and made its empty transcript look authoritative")
         XCTAssertEqual(fresh.status, .completed)
-    }
-
-    /// Emptying the transcript has to take the artifacts DERIVED from it too.
-    /// Nothing downstream would: `RecordingSummarizer.regenerate` bails on an
-    /// empty `fullText` (and only ever writes `summary`, never `actionItems`),
-    /// and an authoritative row owes no batch pass, so there is no completion
-    /// hook either. Without the clear, the transcript reads clean while the
-    /// deleted words sit in the `summary` field of `recordings.json` and in
-    /// MCP `get_transcript`, which serves summary + action items by default.
-    /// (Cursor Bugbot on #229.)
-    func test_emptying_the_transcript_drops_the_ai_output_derived_from_it() async throws {
-        try await recordTwoLinesAndDeleteTheSecond()
-        let survivor = try XCTUnwrap(transcriber.segments.first)
-        transcriber.removeSegment(id: survivor.id)
-        feedSidecar()
-
-        // Attached after the recording is under way so nothing in the start
-        // path can clear the seeded output before Stop reads it.
-        let ai = LiveAISession(
-            llmSettings: LLMSettings(defaults: UserDefaults(suiteName: "\(suitePrefix).llm")!),
-            liveAISettings: liveAISettings)
-        ai.seedForTesting(
-            summary: "The team discussed \(Self.deletedLine) at length.",
-            actionItems: [ActionItem(id: UUID().uuidString,
-                                     text: "follow up on \(Self.deletedLine)",
-                                     speaker: nil,
-                                     timestampSeconds: 0,
-                                     source: .llmInferred,
-                                     addedAt: Date())])
-        controller.liveAISession = ai
-
-        await controller.stopRecording()
-        await controller.awaitFinalizeTails()
-        await service.waitForIdle()
-
-        let saved = try XCTUnwrap(store.recordings.first)
-        XCTAssertNil(saved.summary,
-                     "the saved summary was derived from the transcript the user deleted")
-        XCTAssertNil(saved.actionItems,
-                     "the saved action items were derived from the transcript the user deleted")
-
-        let transcript = try callTool("get_transcript", ["id": saved.id.uuidString])
-        XCTAssertNotNil(transcript["transcript"] as? String,
-                        "precondition: get_transcript resolved this recording at all")
-        let served = String(describing: transcript)
-        XCTAssertFalse(served.contains(Self.deletedLine),
-                       "get_transcript still serves the deleted words via summary / action items")
-        XCTAssertFalse(served.contains(Self.keptLine))
-
-        for file in allTextOnDisk() {
-            XCTAssertFalse(file.text.contains(Self.deletedLine),
-                           "deleted transcript text survived in \(file.path)")
-        }
     }
 
     /// The MCP read paths specifically. `search_transcripts` goes through

@@ -77,8 +77,8 @@ final class TranscriptionService: ObservableObject {
     /// main-actor run as the `store.update` that flips the row to
     /// `.completed`. The gap between those two is the window issue #211
     /// describes: the recording already reads as finished, its labels are
-    /// still the live diarizer's over-segmented ones, and a "Send to Claude"
-    /// fired in that gap ships them to the CLI — silently and permanently,
+    /// still the live diarizer's over-segmented ones, and a summary
+    /// started in that gap sends them to the AI — silently and permanently,
     /// since nothing reconciles the CLI's answer once the good labels land.
     ///
     /// A set, not a single id, because the tail is id-keyed: the user can
@@ -96,7 +96,17 @@ final class TranscriptionService: ObservableObject {
     /// is queued.
     @Published private(set) var preparingTranscriptIDs: Set<UUID> = []
     @Published private(set) var progress: Double = 0
-    @Published var lastError: String?
+    @Published var lastError: String? {
+        didSet { lastErrorTitle = Self.transcriptionErrorTitle }
+    }
+    /// The alert is shared: recording and importing report here too.
+    private(set) var lastErrorTitle = transcriptionErrorTitle
+    private static let transcriptionErrorTitle = "Couldn't transcribe"
+
+    func report(_ message: String, title: String) {
+        lastError = message
+        lastErrorTitle = title
+    }
 
     /// True while the underlying whisper engine is doing a "noticeable"
     /// first-time load — currently means a sibling `-encoder.mlmodelc`
@@ -148,7 +158,7 @@ final class TranscriptionService: ObservableObject {
     /// Shown when capture produced no samples at all — the microphone's
     /// problem, surfaced as the microphone's problem. See the guard in
     /// `transcribeOnceSegments`.
-    static let noAudioCapturedMessage = "No audio was captured, so there was nothing to transcribe. Check System Settings ▸ Privacy & Security ▸ Microphone, and that the input selected in Settings ▸ Audio Input isn't muted, disconnected, or in use by another app."
+    static let noAudioCapturedMessage = "No audio was captured, so there was nothing to transcribe. Check System Settings ▸ Privacy & Security ▸ Microphone, and that the input selected in Settings ▸ Recording isn't muted, disconnected, or in use by another app."
 
     private let engine: any TranscribingEngine
     /// Decodes a recording for a batch pass. A seam so tests can stop, rename
@@ -375,6 +385,12 @@ final class TranscriptionService: ObservableObject {
         // Queue's Remove does, in the same main-actor turn as the delete.
         store.permanentlyDeleted
             .sink { [weak self] ids in self?.cancelRuns(forDeleting: ids) }
+            .store(in: &cancellables)
+        store.trashed
+            .sink { [weak self] ids in self?.stopForTrash(ids) }
+            .store(in: &cancellables)
+        store.restored
+            .sink { [weak self] ids in self?.goOnAfterTrash(ids) }
             .store(in: &cancellables)
     }
 
@@ -794,6 +810,10 @@ final class TranscriptionService: ObservableObject {
     /// could hard-delete it (plus its audio) on a deliberate retry.
     private var retranscriptionIDs: Set<UUID> = []
 
+    /// Recordings whose first transcription was stopped because they were
+    /// moved to the trash. It goes on if they come back.
+    private var stoppedForTrash: Set<UUID> = []
+
     /// Enqueue a recording for transcription. Returns immediately.
     /// Calls don't overlap — the queue drains FIFO on a single background task.
     /// Idempotent: re-enqueuing the active or already-queued recording is a no-op.
@@ -831,6 +851,31 @@ final class TranscriptionService: ObservableObject {
             (\(recording.title, privacy: .private)), \
             queue depth: \(self.queue.count, privacy: .public)
             """)
+    }
+
+    /// Queued for or inside a transcription pass, or about to be, so the
+    /// recording can't be processed again now.
+    func isBusy(_ id: UUID) -> Bool {
+        activeRecordingID == id || pendingIDs.contains(id) || preparingTranscriptIDs.contains(id)
+            // An "End Conversation Here" audio cut is still running: a run
+            // now would read the full audio and write the removed lines back
+            // (#357). The store refuses it as well.
+            || store.audioTrimPendingIDs.contains(id)
+    }
+
+    /// Makes the transcript, the summary and the name again, in `language` or
+    /// the recording's own.
+    ///
+    /// Asks `isBusy` before the store changes: `enqueue` ignores a recording
+    /// that is already in line, but its status and language would be
+    /// overwritten. And it goes through the store, which hands back the live
+    /// recording: the audio may have been compressed under a new name since
+    /// the view that asks was drawn.
+    func reprocess(_ id: UUID, in language: RecordingLanguage? = nil, withAI: Bool) {
+        guard !isBusy(id),
+              let prepared = store.prepareForReprocessing(id: id, language: language?.rawValue, withAI: withAI)
+        else { return }
+        enqueue(prepared, isRetranscription: true)
     }
 
     /// Wait until the worker has fully drained the queue and gone idle.
@@ -967,7 +1012,7 @@ final class TranscriptionService: ObservableObject {
     func probeRemoteBackendIfActive() async {
         guard !cancellation.isStopped, remoteSettings.isActive else { return }
         guard remoteSettings.isConfigured else {
-            lastError = "Remote transcription is selected but not configured. Open Settings → Models to set the endpoint and API key."
+            lastError = "Mila is set to transcribe on a server, but the server isn't set up. Add its address and key in Settings → Recording."
             return
         }
         await remoteSettings.testConnection()
@@ -977,7 +1022,7 @@ final class TranscriptionService: ObservableObject {
         // already moved past.
         if cancellation.isStopped || Task.isCancelled { return }
         if case .failed(let message) = remoteSettings.testStatus {
-            lastError = "Remote transcription server check failed: \(message) Your audio is still being recorded — fix the endpoint or API key in Settings → Models, then re-transcribe."
+            lastError = "Remote transcription server check failed: \(message) Your audio is still being recorded — fix the server's address or key in Settings → Recording, then re-transcribe."
         }
     }
 
@@ -1554,7 +1599,7 @@ final class TranscriptionService: ObservableObject {
     /// see `withPolledCancellation`). Idempotent — repeated calls are a no-op.
     ///
     /// An id that is neither queued nor active is flagged ahead of time, so a
-    /// run enqueued after the cancel — the rename sheet's Discard can land
+    /// run enqueued after the cancel — the save dialog's Discard can land
     /// while `stopRecording` is still finalizing — is skipped. A QUEUED id is
     /// not flagged: dropping it is the whole cancel, and a flag nothing
     /// consumes would silently swallow the recording's next Transcribe (e.g.
@@ -1578,7 +1623,7 @@ final class TranscriptionService: ObservableObject {
     /// queue or aborted mid-pass, as the Queue's Remove does, so whisper and
     /// the diarizer don't go on working on audio that is gone. Called for
     /// every `RecordingStore.permanentlyDeleted` (see `init`); a caller that
-    /// cancels first (Remove, the rename sheet's Discard) makes this a no-op.
+    /// cancels first (Remove, the save dialog's Discard) makes this a no-op.
     ///
     /// Unlike `cancel(recordingID:)`, an id with nothing queued or running is
     /// left alone rather than flagged ahead of time: nothing would consume
@@ -1611,24 +1656,64 @@ final class TranscriptionService: ObservableObject {
     ///    UI only offers Stop while `isQueuedOrActive` is true.
     @discardableResult
     func deferTranscription(of recordingID: UUID) -> Bool {
-        if queue.contains(where: { $0.id == recordingID }) {
-            // Never started: dropping it from the queue is the whole stop.
-            queue.removeAll { $0.id == recordingID }
-            retranscriptionIDs.remove(recordingID)
+        guard !stopRuns(of: [recordingID]).isEmpty else { return false }
+        store.markTranscriptionDeferred(recordingID)
+        return true
+    }
+
+    /// Returns the ones that were in line or running.
+    private func stopRuns(of ids: [UUID]) -> [UUID] {
+        let wanted = Set(ids)
+        // Never started: dropping it from the queue is the whole stop.
+        var stopped = Set(queue.map(\.id)).intersection(wanted)
+        if !stopped.isEmpty {
+            queue.removeAll { stopped.contains($0.id) }
+            retranscriptionIDs.subtract(stopped)
             publishPending()
-        } else if processingID == recordingID {
+        }
+        if let id = processingID, wanted.contains(id), !stopped.contains(id) {
             // Mid-pass. whisper polls the flag through its abort callback and
             // the diarization step polls it through `withPolledCancellation`;
             // `process` then unwinds without writing a status, and `run()`
             // clears the flag once it has.
-            cancellation.insert(recordingID)
-            stoppingRecordingID = recordingID
-        } else {
-            return false
+            cancellation.insert(id)
+            stoppingRecordingID = id
+            stopped.insert(id)
         }
-        serviceLog.log("deferred \(recordingID.uuidString.prefix(8), privacy: .public) — stopped by the user to transcribe later")
-        store.markTranscriptionDeferred(recordingID)
-        return true
+        for id in stopped {
+            serviceLog.log("deferred \(id.uuidString.prefix(8), privacy: .public) — stopped by the user to transcribe later")
+        }
+        return Array(stopped)
+    }
+
+    /// Moving a recording to the trash stops its transcription as "Later"
+    /// does, so nothing is worked on that the user threw away and the
+    /// recording is usable when it is restored.
+    private func stopForTrash(_ ids: [UUID]) {
+        let stopped = stopRuns(of: ids)
+        noteStoppedForTrash(store.markTranscriptionsDeferred(stopped, savesNow: false))
+    }
+
+    /// `settled` are the rows the trash settled. One the user had put off is
+    /// not among them, even while its run is still stopping.
+    private func noteStoppedForTrash(_ settled: [UUID]) {
+        let settled = Set(settled)
+        // Processing a recording again was undone, and stays so.
+        stoppedForTrash.formUnion(store.recordings.filter { settled.contains($0.id) && $0.isTranscriptionDeferred }.map(\.id))
+    }
+
+    /// Undo, or Restore: a recording that was still waiting for its transcript
+    /// goes back in line.
+    private func goOnAfterTrash(_ ids: [UUID]) {
+        let stopped = stoppedForTrash.intersection(ids)
+        guard !stopped.isEmpty else { return }
+        stoppedForTrash.subtract(stopped)
+        let waiting = store.recordings.filter {
+            stopped.contains($0.id) && $0.isTranscriptionDeferred && (!isBusy($0.id) || stoppingRecordingID == $0.id)
+        }
+        for prepared in store.prepareForRetranscription(ids: waiting.map(\.id)) {
+            enqueue(prepared, isRetranscription: true)
+        }
     }
 
     /// Whether the recording is in the queue or being transcribed right now,
@@ -1702,7 +1787,7 @@ final class TranscriptionService: ObservableObject {
                            isCancelled: @escaping @Sendable () -> Bool) async throws
         -> (samples: [Float], peak: Float, url: URL) {
         var url = store.audioURL(for: recording)
-        let audio: (samples: [Float], peak: Float)
+        var audio: (samples: [Float], peak: Float)
         do {
             audio = try await loadRecordingAudio(url, isCancelled)
         } catch {
@@ -1711,6 +1796,7 @@ final class TranscriptionService: ObservableObject {
             url = current
             audio = try await loadRecordingAudio(url, isCancelled)
         }
+        TalkRange.silence(recording.visuals?.talks ?? [], in: &audio.samples)
         return (audio.samples, audio.peak, url)
     }
 
@@ -1777,6 +1863,8 @@ final class TranscriptionService: ObservableObject {
                 skipped \(working.id.uuidString.prefix(8), privacy: .public) \
                 (\(working.title, privacy: .private)): deleted before processing
                 """)
+            // Trashed before it was in line, while Stop was still saving it.
+            noteStoppedForTrash(store.markTranscriptionsDeferred([working.id]))
             return
         }
 
@@ -1799,7 +1887,7 @@ final class TranscriptionService: ObservableObject {
             // or the transcript comes back with Hebrew words spliced in.
             guard remoteSettings.isConfigured,
                   var config = remoteSettings.currentConfig(for: working.language) else {
-                let reason = "Remote transcription is selected but not configured. Open Settings → Models to set the endpoint and API key."
+                let reason = "Mila is set to transcribe on a server, but the server isn't set up. Add its address and key in Settings → Recording."
                 lastError = reason
                 markFailed(recording, reason: reason)
                 return
@@ -1817,7 +1905,7 @@ final class TranscriptionService: ObservableObject {
         } else {
             guard let model = modelManager.model(for: working.language) else {
                 lastError = "No model selected."
-                markFailed(recording, reason: "No transcription model is selected. Choose one in Settings → Models.")
+                markFailed(recording, reason: "The speech model isn't on this Mac. Download it in Settings → Recording, under Advanced.")
                 return
             }
             guard modelManager.isInstalled(model) else {
@@ -1828,7 +1916,7 @@ final class TranscriptionService: ObservableObject {
                 // recovery there is (#264).
                 let declined = modelManager.isDeclined(model)
                 let reason = declined
-                    ? "\(model.displayName) was deleted. Download it again in Settings → Models."
+                    ? "\(model.displayName) was deleted. Download it again in Settings → Recording, under Advanced."
                     : "Whisper model is still downloading. Try again once it's ready."
                 lastError = reason
                 serviceLog.log("skipped: model \(model.name, privacy: .public) not installed yet (declined=\(declined, privacy: .public))")
@@ -1915,7 +2003,7 @@ final class TranscriptionService: ObservableObject {
         do {
             // Resolve the audio URL from the freshly re-fetched `working`
             // record, NOT the stale `recording` snapshot captured at enqueue
-            // time. A re-transcribe (right-click "Re-transcribe in …") enqueues
+            // time. A re-run ("Re-process in …") enqueues
             // a snapshot still pointing at the original `.wav`, but the previous
             // pass's background compression may have since renamed that file to
             // `.m4a` and deleted the `.wav`. Reading the stale `.wav` path would
@@ -1976,8 +2064,8 @@ final class TranscriptionService: ObservableObject {
                 if settleUnusableRerun(
                     id: recordingID,
                     alert: rowReason == Recording.silentAudioFailureReason
-                        ? "Re-transcription skipped: the recording is completely silent. The earlier transcript was kept."
-                        : "Re-transcription skipped: the audio is too short or too quiet to transcribe. The earlier transcript was kept.",
+                        ? "Re-process skipped: the recording is completely silent. The earlier transcript was kept."
+                        : "Re-process skipped: the audio is too short or too quiet to transcribe. The earlier transcript was kept.",
                     rowReason: rowReason
                 ) { return }
                 working.status = .failed
@@ -2222,7 +2310,7 @@ final class TranscriptionService: ObservableObject {
             // summary regeneration, compression) belongs to a new transcript.
             if text.isEmpty, settleUnusableRerun(
                 id: recordingID,
-                alert: "Re-transcription produced no text. The earlier transcript was kept.",
+                alert: "Re-process produced no text. The earlier transcript was kept.",
                 rowReason: Self.noSpeechReason
             ) { return }
 
@@ -2331,7 +2419,7 @@ final class TranscriptionService: ObservableObject {
                 Task { await store.compressRecordingAudio(id: compressID) }
             }
         } catch is CancellationError {
-            // The user hit Cancel mid-run. The rename sheet's coordinator is
+            // The user hit Cancel mid-run. The save dialog's coordinator is
             // also going to hard-delete the recording from the store — don't
             // race with that by writing a `.failed` status, and don't surface
             // a scary error banner for what was a user-initiated action.
@@ -2397,9 +2485,11 @@ final class TranscriptionService: ObservableObject {
             // `.failed` also keeps the reason on it (#376): `lastError` is
             // one alert, and a background pass (a Voice Memo import, the
             // launch recovery) usually raises it with nobody looking.
-            let reason = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            mergePassResult(id: recording.id) { $0.settleFailedPass(reason: reason) }
-            lastError = "Transcription failed: \(reason)"
+            let reason = store.hasAudioFile(working)
+                ? (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                : Recording.missingAudioFailureReason
+            settleFailedPass(id: recording.id, reason: reason)
+            report(reason, title: "Couldn't transcribe \u{201C}\(working.title)\u{201D}")
         }
     }
 
@@ -2495,13 +2585,18 @@ final class TranscriptionService: ObservableObject {
         // row's own wording, not the alert's: the alert reports what this
         // re-run did, the row says what is wrong with the recording, and the
         // header shows it after "Transcription failed:".
-        mergePassResult(id: id) { $0.settleFailedPass(reason: rowReason) }
+        settleFailedPass(id: id, reason: rowReason)
         if !probe.isTrashed { lastError = alert }
         return true
     }
 
+    private func settleFailedPass(id: UUID, reason: String?) {
+        mergePassResult(id: id) { $0.settleFailedPass(reason: reason) }
+        store.rerunEndedWithoutTranscript.send(id)
+    }
+
     private func markFailed(_ recording: Recording, reason: String) {
-        mergePassResult(id: recording.id) { $0.settleFailedPass(reason: reason) }
+        settleFailedPass(id: recording.id, reason: reason)
     }
 
     /// Kept on a row whose pass finished without a single word.

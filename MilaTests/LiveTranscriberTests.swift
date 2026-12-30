@@ -84,7 +84,7 @@ final class LiveTranscriberTests: XCTestCase {
             (start: 2, end: 3, speaker: "SPEAKER_01")
         ])
         XCTAssertEqual(transcriber.clipboardText,
-                       "SPEAKER_00: hello\nSPEAKER_01: hi there")
+                       "Speaker A: hello\nSpeaker B: hi there")
         _ = transcriber.stop()
     }
 
@@ -113,7 +113,7 @@ final class LiveTranscriberTests: XCTestCase {
         // pane's speaker-label popover does.
         transcriber.speakerNames["SPEAKER_00"] = "Alice"
         XCTAssertEqual(transcriber.clipboardText,
-                       "Alice: hello\nSPEAKER_01: hi there",
+                       "Alice: hello\nSpeaker B: hi there",
                        "Mid-recording copy must use assigned speaker names, not raw diarizer IDs")
 
         transcriber.speakerNames["SPEAKER_01"] = "Bob"

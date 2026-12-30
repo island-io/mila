@@ -55,7 +55,8 @@ enum TranscriptExporter {
     /// history context menu so users can drop subtitles next to a source
     /// video file. Throws so the caller can surface failures via NSAlert.
     static func writeSRT(for recording: Recording, to url: URL) throws {
-        try writeSRT(segments: recording.segments, to: url, names: recording.speakerNames)
+        try writeSRT(segments: recording.segments, to: url, names: recording.speakerNames,
+                     language: recording.transcriptLanguage)
     }
 
     /// Raw-segments variant: write an SRT for a segment list that isn't
@@ -63,8 +64,8 @@ enum TranscriptExporter {
     /// "Export SRT…" button in the live transcript pane, which snapshots
     /// `LiveTranscriber.segments` while the recording is still running.
     static func writeSRT(segments: [TranscriptSegment], to url: URL,
-                         names: [String: String] = [:]) throws {
-        let body = srtBody(for: segments, names: names)
+                         names: [String: String] = [:], language: String = "en") throws {
+        let body = srtBody(for: segments, names: names, language: language)
         guard !body.isEmpty else {
             throw NSError(domain: "TranscriptExporter", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "No transcript segments to export."])
@@ -75,21 +76,20 @@ enum TranscriptExporter {
     /// Format the SRT content for `recording`. Returns empty string when
     /// there's nothing to write (no segments, or every segment is blank).
     static func srtBody(for recording: Recording) -> String {
-        srtBody(for: recording.segments, names: recording.speakerNames)
+        srtBody(for: recording.segments, names: recording.speakerNames, language: recording.transcriptLanguage)
     }
 
     /// Format SRT content for a raw segment list. Returns empty string
     /// when there's nothing to write (no segments, or every segment is
-    /// blank). `names` substitutes user-assigned speaker names for raw
-    /// diarizer IDs in the cue prefix; unnamed speakers keep the raw ID.
+    /// blank). Speakers are called what the page calls them: the name the
+    /// user gave, or "Speaker C" in the language of the transcript.
     ///
-    /// The rendering itself lives in MilaKit (`TranscriptFormatter.srt`)
-    /// because the MCP helper's `get_transcript(format: "srt")` serves the
-    /// same bytes; keeping one implementation is what makes "export from
-    /// the app" and "fetch over MCP" agree. `TranscriptExporterTests` pins
-    /// the format from this side.
+    /// The rendering itself lives in MilaKit (`TranscriptFormatter.srt`),
+    /// shared with the MCP helper's `get_transcript(format: "srt")`. That one
+    /// keeps the raw id of a speaker without a name.
+    /// `TranscriptExporterTests` pins the format from this side.
     static func srtBody(for segments: [TranscriptSegment],
-                        names: [String: String] = [:]) -> String {
-        TranscriptFormatter.srt(segments: segments, names: names)
+                        names: [String: String] = [:], language: String = "en") -> String {
+        TranscriptFormatter.srt(segments: segments, names: segments.shownSpeakerNames(names, language: language))
     }
 }

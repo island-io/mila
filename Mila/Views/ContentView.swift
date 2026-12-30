@@ -15,6 +15,8 @@ struct ContentView: View {
     @EnvironmentObject private var liveAISettings: LiveAISettings
     @EnvironmentObject private var updater: UpdaterViewModel
     @EnvironmentObject private var shareImporter: RecordingShareImporter
+    @EnvironmentObject private var setup: SetupGuide
+    @EnvironmentObject private var toasts: ToastCenter
 
     @State private var selection: SidebarSelection? = .home
     @State private var search: String = ""
@@ -45,34 +47,75 @@ struct ContentView: View {
     /// runs on `didBecomeKeyNotification` — doesn't fire, producing
     /// the brief flicker the user sees on sidebar reopen.
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
+    /// Whether the user hid the sidebar. macOS saves its last state too, but
+    /// that is "hidden" for anyone who quit while the live page had it hidden.
+    @AppStorage("sidebar.hiddenByUser") private var sidebarHiddenByUser = false
+
+    /// The live page hid the sidebar, so leaving that page shows it again.
+    @State private var sidebarHiddenForLive = false
+    /// `@State`, so that this view doesn't observe it.
+    @State private var toolbarRoom = ToolbarRoom()
 
     private var recordingNavigation: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView(selection: $selection)
-                .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 320)
-        } detail: {
-            ZStack(alignment: .top) {
-                detailContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    // Read here, inside the detail column, so the value goes
-                    // back to false once no recording is open.
-                    .onPreferenceChange(TranscriptLinesSelectedKey.self) { selected in
-                        openRecordingHasLineSelection = selected
+                .toolbar(removing: .sidebarToggle)
+                .toolbar {
+                    if columnVisibility != .detailOnly {
+                        SidebarToggleItem(visibility: $columnVisibility)
                     }
-
-                VStack(spacing: 8) {
-                    if let progress = activeDownloadProgress() {
-                        ModelDownloadBanner(progress: progress)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    }
-                    // A leaf view, so `ContentView` itself does not observe
-                    // the profile store (#342).
-                    DamagedVoiceProfilesBanner()
-                    LibraryLoadIssueBanner()
                 }
-                .padding(.top, 8)
+                .navigationSplitViewColumnWidth(min: 244, ideal: 244, max: 320)
+        } detail: {
+            detailContent
+                // Exactly the space there is. A page or notice whose text
+                // needs more height when narrow must not stretch the window's
+                // content past its edges.
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                .onGeometryChange(for: CGFloat.self) { page in
+                    let frame = page.frame(in: .global)
+                    return ToolbarRoom.room(from: frame.minX, to: frame.maxX)
+                } action: { toolbarRoom.set($0) }
+                // Read here, inside the detail column, so the value goes
+                // back to false once no recording is open.
+                .onPreferenceChange(TranscriptLinesSelectedKey.self) { selected in
+                    openRecordingHasLineSelection = selected
+                }
+                .background(Theme.background)
+                .overlay(alignment: .bottomTrailing) {
+                    VStack(alignment: .trailing, spacing: 10) {
+                        if let progress = activeDownloadProgress() {
+                            ModelDownloadBanner(progress: progress)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                        // A leaf view, so `ContentView` itself does not observe
+                        // the profile store (#342).
+                        DamagedVoiceProfilesBanner()
+                        LibraryLoadIssueBanner()
+                        ToastStack()
+                    }
+                    .padding(20)
+                }
+            // The system's toolbar background turns lighter, with a line
+            // under it, whenever another app is in front.
+            .overlay(alignment: .top) {
+                Color.clear.frame(height: 0)
+                    .background(Theme.background, ignoresSafeAreaEdges: .top)
             }
+            .toolbarBackground(.hidden, for: .windowToolbar)
+            .withoutToolbarTitle()
             .toolbar {
+                if columnVisibility == .detailOnly {
+                    SidebarToggleItem(visibility: $columnVisibility)
+                }
+                if let open = openRecording {
+                    FlatToolbarItem(placement: .navigation) {
+                        Breadcrumb(recording: open) { selection = $0 }
+                    }
+                }
+                if isShowingLivePage {
+                    FlatToolbarItem(placement: .navigation) { LiveToolbarStatus() }
+                }
                 // The recording chip lives in the toolbar, where it has a
                 // place of its own. It used to float over the top-right of
                 // the detail pane, on top of whatever was there: on a
@@ -80,31 +123,31 @@ struct ContentView: View {
                 // own live recording view with a timer and controls, so the
                 // chip shows only once the user has navigated away from it.
                 if actions.isRecording, (selection ?? .home) != .home {
-                    ToolbarItem(placement: .primaryAction) {
-                        RecordingChip()
+                    FlatToolbarItem { RecordingChip() }
+                }
+                // Everything below belongs on the trailing side. Without a
+                // search field to push them there, macOS 26 and later start
+                // from the leading edge.
+                if #available(macOS 26, *) {
+                    ToolbarSpacer(.flexible)
+                }
+                if isShowingLivePage {
+                    FlatToolbarItem { LiveToolbarActions().atToolbarEdge() }
+                } else if actions.isRecording {
+                    // Swapping microphones mid-call is a real need. Before a
+                    // recording, Home's source menu has the choice.
+                    FlatToolbarItem {
+                        InputDevicePickerToolbarItem(isBesideChip: (selection ?? .home) != .home).atToolbarEdge()
                     }
-                }
-                // Empty Trash sits on the leading side and only while the
-                // Recently Deleted view is open — a destructive bulk action
-                // has no place in the toolbar of a normal recordings list.
-                if isViewingTrash {
-                    ToolbarItem(placement: .destructiveAction) {
-                        EmptyTrashButton()
-                    }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    InputDevicePickerToolbarItem()
-                }
-                // The language picker affects which whisper model the
-                // NEXT transcription uses. Changing it mid-recording
-                // doesn't switch models live and silently confuses
-                // users who think they can flip languages on the fly.
-                // Hide it during a recording — the input device
-                // picker stays because swapping mics mid-call is a
-                // legitimate operation.
-                if !actions.isRecording {
-                    ToolbarItem(placement: .primaryAction) {
-                        LanguagePickerToolbarItem()
+                } else if !isShowingIdleHome {
+                    // Only before a recording: the language picks the model
+                    // the NEXT one uses, and changing it halfway wouldn't
+                    // switch models.
+                    FlatToolbarItem { RecordingLanguageMenu() }
+                    FlatToolbarItem {
+                        RecordButton()
+                            .accessibilityIdentifier("toolbar.record")
+                            .atToolbarEdge()
                     }
                 }
             }
@@ -112,17 +155,48 @@ struct ContentView: View {
 
     }
 
+    /// Setup has the window to itself, but never hides a recording that a
+    /// shortcut or a meeting started.
+    private var setupStep: SetupGuide.Step? { actions.isRecording ? nil : setup.step }
+
+    @ViewBuilder
+    private var setupOrNavigation: some View {
+        if let step = setupStep {
+            SetupView(step: step)
+                // Like the pages: no line when another app is in front.
+                .toolbarBackground(.hidden, for: .windowToolbar)
+                .withoutToolbarTitle()
+        } else {
+            recordingNavigation
+        }
+    }
+
     private var navigationWithAlerts: some View {
-        recordingNavigation
+        setupOrNavigation
+        .mainWindowMinimum(showsSidebar: MainWindowSize.showsSidebar(
+            columnVisibility, hiddenByUser: sidebarHiddenByUser, isSetup: setupStep != nil))
+        .background(ToolbarItemsMeasurer(isRecording: actions.isRecording))
         .environmentObject(multiSelection)
-        .background(RecordingListKeyMonitor(handler: handleListKey))
+        .environmentObject(toolbarRoom)
+        .background(RecordingListKeyMonitor(handler: handleListKey(_:focus:)))
+        // A meeting is about what is being said: the live page has the window
+        // to itself, and the sidebar comes back after Stop.
+        .onChange(of: isShowingLivePage) { _, isLive in
+            withAnimation {
+                if isLive {
+                    sidebarHiddenForLive = columnVisibility != .detailOnly
+                    columnVisibility = .detailOnly
+                } else if sidebarHiddenForLive {
+                    sidebarHiddenForLive = false
+                    columnVisibility = .all
+                }
+            }
+        }
         // Leaving a list (or opening a recording from it) drops the bulk
         // selection, as switching folders does in Finder.
         .onChange(of: selection) { _, _ in multiSelection.clear() }
-        // So does a list that goes away while `selection` stays put: Home's
-        // search results when the query is cleared, or a recording's live
-        // view taking over. Rows checked there are no longer on screen, and
-        // a bulk action (the sidebar's context menu) must not reach them.
+        // Rows checked in a list that is no longer on screen must not be
+        // reached by a bulk action (the sidebar's context menu).
         .onChange(of: isShowingRecordingList) { _, showing in
             if !showing { multiSelection.setVisible([]) }
         }
@@ -142,9 +216,8 @@ struct ContentView: View {
             }
             Button("Cancel", role: .cancel) { }
         } message: {
-            Text("You can restore it from Recently Deleted.")
+            Text("You can restore it from the Trash.")
         }
-        .searchable(text: $search, placement: .toolbar, prompt: "Search")
         .task(id: search) {
             if search.trimmingCharacters(in: .whitespaces).isEmpty {
                 debouncedSearch = search
@@ -154,7 +227,7 @@ struct ContentView: View {
             if !Task.isCancelled { debouncedSearch = search }
         }
         .alert(
-            "Transcription error",
+            transcription.lastErrorTitle,
             isPresented: Binding(
                 get: { transcription.lastError != nil },
                 set: { if !$0 { transcription.lastError = nil } }
@@ -166,7 +239,7 @@ struct ContentView: View {
         // (#357). Shown here rather than in the detail view because the audio
         // work can finish after the user has navigated elsewhere.
         .alert(
-            "Transcript trim",
+            "There was a problem with the recording",
             isPresented: Binding(
                 get: { store.trimNotice != nil },
                 set: { if !$0 { store.trimNotice = nil } }
@@ -220,7 +293,7 @@ struct ContentView: View {
                 }
             },
             message: {
-                Text("Mila hasn't heard any audio in the last 10 seconds. This is fine if you're recording a quiet section — otherwise check the input device in the toolbar or in Settings → Audio.")
+                Text("Mila hasn't heard anything for 10 seconds. If people are talking, check the microphone in Settings, under Recording.")
             }
         )
         .alert(
@@ -236,11 +309,11 @@ struct ContentView: View {
                 }
             },
             message: {
-                Text("Mila needs microphone access to record audio. In System Settings → Privacy & Security → Microphone, turn Mila on. If you don't see Mila listed, this is likely because the app was previously named IslandWhisper — quit and relaunch Mila after toggling the switch.")
+                Text("Turn Mila on in System Settings, under Privacy & Security → Microphone. Then quit Mila and open it again.")
             }
         )
         .alert(
-            "Screen & System Audio Recording permission needed",
+            "Mila can't record app audio yet",
             isPresented: $actions.screenRecordingPermissionMissing,
             actions: {
                 Button("Open Privacy Settings") {
@@ -252,7 +325,7 @@ struct ContentView: View {
                 }
             },
             message: {
-                Text("macOS hasn't granted Mila access to system audio. In System Settings → Privacy & Security → Screen & System Audio Recording, remove any existing Mila entry, then check the box for this build. (Stale entries from previous builds can look granted but are no longer valid.)")
+                Text("Without it Mila can't hear the other people in a call. Turn Mila on in System Settings, under Privacy & Security → Screen & System Audio Recording. If it is already on, remove it from the list and add it again.")
             }
         )
     }
@@ -264,9 +337,9 @@ struct ContentView: View {
         }
         .sheet(item: Binding(
             get: { postRecording.pending },
-            set: { newValue in if newValue == nil { postRecording.pending = nil } }
+            set: { _ in }
         )) { recording in
-            RenameRecordingSheet(initialRecording: recording)
+            SaveRecordingDialog(recording: recording)
         }
         // Pre-update enticement: when Sparkle's scheduled poll finds a newer
         // version, show the custom "What's New" popup instead of Sparkle's
@@ -274,7 +347,8 @@ struct ContentView: View {
         // "Check for Updates…"). "Update Now" hands back to Sparkle's install
         // flow; "Later" / dismiss records the version as seen.
         .sheet(item: Binding(
-            get: { updater.availableUpdate },
+            // After setup, not on top of it.
+            get: { setup.step == nil ? updater.availableUpdate : nil },
             set: { newValue in if newValue == nil { updater.dismissUpdate() } }
         )) { update in
             WhatsNewPopup(
@@ -283,15 +357,6 @@ struct ContentView: View {
                 onLater: { updater.dismissUpdate() }
             )
         }
-        .overlay(alignment: .bottom) {
-            if let msg = postRecording.activityStatus {
-                LLMActivityBanner(message: msg, isError: postRecording.activityIsError)
-                    .padding(.bottom, 24)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .id(msg)
-            }
-        }
-        .animation(.easeOut(duration: 0.2), value: postRecording.activityStatus)
         // A just-imported `.milashare` opens itself, the way a just-finished
         // recording does — the user double-clicked a file and expects to
         // see it, not to hunt for it in a list sorted by the SENDER's date.
@@ -299,7 +364,9 @@ struct ContentView: View {
             if let completion { selection = .recording(completion.recordingID) }
         }
         .modifier(OpenSavedRecording(selection: $selection))
-        .onChange(of: columnVisibility) { _, _ in
+        .onAppear { columnVisibility = sidebarHiddenByUser ? .detailOnly : .all }
+        .onChange(of: columnVisibility) { _, now in
+            if !isShowingLivePage, !sidebarHiddenForLive { sidebarHiddenByUser = now == .detailOnly }
             // Sidebar visibility changed — ping the AppDelegate so it
             // re-applies the withinWindow blending on the (possibly
             // freshly-recreated) NSVisualEffectViews inside the
@@ -319,18 +386,19 @@ struct ContentView: View {
         return false
     }
 
+    /// True while Home shows its own language and microphone menus next to
+    /// Record, so the toolbar doesn't repeat them.
+    private var isShowingIdleHome: Bool {
+        (selection ?? .home) == .home && !actions.isRecording
+    }
+
     /// True while the detail pane is a recordings list that rows can be
-    /// checked in: a folder, a category, or Home showing search results.
+    /// checked in: a folder or a category.
     private var isShowingRecordingList: Bool {
         switch selection ?? .home {
-        case .category, .defaultFolder, .folder:
+        case .category, .defaultFolder, .unfiled, .folder:
             return true
-        case .home:
-            // The debounced query, as Home's routing uses (#408): the raw
-            // one turns non-empty a moment before Home shows the results.
-            return !shouldShowLiveAIRecordingView
-                && !debouncedSearch.trimmingCharacters(in: .whitespaces).isEmpty
-        case .queue, .more, .recording:
+        case .home, .queue, .recording:
             return false
         }
     }
@@ -345,7 +413,7 @@ struct ContentView: View {
     /// Delete / ⌘⌫, ⌘A and Esc for the recordings lists and the open
     /// recording. Returns false for a key that does nothing here, so it
     /// reaches the rest of the app.
-    private func handleListKey(_ key: RecordingListKey) -> Bool {
+    private func handleListKey(_ key: RecordingListKey, focus: NSResponder?) -> Bool {
         switch key {
         case .selectAll:
             guard isShowingRecordingList, !multiSelection.visibleOrder.isEmpty else { return false }
@@ -360,6 +428,15 @@ struct ContentView: View {
         case .commandDelete:
             // The open recording uses Command-Delete to trim transcript lines.
             return isShowingRecordingList && deleteFromKeyboard()
+        case .up, .down:
+            // The sidebar has these keys until a row is checked.
+            guard isShowingRecordingList,
+                  !(multiSelection.isEmpty && focus is NSTableView) else { return false }
+            return multiSelection.move(down: key == .down)
+        case .open:
+            guard isShowingRecordingList, multiSelection.count == 1, let id = multiSelection.ids.first else { return false }
+            selection = .recording(id)
+            return true
         }
     }
 
@@ -372,7 +449,7 @@ struct ContentView: View {
             if isViewingTrash {
                 multiSelection.requestPermanentDelete(multiSelection.ids)
             } else {
-                store.softDelete(ids: multiSelection.ids)
+                toasts.moveToTrash(multiSelection.ids, in: store)
                 multiSelection.clear()
             }
             return true
@@ -404,7 +481,7 @@ struct ContentView: View {
         guard let id = pendingTrashRecordingID else { return }
         pendingTrashRecordingID = nil
         guard let rec = store.recordings.first(where: { $0.id == id }), !rec.isTrashed else { return }
-        store.softDelete(rec)
+        toasts.moveToTrash([id], in: store)
         if selectedRecordingID == id {
             selection = .afterTrashing(rec, folders: store.folders)
         }
@@ -426,18 +503,20 @@ struct ContentView: View {
         return nil
     }
 
-    /// True iff the detail pane is currently rendering `LiveAIRecordingView`
+    private var openRecording: Recording? {
+        selectedRecordingID.flatMap { id in store.recordings.first { $0.id == id } }
+    }
+
+    /// True iff the detail pane is currently rendering `LiveRecordingView`
     /// — used to suppress alerts/banners that don't make sense when the
     /// live transcript + action-items pane is doing its own UI.
     private var isInLiveAIRecording: Bool {
         (selection ?? .home) == .home
             && actions.isRecording
-            && liveAISettings.enabled
-            && llmSettings.isConfigured
             && actions.recordingRunsLivePipeline
     }
 
-    /// Whether the home pane should swap to `LiveAIRecordingView`.
+    /// Whether the home pane should swap to `LiveRecordingView`.
     /// Keyed on the controller's per-recording decision
     /// (`recordingRunsLivePipeline`: hardware gate AND "Transcribe while
     /// recording"), not on the settings, so a toggle flipped mid-call
@@ -449,13 +528,13 @@ struct ContentView: View {
     /// `--ui-test-rtl-live-hebrew` route additionally forces the
     /// view even when no recording is in progress so the layout
     /// regression test can assert without driving real audio.
-    private var shouldShowLiveAIRecordingView: Bool {
+    private var shouldShowLivePage: Bool {
         let uiTestForcesLiveView =
             CommandLine.arguments.contains("--ui-test-rtl-live-hebrew")
         if uiTestForcesLiveView { return true }
         // Background mode keeps the user on HomeView during recording.
         // Transcription, diarizer, and Live AI session still run —
-        // they're not tied to the LiveAIRecordingView's lifecycle —
+        // they're not tied to the LiveRecordingView's lifecycle —
         // so the saved Recording ends up identical. For lower-power
         // Macs (MacBook Air) where the live pane competes with
         // whisper for CPU, this trades off live visibility for
@@ -463,6 +542,8 @@ struct ContentView: View {
         if liveAISettings.backgroundMode { return false }
         return actions.isRecording && actions.recordingRunsLivePipeline
     }
+
+    private var isShowingLivePage: Bool { (selection ?? .home) == .home && shouldShowLivePage }
 
     /// Compose the wake-up alert body. Always shows the captured length so
     /// the user knows roughly how much audio is now waiting to transcribe.
@@ -495,7 +576,7 @@ struct ContentView: View {
     private var detailContent: some View {
         switch selection ?? .home {
         case .home:
-            if shouldShowLiveAIRecordingView {
+            if shouldShowLivePage {
                 // Live transcription is always on during a recording —
                 // the AI summarization layer (action items / final
                 // summary) only activates when Live AI is enabled +
@@ -506,29 +587,20 @@ struct ContentView: View {
                 // hardware gates so the live-transcript regression
                 // tests can run on any CI machine regardless of how
                 // its `hw.model` is reported.
-                LiveAIRecordingView()
-            } else if !debouncedSearch.trimmingCharacters(in: .whitespaces).isEmpty {
-                // Home is a dashboard with no list to filter, so the
-                // toolbar search used to silently do nothing here. Route
-                // the query to the all-recordings list instead; clearing
-                // the field brings the dashboard back. Keyed on the
-                // DEBOUNCED query: keyed on `search`, the first keystroke
-                // showed the list with an empty filter — the whole library,
-                // unfiltered — until the debounce caught up.
-                HistoryListView(category: .transcriptions, search: debouncedSearch, selection: $selection)
+                LiveRecordingView()
             } else {
                 HomeView(selection: $selection)
             }
         case .queue:
             QueueView(selection: $selection)
-        case .more:
-            MoreView()
         case .category(let cat):
-            HistoryListView(category: cat, search: debouncedSearch, selection: $selection)
+            HistoryListView(category: cat, searchText: $search, search: debouncedSearch, selection: $selection)
         case .defaultFolder:
-            DefaultFolderListView(search: debouncedSearch, selection: $selection)
+            DefaultFolderListView(searchText: $search, search: debouncedSearch, selection: $selection)
+        case .unfiled:
+            UnfiledListView(searchText: $search, search: debouncedSearch, selection: $selection)
         case .folder(let name):
-            FolderListView(folderName: name, search: debouncedSearch, selection: $selection)
+            FolderListView(folderName: name, searchText: $search, search: debouncedSearch, selection: $selection)
         case .recording(let id):
             if let rec = store.recordings.first(where: { $0.id == id }) {
                 // .id(rec.id) forces SwiftUI to discard and rebuild the view
@@ -542,11 +614,7 @@ struct ContentView: View {
                         print("ContentView.detail: showing recording \(rec.id.uuidString.prefix(8)) status=\(rec.status) segs=\(rec.segments.count) summary=\(rec.summary?.isEmpty == false) items=\(rec.actionItems?.count ?? 0)")
                     }
             } else {
-                ContentUnavailableView(
-                    "Recording not found",
-                    systemImage: "questionmark.folder",
-                    description: Text("The recording may have been deleted.")
-                )
+                PageMessage(title: "This recording is gone", detail: "It may have been deleted.") { }
             }
         }
     }
@@ -587,72 +655,211 @@ private struct ModelDownloadBanner: View {
     @EnvironmentObject private var modelManager: ModelManager
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "icloud.and.arrow.down")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.tint)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Downloading \(modelManager.selectedModel()?.displayName ?? "model")…")
-                    .font(.callout.weight(.semibold))
-                ProgressView(value: progress)
-                    .progressViewStyle(.linear)
-                    .frame(width: 280)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Downloading the speech model, \(modelManager.selectedModel()?.displayName ?? "")")
+                    .lineLimit(1)
+                Spacer()
+                Text("\(Int(progress * 100))%").monospacedDigit().foregroundStyle(Theme.muted)
             }
-            Text("\(Int(progress * 100))%")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+            .font(Theme.text)
+            ProgressView(value: progress).progressViewStyle(.linear).tint(Theme.accent)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+        .padding(16)
+        .frame(maxWidth: 420)
+        .floatingCard()
     }
 }
 
-/// Compact toolbar dropdown that pins the input device used for the next
-/// recording / dictation. Mirrors the Settings → Audio "Input source"
-/// picker but lives next to the language picker so the user can swap to
-/// a different mic without opening Settings. Label is just the mic icon
-/// (plus the active device name when there's room) so the toolbar stays
-/// narrow.
+private extension View {
+    /// Every page has its own heading. The window keeps its title for the
+    /// Window menu and VoiceOver.
+    @ViewBuilder
+    func withoutToolbarTitle() -> some View {
+        if #available(macOS 15, *) { toolbar(removing: .title) } else { self }
+    }
+}
+
+/// Something about the library the user should know, over the page until
+/// closed.
+private struct FloatingNotice<Actions: View>: View {
+    let title: String
+    let message: String
+    let onClose: () -> Void
+    var closeID = ""
+    @ViewBuilder var actions: Actions
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(Theme.sectionHeading)
+                Text(message)
+                    .font(Theme.small)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) { actions }
+                    .buttonStyle(.milaNormal)
+                    .padding(.top, 8)
+            }
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: onClose) { MilaIcon.close.view(size: 15) }
+                .buttonStyle(.milaIcon)
+                .help("Close")
+                .accessibilityLabel("Close")
+                .accessibilityIdentifier(closeID)
+        }
+        .padding(.leading, 16)
+        .padding([.trailing, .vertical], 8)
+        .frame(maxWidth: 420)
+        .floatingCard()
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Where the open recording is, with a way back to its folder.
+private struct Breadcrumb: View {
+    let recording: Recording
+    let open: (SidebarSelection) -> Void
+
+    @EnvironmentObject private var room: ToolbarRoom
+    @EnvironmentObject private var actions: QuickActionsController
+    @State private var hovering = false
+
+    private var place: String { recording.isTrashed ? "Trash" : recording.folder ?? "No folder" }
+
+    var body: some View {
+        let width = room.breadcrumbWidth(isRecording: actions.isRecording)
+        HStack(spacing: 6) {
+            Button(place) { open(.place(of: recording)) }
+                .buttonStyle(.plain)
+                .foregroundStyle(hovering ? Theme.ink : Theme.muted)
+                .onHover { hovering = $0 }
+                .layoutPriority(1)
+            // Less would be "Folder > …". The page starts with the name.
+            if width >= 240 {
+                MilaIcon.right.view(size: 13).foregroundStyle(Theme.muted)
+                Text(recording.title)
+                    .fontWeight(.medium)
+                    .foregroundStyle(Theme.ink)
+                    .truncationMode(.tail)
+            }
+        }
+        .font(Theme.text)
+        .lineLimit(1)
+        .frame(maxWidth: width, alignment: .leading)
+        .padding(.horizontal, 8)
+        // Or the name is read as the folder's (`LiveToolbarStatus`).
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// A toolbar item without the glass capsule macOS 26 and later put around
+/// each one; Mila's buttons bring their own shape.
+private struct FlatToolbarItem<Content: View>: ToolbarContent {
+    var placement: ToolbarItemPlacement = .primaryAction
+    @ViewBuilder var content: Content
+
+    var body: some ToolbarContent {
+        if #available(macOS 26, *) {
+            ToolbarItem(placement: placement) { content }
+                .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: placement) { content }
+        }
+    }
+}
+
+private extension View {
+    /// Room between the last toolbar button and the window's edge. macOS 26
+    /// and later leave 4 points, too tight against the rounded corner.
+    @ViewBuilder
+    func atToolbarEdge() -> some View {
+        if #available(macOS 26, *) { padding(.trailing, 10) } else { self }
+    }
+}
+
+/// Shows or hides the sidebar. Replaces the system's button, whose glass
+/// circle doesn't match Mila's own flat ones.
+private struct SidebarToggleItem: ToolbarContent {
+    @Binding var visibility: NavigationSplitViewVisibility
+
+    var body: some ToolbarContent {
+        if #available(macOS 26, *), !isHidden {
+            ToolbarSpacer(.flexible)
+        }
+        FlatToolbarItem(placement: isHidden ? .navigation : .automatic) { button }
+    }
+
+    private var isHidden: Bool { visibility == .detailOnly }
+
+    private var button: some View {
+        Button {
+            withAnimation { visibility = isHidden ? .all : .detailOnly }
+        } label: {
+            MilaIcon.sidebar.view()
+                .foregroundStyle(Theme.muted)
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(isHidden ? "Show sidebar" : "Hide sidebar")
+        .accessibilityLabel(isHidden ? "Show sidebar" : "Hide sidebar")
+    }
+}
+
+/// Swaps the microphone during a recording, without opening Settings.
 private struct InputDevicePickerToolbarItem: View {
+    let isBesideChip: Bool
+    @EnvironmentObject private var room: ToolbarRoom
     @EnvironmentObject private var settings: AudioInputSettings
-    @State private var devices: [AudioDeviceManager.Device] = []
+    @ObservedObject private var microphones = InputDeviceList.shared
+
+    var body: some View {
+        Menu {
+            InputDeviceMenuItems()
+        } label: {
+            MenuLabel(icon: .mic, text: isBesideChip && room.hasShortMicrophone ? nil : displayName)
+        }
+        .milaMenu(.milaPlain)
+        .fixedSize()
+        .help("Microphone used for new recordings and dictation")
+        .accessibilityLabel("Microphone, \(displayName)")
+        .onAppear { microphones.refresh() }
+    }
+
+    /// Short label shown in the closed menu. Picks the pinned device's
+    /// name if there is one, else "Auto" so users always see *something*
+    /// (an empty-looking toolbar item is easy to miss).
+    private var displayName: String {
+        guard let uid = settings.preferredUID, !microphones.isUnplugged(uid) else { return "Auto" }
+        return microphones.devices?.first { $0.uid == uid }?.name ?? "Saved microphone"
+    }
+}
+
+/// The microphone choices, shared by the toolbar item and Home's source menu.
+/// The owner asks for the devices when it comes up.
+struct InputDeviceMenuItems: View {
+    @EnvironmentObject private var settings: AudioInputSettings
+    @ObservedObject private var microphones = InputDeviceList.shared
 
     /// Sentinel UID for "follow the system default".
     private static let autoTag = "__auto__"
 
     var body: some View {
-        Menu {
-            Picker("Input", selection: binding) {
-                Text("Automatic (system default)").tag(Self.autoTag)
-                ForEach(devices, id: \.uid) { device in
-                    Text(label(for: device)).tag(device.uid)
-                }
-                if let pinned = settings.preferredUID,
-                   devices.first(where: { $0.uid == pinned }) == nil {
-                    Text("Saved device (unplugged)").tag(pinned)
-                }
+        Picker("Input", selection: binding) {
+            Text("Automatic (system default)").tag(Self.autoTag)
+            ForEach(microphones.devices ?? [], id: \.uid) { device in
+                Text(label(for: device)).tag(device.uid)
             }
-            .pickerStyle(.inline)
-            .labelsHidden()
-            Divider()
-            Button("Refresh device list") { refresh() }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "mic")
-                    .font(.system(size: 14, weight: .medium))
-                Text(displayName)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
+            if let pinned = settings.preferredUID, !microphones.isListed(pinned) {
+                Text(microphones.isUnplugged(pinned) ? "Saved device (unplugged)" : "Saved microphone").tag(pinned)
             }
-            // Breathing room so the icon/label aren't flush against the
-            // borderless menu's rounded capsule edges.
-            .padding(.horizontal, 8)
         }
-        .menuStyle(.borderlessButton)
-        .help("Microphone used for new recordings and dictation")
-        .onAppear(perform: refresh)
+        .pickerStyle(.inline)
+        .labelsHidden()
+        Divider()
+        Button("Refresh device list") { microphones.refresh() }
     }
 
     private var binding: Binding<String> {
@@ -662,66 +869,34 @@ private struct InputDevicePickerToolbarItem: View {
         )
     }
 
-    /// Short label shown in the closed menu. Picks the pinned device's
-    /// name if there is one, else "Auto" so users always see *something*
-    /// (an empty-looking toolbar item is easy to miss).
-    private var displayName: String {
-        guard let uid = settings.preferredUID,
-              let device = devices.first(where: { $0.uid == uid }) else {
-            return "Auto"
-        }
-        return device.name
-    }
-
     private func label(for device: AudioDeviceManager.Device) -> String {
         var parts: [String] = [device.name]
         if device.isBuiltIn { parts.append("built-in") }
         if device.isVirtual { parts.append("virtual") }
         return parts.joined(separator: " — ")
     }
-
-    private func refresh() {
-        devices = AudioDeviceManager.inputDevices()
-    }
 }
 
-/// Toolbar dropdown that picks the language used for the next voice memo /
-/// app-audio recording. Shows the flag of the active language as the menu
-/// label so it stays scannable even when the toolbar is narrow.
-private struct LanguagePickerToolbarItem: View {
+/// The language choices, shared by the toolbar item and Home's language menu.
+struct RecordingLanguagePicker: View {
     @EnvironmentObject private var languageSettings: RecordingLanguageSettings
 
     var body: some View {
-        Menu {
-            Picker("Recording language", selection: $languageSettings.current) {
-                ForEach(RecordingLanguage.allCases) { lang in
-                    Text("\(lang.flagEmoji)  \(lang.displayName)")
-                        .tag(lang)
-                }
+        Picker("Recording language", selection: $languageSettings.current) {
+            ForEach(languageSettings.choices) { lang in
+                Text("\(lang.displayName)")
+                    .tag(lang)
             }
-            .pickerStyle(.inline)
-            .labelsHidden()
-        } label: {
-            HStack(spacing: 6) {
-                Text(languageSettings.current.flagEmoji)
-                    .font(.system(size: 16))
-                Text(languageSettings.current.displayName)
-                    .font(.callout.weight(.medium))
-            }
-            // Breathing room so the flag/label aren't flush against the
-            // borderless menu's rounded capsule edges (matches the input
-            // device picker next to it).
-            .padding(.horizontal, 8)
         }
-        .menuStyle(.borderlessButton)
-        // Locked by a configuration profile (issue #360): still shows the
-        // language, but can't be changed here.
-        .disabled(languageSettings.isManaged(.recordingLanguage))
-        .help(helpText)
+        .pickerStyle(.inline)
+        .labelsHidden()
+        MoreLanguagesButton()
     }
+}
 
-    private var helpText: String {
-        languageSettings.isManaged(.recordingLanguage)
+extension RecordingLanguageSettings {
+    var recordingLanguageHelp: String {
+        isManaged(.recordingLanguage)
             ? "Language used for new recordings — \(ManagedSettings.note.lowercased())"
             : "Language used for new voice memos and app-audio recordings"
     }
@@ -740,57 +915,27 @@ private struct RecordingChip: View {
         // clock and (before macOS 26) the capsule border must agree, or a
         // paused recording still reads as live from one of them.
         let paused = session.state == .paused
-        return HStack(spacing: 10) {
-            Circle()
-                .fill(paused ? Color.orange : Color.red)
-                .frame(width: 8, height: 8)
+        return HStack(spacing: 8) {
+            RecordingDot(isLive: !paused, size: 8)
             Text(formatDuration(meters.elapsed))
-                .font(.callout.monospacedDigit())
-                .foregroundStyle(paused ? .orange : .primary)
+                .font(Theme.text.monospacedDigit())
+                .foregroundStyle(paused ? Theme.muted : Theme.ink)
             ConnectionDropIndicator()
             SilentMicrophoneIndicator()
             RecordingWarningIndicator()
-            // `RecordingPauseButton` applies its own `.buttonStyle(.plain)`
-            // internally (closest-to-the-Button wins), so don't restate a
-            // style here — it would read as doing something and do nothing.
             RecordingPauseButton(compact: true)
-            Button {
-                Task { await actions.stopRecording() }
-            } label: {
-                Image(systemName: "stop.fill")
-                    .foregroundStyle(.red)
-            }
-            .buttonStyle(.borderless)
-            .help("Stop recording")
+            Button("Stop") { Task { await actions.stopRecording() } }
+                .buttonStyle(.milaPrimary)
+                .help("Stop recording")
         }
-        .modifier(RecordingChipChrome(paused: paused))
-    }
-}
-
-/// The recording chip's capsule, which only older systems need. From macOS 26
-/// the toolbar draws its own glass capsule around each item, so a second one
-/// inside it would look doubled; the chip just needs a little side padding
-/// there to match its neighbours.
-private struct RecordingChipChrome: ViewModifier {
-    let paused: Bool
-
-    func body(content: Content) -> some View {
-        if #available(macOS 26, *) {
-            content.padding(.horizontal, 6)
-        } else {
-            content
-                .padding(.horizontal, 12)
-                .padding(.vertical, 4)
-                .background(.regularMaterial, in: Capsule())
-                .overlay(
-                    Capsule().strokeBorder((paused ? Color.orange : Color.red).opacity(0.4), lineWidth: 1)
-                )
-        }
+        .padding(.leading, 12)
+        .background(Theme.surface, in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.line))
     }
 }
 
 /// The toolbar recording chip's half of the "can't reach the transcription
-/// server" warning (#355): the full banner lives in `LiveAIRecordingView`,
+/// server" warning (#355): the full banner lives in `LiveRecordingView`,
 /// which is only on screen on Home, and the chip is what shows everywhere
 /// else. Its own leaf so only this icon observes `LiveTranscriber`, not the
 /// chip or anything above it. Renders nothing while the server is reachable.
@@ -803,7 +948,7 @@ private struct ConnectionDropIndicator: View {
         // (#356), the transcriber's state is that meeting's, not this one's.
         if transcriber.isConnectionInterrupted, !actions.isAwaitingLivePipeline {
             Image(systemName: "wifi.exclamationmark")
-                .foregroundStyle(.orange)
+                .foregroundStyle(Theme.red)
                 .help("Can't reach the transcription server. Recording continues — the live transcript will catch up when the connection is back.")
                 .accessibilityLabel("Can't reach the transcription server; recording continues")
                 .accessibilityIdentifier("recordingChip.connectionInterrupted")
@@ -822,12 +967,11 @@ private struct QueueView: View {
         var seen = Set<UUID>()
         var ordered: [Recording] = []
         // Only surface the engine's active recording while it's still in a
-        // queue state and not trashed. When the user hits Stop,
-        // `stopTranscription` flips the store status to `.failed` and moves it
-        // to Recently Deleted immediately, but the engine's `activeRecordingID`
-        // only clears ~100ms later once `whisper_full` unwinds. Without this
-        // guard the cancelled row lingers as "Transcribing" in that window, so
-        // Stop looks unresponsive and the user clicks it repeatedly.
+        // queue state and not trashed. A stop settles the row at once, but the
+        // engine's `activeRecordingID` only clears ~100ms later once
+        // `whisper_full` unwinds. Without this guard the stopped row lingers as
+        // "Transcribing" in that window, so Stop looks unresponsive and the
+        // user clicks it repeatedly.
         if let activeID = transcription.activeRecordingID,
            let active = store.recordings.first(where: { $0.id == activeID }),
            !active.isTrashed,
@@ -837,7 +981,7 @@ private struct QueueView: View {
         }
         for id in transcription.pendingIDs {
             if !seen.contains(id),
-               let rec = store.recordings.first(where: { $0.id == id }) {
+               let rec = store.recordings.first(where: { $0.id == id }), !rec.isTrashed {
                 ordered.append(rec)
                 seen.insert(id)
             }
@@ -851,37 +995,33 @@ private struct QueueView: View {
     }
 
     var body: some View {
+        let queue = queue
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Queue")
-                    .font(.title2.weight(.semibold))
-                    .padding(.horizontal, 24)
-                    .padding(.top, 16)
-
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Transcribing")
+                    .font(Theme.pageTitle)
+                    .foregroundStyle(Theme.ink)
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.bottom, 18)
                 if queue.isEmpty {
-                    HStack {
-                        Spacer()
-                        ContentUnavailableView(
-                            "Queue is empty",
-                            systemImage: "list.bullet.rectangle",
-                            description: Text("Active and pending transcriptions will show up here.")
-                        )
-                        Spacer()
-                    }
-                    .padding(.top, 60)
+                    Text("Nothing is being transcribed.")
+                        .font(Theme.text)
+                        .foregroundStyle(Theme.muted)
                 } else {
-                    VStack(spacing: 8) {
+                    VStack(spacing: 0) {
                         ForEach(Array(queue.enumerated()), id: \.element.id) { index, rec in
+                            if index > 0 { Theme.line.frame(height: 1) }
                             QueueRow(recording: rec, position: index, selection: $selection)
                                 .contentShape(Rectangle())
                                 .onTapGesture { selection = .recording(rec.id) }
                         }
                     }
-                    .padding(.horizontal, 24)
+                    .groupedList()
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.bottom, 24)
+            .padding(.top, 8)
+            .padding(.bottom, 28)
+            .pageColumn()
         }
     }
 }
@@ -893,6 +1033,7 @@ private struct QueueRow: View {
     @Binding var selection: SidebarSelection?
     @EnvironmentObject private var store: RecordingStore
     @EnvironmentObject private var transcription: TranscriptionService
+    @EnvironmentObject private var toasts: ToastCenter
 
     /// Gate before "Remove" wipes the audio + any transcript — there's no
     /// Trash to restore from (same rationale as the context menu's permanent
@@ -904,96 +1045,68 @@ private struct QueueRow: View {
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            RecordingSourceBadge(recording: recording, size: 22)
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text(recording.title)
-                        .font(.headline)
-                        .lineLimit(1)
-                    Spacer()
-                    Text(statusLabel)
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(statusColor.opacity(0.18), in: Capsule())
-                        .foregroundStyle(statusColor)
-                }
-
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(recording.title)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
                 if isActive {
-                    ProgressView(value: transcription.progress)
-                        .progressViewStyle(.linear)
-                } else {
-                    HStack(spacing: 6) {
-                        ProgressView(value: 0)
+                    HStack(spacing: 10) {
+                        ProgressView(value: transcription.progress)
                             .progressViewStyle(.linear)
-                            .opacity(0.4)
-                        if position > 0 {
-                            Text("#\(position) in line")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
+                            .tint(Theme.accent)
+                            .frame(maxWidth: 220)
+                        Text("\(Int(transcription.progress * 100))%").monospacedDigit()
                     }
+                } else {
+                    Text(statusLabel)
                 }
             }
+            .font(Theme.small)
+            .foregroundStyle(Theme.muted)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-            // Transcribe later (stop, keep the recording in the library),
-            // Stop (cancel + move to Recently Deleted) and Remove (cancel +
-            // permanently delete). All three take a `.running` item off the
-            // CPU immediately. "Later" is shown only while there is a run to
-            // stop: a row still being finalized after Stop isn't queued yet.
+            // "Later" only while there is a run to stop: a row still being
+            // finalized after Stop isn't queued yet.
             if transcription.isQueuedOrActive(recording.id) {
-                Button {
-                    transcription.deferTranscription(of: recording.id)
-                } label: {
-                    Image(systemName: "pause.circle")
-                }
-                .buttonStyle(.borderless)
-                .help("Stop transcribing for now and keep the recording — transcribe it later from its page")
-                .accessibilityIdentifier("queue.row.later.\(recording.id)")
+                Button("Later") { transcription.deferTranscription(of: recording.id) }
+                    .buttonStyle(.milaNormal)
+                    .help("Stop for now and keep the recording. Transcribe it later from its page.")
+                    .accessibilityIdentifier("queue.row.later.\(recording.id)")
             }
-
-            Button {
-                cancel()
+            Menu {
+                Button("Stop and move to Trash") { cancel() }
+                    .accessibilityIdentifier("queue.row.stop.\(recording.id)")
+                Button("Delete permanently\u{2026}", role: .destructive) { confirmingRemove = true }
+                    .accessibilityIdentifier("queue.row.remove.\(recording.id)")
             } label: {
-                Image(systemName: "stop.circle")
+                MilaIcon.more.menuLabel(size: 18)
             }
-            .buttonStyle(.borderless)
-            .help("Stop transcribing and move to Recently Deleted (restorable)")
-            .accessibilityIdentifier("queue.row.stop.\(recording.id)")
-
-            Button(role: .destructive) {
-                confirmingRemove = true
-            } label: {
-                Image(systemName: "trash")
-            }
-            .buttonStyle(.borderless)
-            .help("Remove from queue and delete the recording")
-            .accessibilityIdentifier("queue.row.remove.\(recording.id)")
+            .milaMenu(.milaIcon)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel(Text("More"))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .confirmationDialog("Remove “\(recording.title)” from the queue?",
+        .padding(.leading, 16)
+        .padding(.trailing, 8)
+        .frame(minHeight: 62)
+        .confirmationDialog("Delete “\(recording.title)” permanently?",
                             isPresented: $confirmingRemove,
                             titleVisibility: .visible) {
-            Button("Remove", role: .destructive) { remove() }
+            Button("Delete Permanently", role: .destructive) { remove() }
             Button("Cancel", role: .cancel) { }
         } message: {
             Text("Transcription stops and the audio file is permanently deleted. This can't be undone.")
         }
     }
 
-    /// Stop the transcription and move the recording to Recently Deleted so it
-    /// leaves the list instead of lingering as a "Failed" row. Trip the engine
-    /// abort flag (unwinds `whisper_full` in ~100ms / drops it from the pending
-    /// queue), then `stopTranscription` flips the status terminal and soft-
-    /// deletes it — the audio survives in the trash, restorable if this was a
-    /// misclick (or a re-transcription of an already-completed recording).
+    /// Moving it to the trash is what stops the transcription. Nothing
+    /// happens when it finished just before the click.
     private func cancel() {
-        transcription.cancel(recordingID: recording.id)
-        store.stopTranscription(recording)
+        guard let status = store.recordings.first(where: { $0.id == recording.id })?.status,
+              status == .pending || status == .running else { return }
+        toasts.moveToTrash([recording.id], in: store)
     }
 
     /// Stop AND delete: abort the run, then remove the recording and its audio
@@ -1009,22 +1122,11 @@ private struct QueueRow: View {
     }
 
     private var statusLabel: String {
-        if isActive { return "Transcribing" }
         switch recording.status {
         case .running: return "Transcribing"
-        case .pending: return position == 0 ? "Starting…" : "Queued"
+        case .pending: return position == 0 ? "Starting" : "Waiting, \(position) ahead"
         case .completed: return "Done"
         case .failed: return "Failed"
-        }
-    }
-
-    private var statusColor: Color {
-        if isActive { return .blue }
-        switch recording.status {
-        case .running: return .blue
-        case .pending: return .orange
-        case .completed: return .green
-        case .failed: return .red
         }
     }
 }
@@ -1036,40 +1138,46 @@ private struct AppPickerSheet: View {
     @State private var includeMic: Bool = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Record app audio")
-                .font(.title3.weight(.semibold))
-            Text("Pick an app to capture, or record everything playing on this Mac.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            Picker("App", selection: $pickedAppID) {
-                Text("Entire system").tag(pid_t?(nil))
-                ForEach(actions.availableApps, id: \.processID) { app in
-                    Text(app.applicationName).tag(pid_t?(app.processID))
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Record app audio").font(Theme.dialogTitle)
+            Text("Pick one app, or record everything playing on this Mac.")
+                .font(Theme.text)
+                .foregroundStyle(Theme.muted)
+                .padding(.top, 4)
+                .padding(.bottom, 14)
+            SettingsRow(title: "App") {
+                SettingsMenu(label: "App", value: pickedAppName) {
+                    Picker("App", selection: $pickedAppID) {
+                        Text("Everything on this Mac").tag(pid_t?(nil))
+                        ForEach(actions.availableApps, id: \.processID) { app in
+                            Text(app.applicationName).tag(pid_t?(app.processID))
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
                 }
             }
-            .pickerStyle(.menu)
-
-            Toggle("Also record microphone", isOn: $includeMic)
-
-            HStack {
+            SettingsSwitchRow(title: "Record my microphone too", isOn: $includeMic)
+            HStack(spacing: 8) {
                 Spacer()
-                Button("Cancel") {
-                    actions.isAppPickerShown = false
-                }
-                .keyboardShortcut(.cancelAction)
-                Button("Start recording") {
+                Button("Cancel") { actions.isAppPickerShown = false }
+                    .buttonStyle(.milaPlain)
+                    .keyboardShortcut(.cancelAction)
+                Button("Record") {
                     let app = actions.availableApps.first { $0.processID == pickedAppID }
                     Task { await actions.startAppRecording(app: app, includeMic: includeMic) }
                 }
+                .buttonStyle(.milaPrimary)
                 .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
             }
-            .padding(.top, 6)
+            .padding(.top, 20)
         }
-        .padding(20)
-        .frame(width: 460)
+        .milaDialog(width: 420)
+    }
+
+    private var pickedAppName: String {
+        actions.availableApps.first { $0.processID == pickedAppID }?.applicationName
+            ?? "Everything on this Mac"
     }
 }
 
@@ -1082,7 +1190,6 @@ private struct AppPickerSheet: View {
 /// voice recognition is off).
 private struct DamagedVoiceProfilesBanner: View {
     @EnvironmentObject private var profileStore: SpeakerProfileStore
-    @Environment(\.openSettings) private var openSettings
     /// `.key` only while this window is the one in front of the user — built
     /// into the view tree (minimised, behind Settings, Mila in the
     /// background) is not the same as seen.
@@ -1116,64 +1223,30 @@ private struct DamagedVoiceProfilesBanner: View {
     }
 
     private func banner(_ notice: SpeakerProfileStore.DamagedProfilesNotice) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.orange)
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Saved voices are not being recognised")
-                    .font(.callout.weight(.semibold))
-                Text(message(notice))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 8) {
-                    Button("Open Settings") {
-                        SettingsNavigation.shared.pendingTab = .speakers
-                        SettingsNavigation.shared.pendingAnchor = .voiceRecognition
-                        openSettings()
-                        profileStore.acknowledgeDamagedProfilesAnnouncement()
-                    }
-                    .accessibilityIdentifier("main.damagedVoiceProfiles.openSettings")
-                    Button("Show in Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([notice.fileURL])
-                    }
-                    .accessibilityIdentifier("main.damagedVoiceProfiles.showInFinder")
-                }
-                .controlSize(.small)
-            }
-            Button {
+        FloatingNotice(title: "Saved voices are not being recognized",
+                       message: message(notice),
+                       onClose: { profileStore.acknowledgeDamagedProfilesAnnouncement() },
+                       closeID: "main.damagedVoiceProfiles.close") {
+            Button("Open Settings") {
+                SettingsNavigation.shared.show(.voiceRecognition)
                 profileStore.acknowledgeDamagedProfilesAnnouncement()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
             }
-            .buttonStyle(.borderless)
-            .help("Close")
-            .accessibilityLabel("Close")
-            .accessibilityIdentifier("main.damagedVoiceProfiles.close")
+            .accessibilityIdentifier("main.damagedVoiceProfiles.openSettings")
+            Button("Show in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([notice.fileURL])
+            }
+            .accessibilityIdentifier("main.damagedVoiceProfiles.showInFinder")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(maxWidth: 480, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
-        .padding(.horizontal, 16)
-        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("main.damagedVoiceProfiles")
-        .transition(.move(edge: .top).combined(with: .opacity))
+        .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
     private func message(_ notice: SpeakerProfileStore.DamagedProfilesNotice) -> String {
         switch notice {
         case .unreadable(let file):
-            return "\(file.lastPathComponent) can't be read, so nobody saved in it will be recognised in new recordings. The file is left untouched. Settings → Speakers → Voice recognition has the details."
+            return "\(file.lastPathComponent) can't be read, so nobody saved in it will be recognized in new recordings. The file is left untouched. Settings → Speakers has the details."
         case .setAside(let backup):
-            return "Your earlier voice profiles couldn't be read, so speakers saved before then are no longer recognised. The unreadable file was kept as a backup: \(backup.lastPathComponent)."
+            return "Your earlier voice profiles couldn't be read, so speakers saved before then are no longer recognized. The unreadable file was kept as a backup: \(backup.lastPathComponent)."
         }
     }
 }
@@ -1187,37 +1260,14 @@ private struct LibraryLoadIssueBanner: View {
 
     var body: some View {
         if let issue = store.libraryLoadIssue {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(title(issue)).font(.callout.weight(.semibold))
-                    Text(message(issue))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let backup = issue.backup {
-                        Button("Show backup in Finder") {
-                            NSWorkspace.shared.activateFileViewerSelecting([backup])
-                        }
-                        .controlSize(.small)
+            FloatingNotice(title: title(issue), message: message(issue),
+                           onClose: { store.dismissLibraryLoadIssue() }) {
+                if let backup = issue.backup {
+                    Button("Show the backup in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([backup])
                     }
                 }
-                Button { store.dismissLibraryLoadIssue() } label: {
-                    Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Close")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .frame(maxWidth: 480, alignment: .leading)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.orange.opacity(0.35), lineWidth: 1))
-            .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
-            .padding(.horizontal, 16)
-            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("main.libraryLoadIssue")
         }
     }
@@ -1251,8 +1301,8 @@ private struct LibraryLoadIssueBanner: View {
         let trashed = issue.recoveredToTrash
         if trashed > 0 {
             note += trashed == n
-                ? (n == 1 ? " It was in Recently Deleted and is back there." : " They were in Recently Deleted and are back there.")
-                : " \(trashed) of them were in Recently Deleted and are back there."
+                ? (n == 1 ? " It was in the Trash and is back there." : " They were in the Trash and are back there.")
+                : " \(trashed) of them were in the Trash and are back there."
         }
         let queued = issue.recoveredForTranscription
         if queued == n {
@@ -1269,33 +1319,5 @@ private struct LibraryLoadIssueBanner: View {
         issue.backup != nil
             ? " The original file was kept as a backup."
             : " A backup copy couldn't be made, so the file is left untouched and changes won't be saved this session."
-    }
-}
-
-/// Transient toast for background LLM activity ("Sending to Claude…",
-/// "Claude failed: …"). Lives in `ContentView` so it can sit over whatever
-/// the user navigated to while the action was running.
-private struct LLMActivityBanner: View {
-    let message: String
-    let isError: Bool
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: isError ? "exclamationmark.triangle.fill" : "sparkles")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(isError ? Color.red : Color.accentColor)
-            Text(message)
-                .font(.callout)
-                .lineLimit(2)
-                .truncationMode(.tail)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
     }
 }

@@ -62,7 +62,7 @@ final class DetailLayoutUITests: XCTestCase {
         let folder = app.descendants(matching: .any)
             .matching(identifier: "sidebar.folder.default").firstMatch
         XCTAssertTrue(folder.waitForExistence(timeout: 5),
-                      "Sidebar's 'All Transcriptions' row not visible — the sidebar list collapsed.")
+                      "Sidebar's 'All recordings' row not visible — the sidebar list collapsed.")
         XCTAssertTrue(folder.isHittable,
                       "Sidebar row exists in the tree but isn't on-screen — likely scrolled out.")
     }
@@ -71,37 +71,15 @@ final class DetailLayoutUITests: XCTestCase {
         let app = launchApp()
         attachScreenshot(app, name: "01-home-on-launch")
 
-        // Navigate to the seeded recording. The app is launched with
-        // `--ui-test-seed-recording`, which now ALSO pins the
-        // "All Transcriptions" section EXPANDED (see MilaApp.init) — so the
-        // seeded recording's inline sidebar row is deterministically present
-        // on launch, no folder click required.
-        //
-        // Previously the test clicked the folder row and then raced two
-        // possible outcomes (folder *selected* → `history.row.*` in the detail
-        // pane, vs folder *expanded* → inline `sidebar.recording.*`). That
-        // select-vs-expand split was non-deterministic on the macOS-26 runner
-        // and flaked the test (PR #40 tried to accept either, but the disclosure
-        // state itself leaked across runs via @AppStorage, so even the
-        // "expanded" branch wasn't guaranteed). Forcing the expanded state at
-        // launch removes the ambiguity at the source.
         let folder = app.descendants(matching: .any)
             .matching(identifier: "sidebar.folder.default").firstMatch
         XCTAssertTrue(folder.waitForExistence(timeout: 5),
-                      "All Transcriptions sidebar row not found")
-        attachScreenshot(app, name: "02-all-transcriptions-list")
-
-        // `MilaApp.init()` pins `sidebar.allTranscriptions.expanded = true` under
-        // `--ui-test-seed-recording`, so the seeded recording's inline row is
-        // deterministically present on launch. Target it directly: no
-        // `history.row` fallback and no expand-and-retry — that masking would let
-        // this test pass even if the launch-state contract regressed, defeating
-        // the exact flake this PR locks down.
+                      "All recordings sidebar row not found")
+        folder.click()
         let recordingRow = app.descendants(matching: .any)
-            .matching(identifier: "sidebar.recording.Seed Recording").firstMatch
-        XCTAssertTrue(
-            recordingRow.waitForExistence(timeout: 8),
-            "Seeded recording's inline sidebar row (sidebar.recording.Seed Recording) was not present on launch — the --ui-test-seed-recording expanded-disclosure contract in MilaApp.init() may have regressed")
+            .matching(identifier: "history.row.Seed Recording").firstMatch
+        XCTAssertTrue(recordingRow.waitForExistence(timeout: 8), "Seeded recording not in the list")
+        attachScreenshot(app, name: "02-all-transcriptions-list")
         recordingRow.click()
 
         // Detail-view title label should exist (the row click landed on
@@ -138,7 +116,7 @@ final class DetailLayoutUITests: XCTestCase {
 
     // MARK: - Settings window (#177)
 
-    /// The nine Settings destinations, in sidebar order: row identifier,
+    /// The Settings pages, in sidebar order: row identifier,
     /// window title, and one control that is present *unconditionally* on
     /// that destination.
     ///
@@ -154,15 +132,13 @@ final class DetailLayoutUITests: XCTestCase {
     /// contained anything. Asserting a real control per destination, inside
     /// the window's bounds, is what makes that failure loud.
     private static let settingsSections: [(row: String, title: String, probe: String)] = [
-        ("settings.section.general",    "General",     "updates.autoCheck.toggle"),
-        ("settings.section.audio",      "Audio",       "audio.input.picker"),
-        ("settings.section.models",     "Models",      "models.backend.picker"),
-        ("settings.section.aiProvider", "AI Provider", "ai.provider.tool"),
-        ("settings.section.aiFeatures", "AI Features", "ai.features.outputLanguage"),
-        ("settings.section.speakers",   "Speakers",    "speakers.enable.toggle"),
-        ("settings.section.meetings",   "Meetings",    "meetings.enable.toggle"),
-        ("settings.section.voiceMemos", "Voice Memos", "voiceMemos.enable.toggle"),
-        ("settings.section.storage",    "Storage",     "storage.chooseFolder.button"),
+        ("settings.section.ai",            "AI",             "ai.connect"),
+        ("settings.section.calendar",      "Calendar",       "calendar.connectAI"),
+        ("settings.section.afterMeetings", "After meetings", "obsidian.enabled.toggle"),
+        ("settings.section.recording",     "Recording",      "audio.input.picker"),
+        ("settings.section.speakers",      "Speakers",       "speakers.enable.toggle"),
+        ("settings.section.general",       "General",        "updates.autoCheck.toggle"),
+        ("settings.section.storage",       "Storage",        "storage.chooseFolder.button"),
     ]
 
     private func element(_ app: XCUIApplication, _ identifier: String) -> XCUIElement {
@@ -199,11 +175,8 @@ final class DetailLayoutUITests: XCTestCase {
 
     /// Click a sidebar row and return that destination's probe control.
     ///
-    /// The identifier lands on the row's `Label`, which macOS exposes as a
-    /// `StaticText` inside the list's cell. Clicking the label normally
-    /// selects the row; if the probe doesn't turn up, retry on the enclosing
-    /// cell before giving up, so a routing quirk reads as a click that needs
-    /// retrying rather than as a destination that rendered nothing.
+    /// Clicks a second time if the control doesn't turn up, so a lost click
+    /// isn't reported as a page that rendered nothing.
     private func selectSection(
         _ app: XCUIApplication,
         _ section: (row: String, title: String, probe: String)
@@ -215,22 +188,14 @@ final class DetailLayoutUITests: XCTestCase {
 
         let probe = element(app, section.probe)
         if !probe.waitForExistence(timeout: 8) {
-            let cell = app.cells.containing(.any, identifier: section.row).firstMatch
-            if cell.exists {
-                cell.click()
-                // Wait again, exactly as the primary path does. Returning
-                // straight after the fallback click would have the caller
-                // evaluate `probe.exists` before the destination has had a
-                // chance to render — turning a recoverable click miss into a
-                // flaky failure, which is worse than no assertion because it
-                // teaches people to rerun instead of read.
-                _ = probe.waitForExistence(timeout: 8)
-            }
+            row.click()
+            // Wait again: returning at once would check before the page drew.
+            _ = probe.waitForExistence(timeout: 8)
         }
         return probe
     }
 
-    /// Poll the window title. `SettingsWindowTitle` applies it one runloop
+    /// Poll the window title. `SettingsWindowSetup` applies it one runloop
     /// turn after the selection changes, so a bare read can lose the race.
     /// Returns the last value seen, for the failure message.
     private func waitForWindowTitle(_ window: XCUIElement,
@@ -273,16 +238,16 @@ final class DetailLayoutUITests: XCTestCase {
         return window
     }
 
-    /// The section list is populated: all nine rows exist, are hittable, and
+    /// The section list is populated: all rows exist, are hittable, and
     /// sit inside the window's bounds.
     ///
     /// The bounds assertion is the one that matters. `exists` was true for all
-    /// nine rows in the broken build too — they were just at y ≈ -2600, above
+    /// rows in the broken build too — they were just at y ≈ -2600, above
     /// the top of a window whose own frame started at y = 134.
     func test_settings_sidebar_lists_every_section() {
         let app = launchApp()
         let window = openSettings(app)
-        attachScreenshot(of: window, name: "settings-general")
+        attachScreenshot(of: window, name: "settings-first")
 
         let windowFrame = window.frame
         XCTAssertGreaterThan(windowFrame.width, 0, "Settings window has no width")
@@ -303,12 +268,12 @@ final class DetailLayoutUITests: XCTestCase {
     /// Selecting a section shows that section's content, and the window title
     /// follows the selection.
     ///
-    /// Also covers the destination-teardown contract `AudioSettingsTab`'s VU
-    /// meter depends on: with the old `TabView`, `.task` / `.onDisappear`
+    /// Also covers the destination-teardown contract the microphone
+    /// meter in Recording depends on: with the old `TabView`, `.task` / `.onDisappear`
     /// fired on tab change; they now have to fire on *selection* change. The
     /// previous section's probe having disappeared by the time the next one
     /// appears is what proves the old destination was torn down rather than
-    /// left alive (and, for Audio, that the monitor was stopped).
+    /// left alive (and, for Recording, that the monitor was stopped).
     func test_settings_each_section_renders_its_content_and_retitles_the_window() {
         let app = launchApp()
         let window = openSettings(app)
@@ -334,7 +299,7 @@ final class DetailLayoutUITests: XCTestCase {
             if let stale = previous {
                 XCTAssertFalse(
                     stale.probe.exists,
-                    "\(stale.title)'s control is still in the tree after switching to \(section.title) — the destination was not torn down, so `.onDisappear` (e.g. Audio's VU-meter stop) never fired."
+                    "\(stale.title)'s control is still in the tree after switching to \(section.title) — the destination was not torn down, so `.onDisappear` (e.g. the microphone meter's stop) never fired."
                 )
             }
             previous = (section.title, probe)
@@ -346,8 +311,8 @@ final class DetailLayoutUITests: XCTestCase {
     }
 
     /// Requirement from the #194 post-mortem: shrinking the window to its
-    /// floor must not clip a destination. Models and AI Provider are the
-    /// widest, so check those two.
+    /// floor must not clip a destination. Recording and General have
+    /// the widest rows, so check those two.
     ///
     /// Resizing is done by dragging the bottom-right corner well past the
     /// declared minimum; `windowResizability(.contentSize)` clamps it there.
@@ -370,7 +335,7 @@ final class DetailLayoutUITests: XCTestCase {
             "Corner drag did not resize the Settings window (\(before) -> \(after)) — cannot exercise the floor on this runner."
         )
 
-        for section in Self.settingsSections where section.title == "Models" || section.title == "AI Provider" {
+        for section in Self.settingsSections where section.title == "Recording" || section.title == "General" {
             let probe = selectSection(app, section)
             XCTAssertTrue(probe.exists,
                           "\(section.title) rendered nothing at the window floor \(after)")
@@ -382,81 +347,6 @@ final class DetailLayoutUITests: XCTestCase {
             attachScreenshot(of: window,
                              name: "settings-floor-\(shortName)",
                              forVisionCheck: false)
-        }
-    }
-
-    /// Regression test for the Hebrew live-transcript alignment bug
-    /// where, with the sidebar open, the live transcript text was
-    /// shifted away from the right edge of the pane by a gap equal
-    /// to the sidebar's width.
-    ///
-    /// Launches the app with `--ui-test-rtl-live-hebrew`, which seeds
-    /// the LiveTranscriber with a few Hebrew segments and routes
-    /// ContentView to LiveAIRecordingView without needing a real
-    /// recording. The sidebar is open by default on first launch.
-    /// Asserts each Hebrew segment text's right edge is within a
-    /// small tolerance of the live-transcript container's right
-    /// edge — i.e. the text is pinned to the right, not floating in
-    /// the middle.
-    func test_hebrew_live_segments_hug_right_edge_with_sidebar_open() throws {
-        // TODO: the `--ui-test-rtl-live-hebrew` seam doesn't seed
-        // segments inside the GH macos-26 runner — neither
-        // `CommandLine.arguments` nor `liveTranscript.container`
-        // resolve reliably in the XCUITest snapshot on hosted Macs
-        // (the @StateObject autoclosure evaluates before the
-        // launchArguments are applied, and a recent refactor
-        // dropped the container a11y identifier the test queries).
-        // The seam works locally and the bug it protects against
-        // (Hebrew RTL alignment with sidebar open) is fixed at
-        // runtime; unconditional skip until the seam is reworked
-        // through `launchEnvironment` + an accessibility-bridged
-        // debug element.
-        //
-        // We previously gated this on `ProcessInfo.environment["CI"]`
-        // but macos-26 runners don't always propagate that variable
-        // into the xctest test process — the test ran for real and
-        // failed on the missing container identifier. Skip
-        // unconditionally instead; the env-var guard was load-bearing
-        // and unreliable.
-        try XCTSkipIf(true, "Skipped pending seam rework — see TODO above")
-
-        let app = XCUIApplication()
-        app.launchArguments = ["--ui-test-clean-store", "--ui-test-rtl-live-hebrew"]
-        app.launch()
-
-        // Confirm we're in the live view (the test seam routed us here).
-        let container = app.descendants(matching: .any)
-            .matching(identifier: "liveTranscript.container").firstMatch
-        XCTAssertTrue(container.waitForExistence(timeout: 5),
-                      "Live-transcript container not visible — the --ui-test-rtl-live-hebrew route didn't fire")
-        attachScreenshot(app, name: "rtl-hebrew-sidebar-open")
-
-        // The sidebar should be on screen — that's the bug-trigger.
-        // Use the same identifier the other tests use to confirm.
-        let sidebarRow = app.descendants(matching: .any)
-            .matching(identifier: "sidebar.folder.default").firstMatch
-        XCTAssertTrue(sidebarRow.waitForExistence(timeout: 5),
-                      "Sidebar not visible — this test is meaningless without the sidebar open")
-
-        // Grab every Hebrew segment. Each should be right-aligned;
-        // its maxX should equal the container's maxX (up to the
-        // container's horizontal padding — 18 pt by code).
-        let segments = app.descendants(matching: .any)
-            .matching(identifier: "liveTranscript.segment").allElementsBoundByIndex
-        XCTAssertGreaterThan(segments.count, 0,
-                             "No Hebrew segments found — LiveTranscriber seed didn't apply")
-
-        let containerFrame = container.frame
-        let allowedGap: CGFloat = 36  // 18 pt padding × 2 (cushion)
-        for (i, seg) in segments.enumerated() {
-            let segFrame = seg.frame
-            let gap = containerFrame.maxX - segFrame.maxX
-            XCTAssertLessThanOrEqual(
-                gap, allowedGap,
-                "Segment #\(i) is shifted \(gap) pt away from the container's right edge. " +
-                "containerMaxX=\(containerFrame.maxX) segMaxX=\(segFrame.maxX). " +
-                "This is the 'Hebrew shifted left when sidebar is open' regression."
-            )
         }
     }
 }

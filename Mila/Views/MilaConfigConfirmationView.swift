@@ -12,78 +12,43 @@ struct MilaConfigConfirmationView: View {
     private var hasChanges: Bool { !pending.changes.isEmpty }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                Image(systemName: "gearshape.2.fill")
-                    .font(.system(size: 28))
-                    .foregroundStyle(.tint)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Apply Mila configuration?")
-                        .font(.headline)
-                    Text(pending.sourceName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
+        VStack(alignment: .leading, spacing: 14) {
+            DialogTitle(title: hasChanges ? "Change these settings?" : "Nothing to change",
+                        detail: pending.sourceName)
             if hasChanges {
-                Text("The following settings will be updated:")
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(pending.changes) { change in
-                        HStack(alignment: .firstTextBaseline, spacing: 16) {
-                            Text(change.label)
-                                .foregroundStyle(.secondary)
-                            Spacer(minLength: 0)
-                            Text(change.value)
-                                .fontWeight(.medium)
-                                .multilineTextAlignment(.trailing)
-                                .textSelection(.enabled)
-                        }
-                    }
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.4))
-                )
-                Text("Settings not listed in the file are left unchanged.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if pending.managedSkipped.isEmpty {
-                Text("This configuration matches your current settings — nothing will change.")
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("Nothing will change.")
-                    .foregroundStyle(.secondary)
+                DialogFacts(rows: pending.changes.map { ($0.label, $0.value) })
+                SettingsNote("Everything else stays as it is.")
+            } else if pending.managedSkipped.isEmpty, pending.problem == nil {
+                SettingsNote("Your settings already match this file.")
             }
-
+            if let problem = pending.problem {
+                // Verbatim: part of it comes from the file.
+                Text(verbatim: problem)
+                    .font(Theme.small)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("milaconfig.problem")
+            }
             // Settings a configuration profile locks outrank a `.milaconfig`;
-            // say which of the file's values won't be applied rather than
-            // letting them vanish silently (issue #360).
+            // say which of the file's values won't be applied (issue #360).
             if !pending.managedSkipped.isEmpty {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "building.2")
-                        .foregroundStyle(.secondary)
-                    Text("Not changed — managed by your organization: \(pending.managedSkipped.joined(separator: ", ")).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .accessibilityIdentifier("milaconfig.managedSkipped")
+                SettingsNote("Not changed, because your organization manages them: \(pending.managedSkipped.joined(separator: ", ")).")
+                    .accessibilityIdentifier("milaconfig.managedSkipped")
             }
-
-            HStack {
+            HStack(spacing: 8) {
                 Spacer()
-                Button("Cancel", role: .cancel, action: onCancel)
-                    .keyboardShortcut(.cancelAction)
-                Button(hasChanges ? "Apply" : "OK", action: onApply)
+                if hasChanges {
+                    Button("Cancel", role: .cancel, action: onCancel)
+                        .buttonStyle(.milaPlain)
+                        .keyboardShortcut(.cancelAction)
+                }
+                Button(hasChanges ? "Change settings" : "OK", action: onApply)
+                    .buttonStyle(.milaPrimary)
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
             }
+            .padding(.top, 6)
         }
-        .padding(20)
-        .frame(width: 440)
+        .milaDialog(width: 440)
+        .onExitCommand(perform: onCancel)
     }
 }

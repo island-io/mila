@@ -47,6 +47,19 @@ final class SpeakerIdentitySettings: ObservableObject {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Saves what was typed in "Your name" and offers it in transcripts too,
+    /// in place of the spelling this field put there before. Nothing happens
+    /// when the name is the same: it may have been removed from that list.
+    func setMyName(_ typed: String, in directory: SpeakerDirectory, hasVoice: (String) -> Bool) {
+        let name = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard name != myName else { return }
+        myName = name
+        // Not one with a saved voice: that is a person Mila recognizes.
+        if let earlier = defaults.string(forKey: Keys.addedName), !hasVoice(earlier) { directory.remove(earlier) }
+        let wasThere = directory.names.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
+        defaults.set(wasThere ? nil : directory.add(name), forKey: Keys.addedName)
+    }
+
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
@@ -56,5 +69,7 @@ final class SpeakerIdentitySettings: ObservableObject {
 
     enum Keys {
         static let myName = "speakers.myName"
+        /// The name `setMyName` added to the `SpeakerDirectory`.
+        static let addedName = "speakers.myName.added"
     }
 }

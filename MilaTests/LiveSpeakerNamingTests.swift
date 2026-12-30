@@ -5,7 +5,7 @@ import TranscriptionCore
 /// **Invariant: naming a speaker DURING a recording learns their voice, and
 /// learns it exactly once.**
 ///
-/// REGRESSION (island-io/mila#209): it did neither. `LiveAIRecordingView`
+/// REGRESSION (island-io/mila#209): it did neither. The live page
 /// names a speaker by writing `LiveTranscriber.speakerNames[raw]`, because
 /// there is no `Recording` in the store while a recording runs —
 /// `QuickActionsController.stopRecording` calls `store.add` *after*
@@ -387,8 +387,7 @@ final class LiveSpeakerNamingStopRecordingTests: XCTestCase {
             defaults: UserDefaults(suiteName: "\(suitePrefix).language")!)
         postRecording = PostRecordingCoordinator(
             store: store,
-            transcription: service,
-            llm: LLMSettings(defaults: UserDefaults(suiteName: "\(suitePrefix).llm")!))
+            transcription: service)
         controller = QuickActionsController(session: session,
                                             store: store,
                                             transcription: service,
@@ -467,7 +466,7 @@ final class LiveSpeakerNamingStopRecordingTests: XCTestCase {
         // The diarizer hears one voice it has never heard before…
         XCTAssertEqual(diarizer.assign(embedding: bobSpeaking), "SPEAKER_00")
         // …and the user names them in the live transcript. This is exactly
-        // what `LiveAIRecordingView`'s `onAssignName` does.
+        // what the live page's `onAssignName` does.
         transcriber.speakerNames["SPEAKER_00"] = "Bob"
 
         await controller.stopRecording()

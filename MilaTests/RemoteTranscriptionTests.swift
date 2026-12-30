@@ -44,10 +44,14 @@ final class RemoteTranscriptionSettingsTests: XCTestCase {
         let settings = makeSettings()
         settings.endpoint = "not a url"
         XCTAssertNil(settings.endpointURL)
+        XCTAssertEqual(settings.addressProblem, "The server's address isn't right. It has to start with http:// or https://.")
+        settings.endpoint = " "
+        XCTAssertEqual(settings.addressProblem, "Write the server's address first.")
         settings.endpoint = "ftp://example.com"
         XCTAssertNil(settings.endpointURL, "Only http(s) is allowed")
         settings.endpoint = "https://example.com/v1"
         XCTAssertNotNil(settings.endpointURL)
+        XCTAssertNil(settings.addressProblem)
     }
 
     func test_currentConfig_trimsAndFallsBackModel() {
@@ -95,6 +99,8 @@ final class RemoteTranscriptionSettingsTests: XCTestCase {
                        "Legacy Hebrew code must route like `he`")
         XCTAssertEqual(settings.model(for: "en"), "deepdml/faster-whisper-large-v3-turbo-ct2")
         XCTAssertEqual(settings.model(for: "en-US"), "deepdml/faster-whisper-large-v3-turbo-ct2")
+        XCTAssertEqual(settings.model(for: "fr"), "deepdml/faster-whisper-large-v3-turbo-ct2")
+        XCTAssertEqual(settings.model(for: "yi"), "deepdml/faster-whisper-large-v3-turbo-ct2")
         // Auto-detect is retired as a user choice, but recordings made under it
         // keep "auto" on disk and can be re-transcribed. Only the multilingual
         // model can serve a detect-the-language request.

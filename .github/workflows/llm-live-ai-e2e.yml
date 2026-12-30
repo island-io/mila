@@ -39,7 +39,6 @@ jobs:
               - 'scripts/llm-live-ai-e2e.py'
               - 'scripts/fixtures/**'
               - 'Mila/Models/LiveAISettings.swift'
-              - 'Mila/Actions/LiveAISession.swift'
               - '.github/workflows/llm-live-ai-e2e.yml'
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: steps.changes.outputs.relevant == 'true'
@@ -69,7 +68,6 @@ jobs:
               - 'scripts/llm-live-ai-e2e.py'
               - 'scripts/fixtures/**'
               - 'Mila/Models/LiveAISettings.swift'
-              - 'Mila/Actions/LiveAISession.swift'
               - '.github/workflows/llm-live-ai-e2e.yml'
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: steps.changes.outputs.relevant == 'true'
@@ -107,7 +105,6 @@ jobs:
               - 'scripts/llm-verify-screenshots.py'
               - 'scripts/fixtures/**'
               - 'Mila/Models/LiveAISettings.swift'
-              - 'Mila/Actions/LiveAISession.swift'
               # DetailLayoutUITests screenshots the main window AND the
               # Settings window, so a change to any view this job renders —
               # or to any accessibility identifier or launch seam it queries
@@ -123,7 +120,7 @@ jobs:
               # this list to rot silently. Naming the whole directory cannot
               # rot. The identifiers these tests match on are spread across
               # SidebarView (sidebar.settings.link, sidebar.folder.default,
-              # sidebar.recording.*), RecordingDetailView
+              # sidebar.unfiled), RecordingDetailView
               # (detail.title.label), SettingsView (settings.section.* plus
               # most destination probes), StorageSettingsTab and
               # VoiceMemosSettingsTab (their probes) — all under Mila/Views.

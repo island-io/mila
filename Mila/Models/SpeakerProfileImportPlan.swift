@@ -57,11 +57,11 @@ struct SpeakerProfileImportPlan: Equatable {
         var message: String {
             switch self {
             case .voiceRecognitionOff:
-                return "Turn on Voice recognition in Settings → Speakers to import voice profiles. The recording and its speaker names import either way."
+                return "To use them, first turn on “Recognize voices next time” in Settings, Speakers. The names come with the recording either way."
             case .voiceRecognitionNotReady:
-                return "Voice recognition is waiting on speaker diarization — set that up in Settings → Speakers to import voice profiles."
+                return "Mila can’t tell speakers apart on this Mac yet. Set that up in Settings, Speakers, to use them."
             case .unknownEmbeddingModel:
-                return "Made with a voice model this version of Mila doesn't recognise."
+                return "Made with a voice model this version of Mila doesn't recognize."
             case .dimensionMismatch:
                 return "This voice profile is malformed and can't be used."
             case .invalidProfile:

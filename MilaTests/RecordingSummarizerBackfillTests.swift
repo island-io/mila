@@ -129,30 +129,49 @@ final class RecordingSummarizerBackfillTests: XCTestCase {
         XCTAssertNil(currentSummary(of: rec.id))
     }
 
-    /// Flipping `LLMSettings.tool` from .none to .claude must trigger an
-    /// automatic backfill. This is the "user just finished setting up
-    /// their CLI" path — without the auto-trigger the user would have
-    /// to relaunch the app or wait for a fresh recording to see summaries
-    /// fill in.
-    func test_backfill_runs_on_llm_config_flip() async throws {
+    /// What waited because the AI reached its limit is summarized by the AI
+    /// the user changes to, without a relaunch.
+    func test_backfill_runs_when_another_ai_is_chosen() async throws {
+        llm.tool = .claude
         useStubRunner { _, _, _, _, _, _, _, _, _, _, _ in "AUTO" }
-
-        // LLM starts unconfigured.
-        XCTAssertEqual(llm.tool, .none)
-
         let rec = try addRecording(title: "Flip",
                                    status: .completed,
                                    fullText: "transcript",
                                    summary: nil)
 
-        // Now configure — the `$tool` publisher in the summarizer should
-        // notice and kick a backfill. The sink hops through
-        // `DispatchQueue.main` (see RecordingSummarizer.init), so the
-        // summary task is created on a later main tick; await its landing.
-        llm.tool = .claude
+        llm.noteFailure(OpenAIRequestError.server(status: 429, message: "slow down"))
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertNil(currentSummary(of: rec.id))
+
+        llm.tool = .cursor
 
         try await waitForSummary(recordingID: rec.id)
         XCTAssertEqual(currentSummary(of: rec.id), "AUTO")
+    }
+
+    /// Connecting the first AI sends nothing that was recorded before it.
+    func test_backfill_leaves_recordings_from_before_the_first_ai_alone() async throws {
+        var sent: [String] = []
+        useStubRunner { _, prompt, transcript, _, _, _, _, _, _, _, _ in
+            sent.append(prompt + transcript)
+            return "AUTO"
+        }
+        let before = try addRecording(title: "Before",
+                                      status: .completed,
+                                      fullText: "MARKER_BEFORE",
+                                      summary: nil,
+                                      createdAt: Date().addingTimeInterval(-60))
+
+        llm.tool = .claude
+        let after = try addRecording(title: "After",
+                                     status: .completed,
+                                     fullText: "MARKER_AFTER",
+                                     summary: nil)
+        summarizer.backfillIfNeeded()
+
+        try await waitForSummary(recordingID: after.id)
+        XCTAssertNil(currentSummary(of: before.id))
+        XCTAssertFalse(sent.contains { $0.contains("MARKER_BEFORE") })
     }
 
     // MARK: - Throttle + ordering
@@ -169,6 +188,7 @@ final class RecordingSummarizerBackfillTests: XCTestCase {
             return "DONE"
         }
 
+        llm.tool = .claude
         // 5 candidates — comfortably above the cap.
         var recs: [Recording] = []
         for i in 0..<5 {
@@ -179,7 +199,6 @@ final class RecordingSummarizerBackfillTests: XCTestCase {
             recs.append(r)
         }
 
-        llm.tool = .claude
         summarizer.maxConcurrent = 2
         summarizer.backfillIfNeeded()
 
@@ -224,8 +243,9 @@ final class RecordingSummarizerBackfillTests: XCTestCase {
         summarizer.maxConcurrent = 1
 
         // Create three with explicit createdAt so the store's
-        // newest-first ordering is unambiguous.
-        let now = Date()
+        // newest-first ordering is unambiguous. All are from after the AI
+        // was connected; older ones are left alone.
+        let now = Date().addingTimeInterval(600)
         let oldest = try addRecording(title: "Oldest",
                                       status: .completed,
                                       fullText: "MARKER_OLD payload",

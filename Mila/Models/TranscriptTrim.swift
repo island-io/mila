@@ -2,7 +2,7 @@ import Foundation
 import TranscriptionCore
 import MilaKit
 
-/// Pure transcript edits behind the detail view's "Delete Segment(s)" and
+/// Pure transcript edits behind the detail view's "Delete line(s)" and
 /// "End Conversation Here" (island-io/mila#357). Kept free of the store and of
 /// SwiftUI so the rules — what is removed, what the `.txt` text becomes, where
 /// the audio is cut — are pinned by `TranscriptTrimTests` without a window.
@@ -143,7 +143,7 @@ extension Recording {
     /// language, speaker names) and drops what is tied to the original row's
     /// identity or history: the Voice Memos id (the importer dedups on it),
     /// re-transcription state, and the AI summary, which describes the whole
-    /// original. Live-AI action items stamped past `newStart` move with their
+    /// original. Action items stamped past `newStart` move with their
     /// lines; untranscribed spans past it move too, clipped and shifted.
     ///
     /// A Voice Memo's folder origin (`voiceMemoFolderUUID`) is KEPT while its
@@ -192,6 +192,16 @@ extension Recording {
         copy.summary = nil
         copy.voiceMemoUniqueID = nil
         copy.retranscriptionPriorState = nil
+        // The first part keeps both. Mila sends and files only what it
+        // recorded itself, once.
+        copy.afterMeeting = []
+        copy.pendingOrganizing = nil
+        copy.visuals = visuals?.talksOnly(from: newStart)
+        // Two conversations: each keeps the meeting only if it was then.
+        if let invite = meetingInvite,
+           !invite.overlaps(createdAt.addingTimeInterval(newStart - self.duration), .distantFuture) {
+            copy.meetingInvite = nil
+        }
         if let items = actionItems {
             copy.actionItems = items
                 .filter { $0.timestampSeconds > newStart }
@@ -232,6 +242,10 @@ extension Recording {
     func keepingConversation(before segmentID: TranscriptSegment.ID, cut: Double) -> Recording? {
         guard let index = segments.firstIndex(where: { $0.id == segmentID }), index > 0,
               var copy = endingConversation(at: segments[index - 1].id) else { return nil }
+        if let invite = meetingInvite,
+           !invite.overlaps(.distantPast, createdAt.addingTimeInterval(cut - duration)) {
+            copy.meetingInvite = nil
+        }
         if let spans = untranscribedSpans {
             let kept = spans.compactMap { span -> UntranscribedSpan? in
                 guard span.start < cut else { return nil }

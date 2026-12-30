@@ -86,7 +86,7 @@ actor RemoteWhisperEngine: RemoteTranscribing {
         var errorDescription: String? {
             switch self {
             case .noAudioCaptured:
-                return "No audio was captured, so there was nothing to transcribe. Check that the input in Settings ▸ Audio Input is connected and not muted."
+                return "No audio was captured, so there was nothing to transcribe. Check that the input in Settings ▸ Recording is connected and not muted."
             case .http(let status, let body):
                 let detail = Self.shortMessage(from: body)
                 return "Remote server returned HTTP \(status)\(detail.map { ": \($0)" } ?? "")."
@@ -145,18 +145,34 @@ actor RemoteWhisperEngine: RemoteTranscribing {
             return (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
 
-        /// Pull a human-readable `error.message` out of an OpenAI-style error
-        /// body, falling back to a trimmed prefix of the raw body.
+        /// Pull the human-readable message out of an error body, falling back
+        /// to a trimmed prefix of the raw body.
         private static func shortMessage(from body: String) -> String? {
             let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
             if let data = trimmed.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let error = obj["error"] as? [String: Any],
-               let message = error["message"] as? String {
-                return message
+               let json = try? JSONSerialization.jsonObject(with: data),
+               let message = message(in: json) {
+                return String(message.prefix(200))
             }
             return String(trimmed.prefix(200))
+        }
+
+        /// OpenAI says `{"error": {"message": …}}`, other servers
+        /// `{"error": …}`, `{"message": …}`, or FastAPI's `{"detail": …}` and
+        /// `{"detail": [{"loc": ["body", "model"], "msg": "Field required"}]}`.
+        /// A plain `error` beside a message is only the status: "Bad Request".
+        private static func message(in json: Any) -> String? {
+            if let text = json as? String { return text.isEmpty ? nil : text }
+            if let list = json as? [Any] { return list.lazy.compactMap(message(in:)).first }
+            guard let object = json as? [String: Any] else { return nil }
+            if let text = object["msg"] as? String, !text.isEmpty,
+               let field = (object["loc"] as? [Any])?.compactMap({ $0 as? String }).last, field != "body" {
+                return "\(field): \(text)"
+            }
+            let keys = ["message", "detail", "msg"]
+            return (object["error"] is String ? keys + ["error"] : ["error"] + keys)
+                .lazy.compactMap { object[$0].flatMap(message(in:)) }.first
         }
     }
 
@@ -751,7 +767,7 @@ actor RemoteWhisperEngine: RemoteTranscribing {
         }
         let lang = language.lowercased()
         if !lang.isEmpty && lang != "auto" {
-            // OpenAI expects ISO-639-1; Mila already uses "he"/"en".
+            // OpenAI expects ISO-639-1; Mila's codes are those.
             appendField("language", lang)
         }
 

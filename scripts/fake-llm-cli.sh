@@ -8,20 +8,15 @@
 #   * If MILA_FAKE_LLM_LOG is set, append this invocation (the full argv,
 #     NUL-separated, terminated by an ASCII record separator) so a test can
 #     assert the app issued the right call.
-#   * Mila drives this CLI from TWO prompts with DIFFERENT expected reply
-#     shapes, so the stub branches on the prompt it was handed (the full
-#     prompt is passed in argv):
-#       - The LIVE AI tick prompt (LiveAISession) demands a single-line JSON
-#         envelope `{"summary": "...", "items": [...]}`. Returning plain
-#         text there leaves `aiSession.summary` empty and the
-#         `liveAI.summary` element never renders — which is exactly what
-#         the AudioLoopbackUITests assert on. Detected by the literal
-#         `"summary"`/`"items"` JSON-object instruction the live prompt
-#         carries.
-#       - The post-recording SUMMARY prompt (RecordingSummarizer) wants a
-#         plain-text title/summary. That's the default reply.
-#   * Override either branch's payload with MILA_FAKE_LLM_REPLY (plain) /
-#     MILA_FAKE_LLM_REPLY_JSON (envelope) if a test needs specific content.
+#   * Mila asks for two kinds of answer after a recording, so the stub looks
+#     at the prompt it was handed (it is in argv):
+#       - Naming and filing (RecordingOrganizer) wants one JSON object with
+#         "name", "folder" and "new_folder".
+#       - The summary (RecordingSummarizer) wants plain text. That's the
+#         default reply.
+#   * Override the replies with MILA_FAKE_LLM_REPLY (plain) /
+#     MILA_FAKE_LLM_REPLY_JSON (name and folder) if a test needs specific
+#     content.
 #
 # The authoritative call-shape assertion lives in the unit suite
 # (RecordingSummarizerTests.test_summarize_invokes_cli_with_transcript_in_one_shot_prompt);
@@ -36,19 +31,16 @@ if [ -n "${MILA_FAKE_LLM_LOG:-}" ]; then
   { printf '%s\0' "$@"; printf '\036'; } >> "$MILA_FAKE_LLM_LOG"
 fi
 
-# Default live-AI envelope. Built in a plain variable (NOT inline in a
-# `${VAR:-default}` expansion) because an unescaped `}` inside the default
-# value would prematurely terminate the parameter expansion and corrupt the
-# JSON — exactly the kind of silent breakage this stub exists to avoid.
-DEFAULT_JSON='{"summary": "Team reviewed the roadmap: auth rewrite, search index migration, and billing dashboard.", "items": [{"id": "auth-rewrite", "text": "Finish the auth rewrite before end of quarter", "speaker": null, "timestamp_seconds": 0, "source": "inferred"}]}'
+# In a plain variable, not inline in `${VAR:-default}`: an unescaped `}` in
+# the default would end the expansion early and break the JSON.
+DEFAULT_JSON='{"name": "Quarterly Planning Sync", "folder": "", "new_folder": ""}'
+DEFAULT_SUMMARY='The team reviewed the roadmap: auth rewrite, search index migration and billing dashboard.'
 
-# The live-AI tick prompt asks for a JSON object with "summary" and "items".
-# Match on that instruction so we only emit the envelope for the live path.
 case "$ARGS" in
-  *'"summary"'*'"items"'*)
+  *'"new_folder"'*)
     printf '%s' "${MILA_FAKE_LLM_REPLY_JSON:-$DEFAULT_JSON}"
     ;;
   *)
-    printf '%s' "${MILA_FAKE_LLM_REPLY:-Quarterly Planning Sync}"
+    printf '%s' "${MILA_FAKE_LLM_REPLY:-$DEFAULT_SUMMARY}"
     ;;
 esac

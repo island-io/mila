@@ -1,308 +1,291 @@
 import SwiftUI
 import AppKit
 
-/// Live-AI overview block — summary + action items — rendered the same
-/// way in two places: the recording detail screen
-/// (`RecordingDetailView`) and the post-record rename sheet
-/// (`RenameRecordingSheet`). Kept in a single internal type so a layout
-/// tweak in one place can't silently desync from the other (Bugbot
-/// finding on PR #25).
+/// A recording's notes: the summary the AI wrote and the action items, which
+/// can be ticked off.
 ///
-/// The two call sites differ only in the *outer* chrome — the detail
-/// view caps the section at 240 pt inside a `ScrollView` and adds a
-/// trailing `Divider`; the rename sheet wraps it in a
-/// `.regularMaterial` card. Both use `AIOverviewSection` below for the
-/// inner content (Summary header + body, Action items header + list).
-///
-/// RTL: decided from the actual text content (`isPredominantlyHebrew`
-/// over the summary + items blob); `recordingLanguage` is only the
-/// fallback while there is no text yet — see `isRTL`. This no longer
-/// matches `LiveAIRecordingView.aiOutputIsRTL`, whose Auto branch checks
-/// `language == "he"` BEFORE looking at the text: the live view has no
-/// per-recording summary language, while here an English summary on a
-/// Hebrew recording is exactly what that override produces, and it must
-/// read left-to-right.
+/// Text direction comes from what the AI actually wrote. An English summary
+/// of a Hebrew recording reads left to right.
 struct AIOverviewSection: View {
     let summary: String?
     let items: [ActionItem]
     let recordingLanguage: String
-    /// When set, the summary block exposes a "Regenerate summary"
-    /// context-menu action that calls this closure. Both hosts (the detail
-    /// view and the rename sheet) wire it; a view that doesn't pass it
-    /// through gets no entry.
+    /// When set, the summary's menu has "Regenerate summary".
     var onRegenerateSummary: (() -> Void)? = nil
-    /// Forces the "Summarizing…" spinner UI without requiring an
-    /// existing summary string — used while a regenerate / backfill
-    /// is in flight on a recording that has nothing yet (so
-    /// `summary` is nil but we still want feedback that work is
-    /// happening).
+    /// A summary is being written, with or without an earlier one to show.
     var isSummarizing: Bool = false
-    /// Whether the per-block "Copy summary" / "Copy action items"
-    /// header buttons are shown. The rename sheet keeps them (default
-    /// `true`); the detail view hides them — it consolidates copy into
-    /// two location-based buttons (Summary+Action-items up top, the
-    /// transcript copy in the transcript area). The blocks' right-click
-    /// copy entries stay in both places either way.
-    var showsBlockCopyButtons: Bool = true
-    /// Per-recording summary language, for the "Summary language" submenu
-    /// next to "Regenerate summary". The submenu is shown only when
-    /// `onSetSummaryLanguage` is wired; `summaryLanguage` is the recording's
-    /// current override (nil = Default) and `globalOutputLanguage` labels
-    /// the Default entry. See `SummaryLanguageMenu`. Declared last so the
-    /// memberwise init keeps every existing call site's argument order.
+    /// The recording's own summary language (nil = the one in Settings).
     var summaryLanguage: RecordingLanguage? = nil
+    /// What to tick instead when the summary isn't written in that language.
+    var shownSummaryLanguage: SummaryLanguageChoice? = nil
     var globalOutputLanguage: LiveAISettings.OutputLanguage = .auto
+    /// What the summary language menu offers.
+    var languages: [RecordingLanguage] = [.hebrew, .english]
     var onSetSummaryLanguage: ((RecordingLanguage?) -> Void)? = nil
-    /// True while the recording is queued for or inside a (re-)transcription
-    /// pass. Greys out "Regenerate summary" and the "Summary language"
-    /// submenu for its duration, matching the recording context menu's
-    /// `isBusy` gate on the same submenu. A regenerate started now would
-    /// summarise the transcript that is about to be replaced, and if it is
-    /// still in flight when the pass completes, the summarizer's in-flight
-    /// dedup drops the post-transcription regenerate — so the old-transcript
-    /// summary is what gets stored (Bugbot on #313). Declared last for the
-    /// same memberwise-init reason as above.
+    /// The transcript is about to change. A summary started now would
+    /// describe the old one, and could be the one that is kept (#313).
     var isTranscribing: Bool = false
+    /// Ticks an item off or opens it again.
+    var onToggleItem: ((ActionItem) -> Void)? = nil
 
-    /// True iff there's at least one non-empty piece to show. Callers
-    /// can use this to collapse their wrapper (avoiding an empty card
-    /// in the rename sheet or an empty header strip in the detail
-    /// view).
-    var hasContent: Bool {
-        (summary?.isEmpty == false) || !items.isEmpty || isSummarizing
-    }
-
-    private var sectionIsRTL: Bool {
+    private var isRTL: Bool {
         Self.isRTL(summary: summary, items: items, recordingLanguage: recordingLanguage)
     }
 
-    /// Text direction for the whole block, decided from what the AI actually
-    /// wrote. The recording's transcription language is only a fallback for
-    /// when there is nothing to read yet (the "Generating summary…"
-    /// placeholder). It used to be an unconditional OR, which pinned a Hebrew
-    /// recording's summary to the right edge even after the user asked for
-    /// it in English — the exact case the per-recording summary language
-    /// exists for. Static so the rule can be pinned without building the view.
+    /// The recording's language decides only while there is nothing to read.
     static func isRTL(summary: String?, items: [ActionItem], recordingLanguage: String) -> Bool {
-        let blob = (summary ?? "") + " " + items.map(\.text).joined(separator: " ")
-        if blob.hasHebrewOrLatinLetters {
-            return blob.isPredominantlyHebrew
-        }
-        return recordingLanguage == "he"
+        let text = words(summary, items)
+        return text.hasLetters ? text.isPredominantlyRTL : RecordingLanguage.isRTL(code: recordingLanguage)
+    }
+
+    /// Whether the words Mila adds, such as the heading above the action
+    /// items, are in Hebrew. In every other language they are in English.
+    static func isHebrew(summary: String?, items: [ActionItem]) -> Bool {
+        words(summary, items).isPredominantlyHebrew
+    }
+
+    private static func words(_ summary: String?, _ items: [ActionItem]) -> String {
+        (summary ?? "") + " " + items.map(\.text).joined(separator: " ")
     }
 
     var body: some View {
-        if hasContent {
-            let alignmentValue: Alignment = sectionIsRTL ? .trailing : .leading
-            let multilineAlignment: TextAlignment = sectionIsRTL ? .trailing : .leading
-            VStack(alignment: .leading, spacing: 12) {
-                let summaryText = summary ?? ""
-                if !summaryText.isEmpty || isSummarizing {
-                    summaryView(summaryText)
-                }
-                if !items.isEmpty {
-                    actionItemsView()
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: alignmentValue)
-        }
-    }
-
-    private func summaryView(_ text: String) -> some View {
-        VStack(alignment: sectionIsRTL ? .trailing : .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Label("Summary", systemImage: "sparkles")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.tint)
-                if isSummarizing {
-                    // Spinner sits next to the section title so a
-                    // regenerate / backfill is visible without
-                    // obscuring the (still-valid) previous summary
-                    // text below.
-                    ProgressView()
-                        .controlSize(.small)
-                        .accessibilityIdentifier("detail.summary.spinner")
-                    Text("Summarizing…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 8)
-                if showsBlockCopyButtons, !text.isEmpty {
-                    // One-click copy of the whole summary. The selectable
-                    // text + context menu stay; a visible button just makes
-                    // "grab the summary" obvious (matches the transcript's
-                    // Copy button). Hidden in the detail view (which copies
-                    // summary + action items from the header button) but
-                    // kept in the rename sheet.
-                    Button {
-                        AIOverviewSection.copyToPasteboard(text)
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Copy summary")
-                    .accessibilityIdentifier("detail.summary.copy")
-                }
-            }
-            // Selectable + right-clickable so users can grab the summary
-            // into another doc / chat. `textSelection(.enabled)` gives
-            // drag-select; the context menu (`selectableTextContextMenu`,
-            // because a plain `.contextMenu` loses to the text's own menu)
-            // copies the selected words or the whole summary, and — when the
-            // caller wired it — has a "Regenerate summary" entry that re-runs
-            // the LLM against the current transcript.
-            if !text.isEmpty {
-                // Render with structure: a single run-on paragraph (the
-                // live rolling summary) becomes one bullet per sentence so
-                // it reads as a few lines like the live pane; an already
-                // multi-line markdown block is kept as-is. Inline markdown
-                // (**bold** etc.) renders. `.leading` + layoutDirection
-                // keeps Hebrew right-aligned with bullets on the right.
-                Text(Self.summaryAttributed(text))
-                    .font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
+        let text = summary ?? ""
+        VStack(alignment: .leading, spacing: 0) {
+            if isSummarizing {
+                WritingLabel(text: writingText)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .multilineTextAlignment(.leading)
-                    .environment(\.layoutDirection, sectionIsRTL ? .rightToLeft : .leftToRight)
-                    .textSelection(.enabled)
-                    .selectableTextContextMenu {
-                        Button("Copy summary") {
-                            AIOverviewSection.copyToPasteboard(text)
-                        }
-                        if let onRegenerateSummary {
-                            Divider()
-                            Button("Regenerate summary") {
-                                onRegenerateSummary()
-                            }
-                            .disabled(isSummarizing || isTranscribing)
-                            .accessibilityIdentifier("detail.summary.regenerate")
-                        }
-                        if let onSetSummaryLanguage {
-                            SummaryLanguageMenu(
-                                current: summaryLanguage,
-                                global: globalOutputLanguage,
-                                isDisabled: isSummarizing || isTranscribing,
-                                onPick: onSetSummaryLanguage
-                            )
-                        }
-                    }
-            } else if isSummarizing {
-                // Backfill case: no summary text yet, but a CLI call
-                // is in flight. A placeholder line gives the user
-                // something to point at while waiting.
-                Text("Generating summary…")
-                    .font(.callout)
-                    .italic()
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: sectionIsRTL ? .trailing : .leading)
-                    .multilineTextAlignment(sectionIsRTL ? .trailing : .leading)
+                    // Mila's own words, whatever language the notes are in.
+                    .environment(\.layoutDirection, text.isEmpty ? .leftToRight : isRTL ? .rightToLeft : .leftToRight)
+                    .padding(.bottom, text.isEmpty ? 0 : 12)
+                    .accessibilityIdentifier("detail.summary.spinner")
+            }
+            Group {
+                if !text.isEmpty { summaryText(text) }
+                if !items.isEmpty {
+                    Text(Self.isHebrew(summary: summary, items: items) ? "משימות" : "Action items")
+                        .font(Theme.sectionHeading)
+                        .foregroundStyle(Theme.ink)
+                        .accessibilityAddTraits(.isHeader)
+                        .padding(.top, text.isEmpty && !isSummarizing ? 0 : 36)
+                        .padding(.bottom, 10)
+                    itemList
+                }
+            }
+            // About to be replaced. The label above can be scrolled away.
+            .opacity(isSummarizing ? 0.4 : 1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Mirrors `.leading`, bullets and boxes to the right for Hebrew or Arabic.
+        .environment(\.layoutDirection, isRTL ? .rightToLeft : .leftToRight)
+        // ⌘C and "Copy selected text" are both menu items.
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didSendActionNotification)) { note in
+            guard (note.userInfo?["MenuItem"] as? NSMenuItem)?.action == #selector(NSText.copy(_:)) else { return }
+            TextDirection.removeMarks(from: .general)
+        }
+    }
+
+    private var writingText: String {
+        "Writing the summary" + (summaryLanguage.map { " in \($0.displayName)" } ?? "")
+    }
+
+    // MARK: Summary
+
+    private func summaryText(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            ForEach(Array(SummaryLine.lines(in: text).enumerated()), id: \.offset) { index, line in
+                row(line)
+                    .padding(.top, line.kind == .heading && index > 0 ? 10 : 0)
+                    .padding(.leading, CGFloat(line.level) * 18)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .selectableTextContextMenu {
+            Button("Copy summary") { Self.copyToPasteboard(text) }
+            if isTranscribing, onRegenerateSummary != nil || onSetSummaryLanguage != nil {
+                Text("The rest waits for the transcript")
+            }
+            if let onRegenerateSummary {
+                Divider()
+                Button(isSummarizing ? "Writing the summary\u{2026}" : "Regenerate summary") { onRegenerateSummary() }
+                    .disabled(isSummarizing || isTranscribing)
+                    .accessibilityIdentifier("detail.summary.regenerate")
+            }
+            if let onSetSummaryLanguage {
+                SummaryLanguageMenu(current: shownSummaryLanguage ?? SummaryLanguageChoice(summaryLanguage),
+                                    global: globalOutputLanguage,
+                                    languages: languages,
+                                    // Not while one is being written: picking
+                                    // another language then starts over in it.
+                                    isDisabled: isTranscribing,
+                                    onPick: onSetSummaryLanguage)
             }
         }
     }
 
-    private func actionItemsView() -> some View {
-        // One combined bullet line per item, joined into a SINGLE Text so
-        // the whole list is drag-selectable / copyable at once (the old
-        // per-item Text views couldn't be selected together). Non-breaking
-        // space after the bullet keeps "•" glued to its line on wrap.
-        let combined = items.map { "•\u{00A0}\($0.text)" }.joined(separator: "\n")
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Label("Action items", systemImage: "checklist")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.tint)
-                Spacer(minLength: 8)
-                if showsBlockCopyButtons {
-                    // Copies every item as a bulleted block in one click.
-                    // Hidden in the detail view (consolidated into the
-                    // header's summary + action-items copy button) but kept
-                    // in the rename sheet.
-                    Button {
-                        AIOverviewSection.copyToPasteboard(Self.actionItemsText(items))
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Copy action items")
-                    .accessibilityIdentifier("detail.actionItems.copy")
-                }
+    @ViewBuilder
+    private func row(_ line: SummaryLine) -> some View {
+        let text = Text(AttributedString(line.text.directionMark(in: isRTL)) + line.formatted)
+            .font(.system(size: 15, weight: line.kind == .heading ? .semibold : .regular))
+            .lineSpacing(6)
+            .foregroundStyle(Theme.ink)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+        if line.kind == .bullet {
+            HStack(alignment: .firstTextBaseline, spacing: 9) {
+                Text(verbatim: "•")
+                    .font(.system(size: 15))
+                    .foregroundStyle(Theme.muted)
+                    .accessibilityHidden(true)
+                text
             }
-            // Single selectable block. `\.layoutDirection` drives the base
-            // direction so the bullets land on the correct (right) side for
-            // Hebrew. With layoutDirection set, the alignment MUST be
-            // `.leading` (which mirrors to the right under RTL) — using
-            // `.trailing` here too double-flipped and pushed Hebrew action
-            // items to the LEFT, which was the bug. Let layoutDirection do
-            // the mirroring exactly once.
-            Text(combined)
-                .font(.callout)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .multilineTextAlignment(.leading)
-                .textSelection(.enabled)
-                .environment(\.layoutDirection, sectionIsRTL ? .rightToLeft : .leftToRight)
-                .selectableTextContextMenu {
-                    Button("Copy action items") {
-                        AIOverviewSection.copyToPasteboard(Self.actionItemsText(items))
-                    }
-                }
+        } else {
+            text
         }
     }
 
-    /// All action items as a bulleted plain-text block, for one-click copy.
-    fileprivate static func actionItemsText(_ items: [ActionItem]) -> String {
+    // MARK: Action items
+
+    private var itemList: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(items) { item in
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    if let onToggleItem {
+                        CheckBox(isOn: item.isDone == true, label: item.text) { onToggleItem(item) }
+                    } else {
+                        Text(verbatim: "•").foregroundStyle(Theme.muted).accessibilityHidden(true)
+                    }
+                    Text(item.text.directed(in: isRTL))
+                        .font(.system(size: 15))
+                        .lineSpacing(6)
+                        .strikethrough(item.isDone == true)
+                        .foregroundStyle(item.isDone == true ? Theme.muted : Theme.ink)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                .padding(.vertical, 8)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .selectableTextContextMenu {
+            Button("Copy action items") { Self.copyToPasteboard(Self.actionItemsText(items)) }
+        }
+    }
+
+    /// All action items as a bulleted plain-text block.
+    static func actionItemsText(_ items: [ActionItem]) -> String {
         items.map { "• \($0.text)" }.joined(separator: "\n")
     }
 
-    /// Turn a stored summary into a few readable PROSE lines — never a
-    /// bulleted list (that's the action-items section's job). The LLM
-    /// emits either a short run-on paragraph (the live rolling summary)
-    /// or a multi-line block, sometimes with its own "- " bullets (the
-    /// one-shot summarizer). We render each sentence / source line on its
-    /// own line with NO bullet, stripping any leading bullet marker the
-    /// LLM emitted. Inline markdown (`**bold**` etc.) is still rendered.
-    static func summaryAttributed(_ raw: String) -> AttributedString {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return AttributedString("") }
-
-        let sourceLines: [String]
-        if trimmed.contains("\n") {
-            // Already has line structure (often the LLM's own bullets).
-            sourceLines = trimmed.components(separatedBy: "\n")
-        } else {
-            // Single run-on paragraph → one sentence per line. Foundation's
-            // `.bySentences` tokenizer keeps "3.30 p.m." / "v2.0" / URLs
-            // intact (a naive ".!?" split mangled them).
-            var sentences: [String] = []
-            trimmed.enumerateSubstrings(in: trimmed.startIndex..<trimmed.endIndex,
-                                        options: [.bySentences, .localized]) { sub, _, _, _ in
-                let s = (sub ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !s.isEmpty { sentences.append(s) }
-            }
-            sourceLines = sentences
-        }
-        let body = sourceLines
-            .map { Self.stripLeadingBullet($0.trimmingCharacters(in: .whitespaces)) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
-
-        let opts = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: body, options: opts)) ?? AttributedString(body)
-    }
-
-    /// Remove a single leading bullet marker ("- ", "* ", "• ", "·") so a
-    /// summary line reads as prose, not a list item.
-    private static func stripLeadingBullet(_ line: String) -> String {
-        for marker in ["- ", "* ", "• ", "•\u{00A0}", "· ", "·\u{00A0}"] {
-            if line.hasPrefix(marker) { return String(line.dropFirst(marker.count)) }
-        }
-        return line
-    }
-
-    fileprivate static func copyToPasteboard(_ text: String) {
+    static func copyToPasteboard(_ text: String) {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
+    }
+}
+
+/// One line of a summary, read from the light Markdown models write.
+struct SummaryLine: Equatable {
+    enum Kind { case heading, bullet, text }
+
+    var kind: Kind
+    var text: String
+    /// How deep a bullet is nested.
+    var level = 0
+
+    /// `**bold**` and links drawn as such.
+    var formatted: AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+    }
+
+    /// A summary with lines keeps them. One long paragraph becomes a bullet
+    /// per sentence, which is easier to scan.
+    static func lines(in raw: String) -> [SummaryLine] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        guard trimmed.contains("\n") else {
+            let sentences = sentences(in: trimmed)
+            if sentences.count > 1 { return sentences.map { SummaryLine(kind: .bullet, text: $0) } }
+            return [line(trimmed)]
+        }
+        return trimmed.components(separatedBy: "\n")
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .map(line)
+    }
+
+    private static func line(_ raw: String) -> SummaryLine {
+        let indent = raw.prefix { $0 == " " || $0 == "\t" }
+            .reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
+        let text = raw.trimmingCharacters(in: .whitespaces)
+        if let hashes = text.range(of: #"^#{1,6}\s+"#, options: .regularExpression) {
+            let title = text[hashes.upperBound...].replacingOccurrences(of: "**", with: "")
+            return SummaryLine(kind: .heading, text: title)
+        }
+        for marker in ["- ", "* ", "• ", "•\u{00A0}", "· ", "·\u{00A0}"] where text.hasPrefix(marker) {
+            return SummaryLine(kind: .bullet, text: String(text.dropFirst(marker.count)),
+                               level: min(indent / 2, 3))
+        }
+        if text.range(of: #"^\*\*[^*]+\*\*:?$"#, options: .regularExpression) != nil {
+            return SummaryLine(kind: .heading, text: text.replacingOccurrences(of: "**", with: ""))
+        }
+        return SummaryLine(kind: .text, text: text)
+    }
+
+    /// Foundation's own splitter keeps "3.30 p.m.", "v2.0" and links whole.
+    private static func sentences(in text: String) -> [String] {
+        var found: [String] = []
+        text.enumerateSubstrings(in: text.startIndex..<text.endIndex,
+                                 options: [.bySentences, .localized]) { part, _, _, _ in
+            let sentence = (part ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sentence.isEmpty { found.append(sentence) }
+        }
+        return found
+    }
+}
+
+/// Mila's round-cornered check box.
+struct CheckBox: View {
+    let isOn: Bool
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(isOn ? Theme.accent : .clear)
+                .strokeBorder(isOn ? Theme.accent : Theme.muted, lineWidth: 1.5)
+                .frame(width: 17, height: 17)
+                .overlay {
+                    if isOn { MilaIcon.check.view(size: 12).foregroundStyle(Theme.background) }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 3 }
+        .accessibilityRepresentation {
+            Toggle(label, isOn: Binding(get: { isOn }, set: { _ in action() }))
+        }
+    }
+}
+
+/// Gray text that softly pulses while the AI writes.
+struct WritingLabel: View {
+    let text: String
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isDim = false
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 15))
+            .foregroundStyle(Theme.muted)
+            .opacity(isDim ? 0.45 : 1)
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.easeInOut(duration: 0.8).repeatForever()) { isDim = true }
+            }
     }
 }

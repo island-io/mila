@@ -122,7 +122,7 @@ model (`deepdml/faster-whisper-large-v3-turbo-ct2`, a CT2 build of Whisper
 large-v3-turbo) and Mila routes to it per recording language. Both stay
 resident under `STT_MODEL_TTL=-1` at ~1.6 GB VRAM each.
 
-Set them in Mila under Settings → Models:
+Set them in Mila under Settings → Recording:
 
 | Field         | Value                                      |
 | ------------- | ------------------------------------------ |
@@ -192,17 +192,17 @@ in business.
 
 ## Step 6 — Point Mila at it
 
-In Mila: **Settings → Models → Remote**.
+In Mila: **Settings → Recording**.
 
-| Field         | Value                                       |
-| ------------- | ------------------------------------------- |
-| Backend       | **Remote**                                  |
-| Base URL      | `https://mila-asr.your-org.example/v1`      |
-| Model         | `ivrit-ai/whisper-large-v3-turbo-ct2`       |
-| English model | `deepdml/faster-whisper-large-v3-turbo-ct2` |
-| API key       | the key you created in Step 2               |
+| Field                     | Value                                       |
+| ------------------------- | ------------------------------------------- |
+| Transcribe on             | **A server**                                |
+| Server address            | `https://mila-asr.your-org.example/v1`      |
+| Model                     | `ivrit-ai/whisper-large-v3-turbo-ct2`       |
+| Model for other languages | `deepdml/faster-whisper-large-v3-turbo-ct2` |
+| Key                       | the key you created in Step 2               |
 
-Click **Test connection**. Once it's green, record — Mila uploads each recording
+Click **Check the connection**. Once it's green, record — Mila uploads each recording
 and asks for `verbose_json`, so timestamps (and therefore SRT export + speaker
 diarization) keep working exactly as with the local engine.
 

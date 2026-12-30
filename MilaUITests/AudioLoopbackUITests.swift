@@ -4,14 +4,14 @@ import XCTest
 /// recording without depending on a virtual audio device. The
 /// fixture-injection seam in `MilaApp.injectFixtureWavIfRequested()`
 /// pumps a known WAV at 16kHz real-time into `session.onLiveSamples`,
-/// so the full pipeline (VAD → whisper → diarizer → LiveAISession)
-/// runs exactly as on a real recording — minus AVAudioEngine + mic.
+/// so the full pipeline (VAD → whisper → diarizer) runs exactly as on a
+/// real recording — minus AVAudioEngine + mic.
 ///
 /// Coverage per language run:
 ///   * Transcribe: segments appear and grow monotonically
 ///   * Speaker labels: live diarizer attaches SPEAKER_NN to segments
-///   * LLM summary: when --ui-test-llm-claude=<path> is set, the
-///     `liveAI.summary` element populates within the 2-min window
+///   * Summary and name: when --ui-test-llm-claude=<path> is set, the
+///     recording gets a real name after Stop, which happens after its summary
 ///   * Snapshots every 10s are attached to the xcresult
 ///
 /// Gated on env `MILA_FIXTURE_E2E=1` (delivered via TEST_RUNNER_… so
@@ -165,8 +165,8 @@ final class AudioLoopbackUITests: XCTestCase {
     ///      stayed disabled/"Finalizing" through the whole tail.
     ///   3. Tap Record AGAIN (only possible because the button is free) →
     ///      stream the fixture → live segments → Stop.
-    ///   4. Open All Transcriptions and assert BOTH recordings landed with
-    ///      non-empty transcripts — neither clobbered the other.
+    ///   4. Open All recordings and assert BOTH are there with non-empty
+    ///      transcripts — neither clobbered the other.
     ///
     /// Gated on `MILA_FIXTURE_E2E=1` like the sibling tests; uses the same
     /// tiny-model + fixture-WAV env wiring.
@@ -279,48 +279,36 @@ final class AudioLoopbackUITests: XCTestCase {
         XCTAssertTrue(buttonFreed2, "Record button stayed disabled after Stop #2")
 
         // ---- Assert BOTH recordings finalized with transcripts. Navigate
-        // to All Transcriptions (the unfiled bucket) and read the rows.
+        // to All recordings and open each one.
         let allTranscriptions = app.descendants(matching: .any)
             .matching(identifier: "sidebar.folder.default").firstMatch
         XCTAssertTrue(allTranscriptions.waitForExistence(timeout: 10),
-                      "All Transcriptions sidebar row missing")
+                      "All recordings sidebar row missing")
         allTranscriptions.tap()
 
-        // Both recordings should appear as history rows. Their previews
-        // (the recording.fullText) must be non-empty — i.e. each kept its
-        // own live transcript through finalization. Poll: Phase B's
-        // rediarize/SRT may still be settling when we first navigate.
-        // A `.accessibilityElement(children: .combine)` row folds the title +
-        // transcript preview + meta into one element. On macOS that combined
-        // text can surface in EITHER `.label` or `.value` depending on the
-        // control type SwiftUI picks — the live-segment check above already
-        // reads both for exactly this reason. Reading only `.label` (the old
-        // code) missed the transcript that's plainly on screen, so the check
-        // tripped even though both recordings finalized correctly.
-        //
-        // We also raise the bar from "label is non-empty" (which the title
-        // alone satisfies) to "the row carries an actual fixture transcript
-        // token" — that's what proves each recording kept its OWN live
-        // transcript through the background finalize tail rather than landing
-        // as an empty shell.
+        // Both recordings should appear as history rows. A row shows no
+        // transcript, so open each one: its page must carry an actual
+        // fixture transcript token. That is what proves each recording kept
+        // its OWN live transcript through the background finalize tail
+        // rather than ending up as an empty shell.
         let transcriptTokens = ["roadmap", "team", "search", "items", "hello"]
-        func rowText(_ el: XCUIElement) -> String {
-            let lbl = el.label
-            let val = (el.value as? String) ?? ""
-            return (lbl + " " + val).lowercased()
-        }
-        var rowCount = 0
+        let rows = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'history.row.'"))
+        let hasToken = NSCompoundPredicate(orPredicateWithSubpredicates: transcriptTokens.map {
+            NSPredicate(format: "label CONTAINS[c] %@ OR value CONTAINS[c] %@", $0, $0)
+        })
+        _ = pollUntil(timeout: 60) { rows.count >= 2 }
+        let rowCount = rows.count
         var rowsWithText = 0
-        _ = pollUntil(timeout: 60) {
-            let rows = app.descendants(matching: .any)
-                .matching(NSPredicate(format: "identifier BEGINSWITH 'history.row.'"))
-                .allElementsBoundByIndex
-            rowCount = rows.count
-            rowsWithText = rows.filter { el in
-                let text = rowText(el)
-                return transcriptTokens.contains { text.contains($0) }
-            }.count
-            return rowCount >= 2 && rowsWithText >= 2
+        for index in 0..<min(rowCount, 2) {
+            allTranscriptions.tap()
+            let row = rows.element(boundBy: index)
+            XCTAssertTrue(row.waitForExistence(timeout: 10), "Row \(index) disappeared")
+            row.tap()
+            XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "detail.title.label")
+                .firstMatch.waitForExistence(timeout: 10), "Row \(index) did not open its recording")
+            // Phase B may still be settling when the page first opens.
+            if app.staticTexts.matching(hasToken).firstMatch.waitForExistence(timeout: 30) { rowsWithText += 1 }
         }
         snap(app: app, name: "[finalize] all-transcriptions rows=\(rowCount) withText=\(rowsWithText)")
         print("FinalizeE2E: history rows=\(rowCount) withText=\(rowsWithText)")
@@ -331,16 +319,15 @@ final class AudioLoopbackUITests: XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(
             rowCount, 2,
-            "Expected BOTH recordings in All Transcriptions, found \(rowCount). One recording clobbered the other (the id-keyed finalize-tail ownership regressed).")
+            "Expected BOTH recordings in the list, found \(rowCount). One recording clobbered the other (the id-keyed finalize-tail ownership regressed).")
 
         // Each recording must carry a transcript. Read the live segments we
-        // observed during each recording as the floor (both were > 0) and
-        // confirm the persisted rows aren't empty shells.
+        // observed during each recording as the floor (both were > 0).
         XCTAssertGreaterThan(segCount1, 0, "Recording #1 captured no live segments")
         XCTAssertGreaterThan(segCount2, 0, "Recording #2 captured no live segments")
         XCTAssertGreaterThanOrEqual(
             rowsWithText, 2,
-            "Both history rows must carry a transcript; only \(rowsWithText) of \(rowCount) carried a fixture transcript token.")
+            "Both recordings must carry a transcript; only \(rowsWithText) of \(rowCount) showed a fixture transcript token.")
     }
 
     /// Poll `condition` every 0.5s until it returns true or `timeout`
@@ -390,6 +377,7 @@ final class AudioLoopbackUITests: XCTestCase {
         let app = XCUIApplication()
         var args = [
             "--uitests",
+            "--ui-test-clean-store",
             langFlag,
             "--ui-test-inject-fixture-wav=\(wavPath)",
         ]
@@ -411,15 +399,15 @@ final class AudioLoopbackUITests: XCTestCase {
         app.launch()
 
         // Snapshot the launch state so we can see whether
-        // LiveAIRecordingView is rendering at all when the test
+        // the live page is rendering at all when the test
         // starts (vs Home / blank screen).
         Thread.sleep(forTimeInterval: 5.0)
         snap(app: app, name: "[\(language)] t=5s post-launch")
-        let containerVisible = app.descendants(matching: .any)
-            .matching(identifier: "liveTranscript.container").firstMatch.exists
+        let livePageVisible = app.descendants(matching: .any)
+            .matching(identifier: "liveAI.stop").firstMatch.exists
         let listeningVisible = app.descendants(matching: .any)
             .matching(identifier: "liveTranscript.listening").firstMatch.exists
-        print("FixtureE2E[\(language)]: post-launch container=\(containerVisible) listening=\(listeningVisible)")
+        print("FixtureE2E[\(language)]: post-launch live-page=\(livePageVisible) listening=\(listeningVisible)")
         // Dump the entire accessibility tree so we can see what XCUITest
         // actually sees. Truncated in CI logs but still gives us the
         // shape we need.
@@ -536,31 +524,22 @@ final class AudioLoopbackUITests: XCTestCase {
             )
         }
 
-        // LLM summary check — soft unless --ui-test-llm-claude was
-        // passed (i.e. the workflow installed a CLI + key).
-        //
-        // Match with `.descendants(matching: .any)`, NOT `.staticTexts`: the
-        // `liveAI.summary` node is an `.accessibilityElement(children:
-        // .combine)` over a VStack, which surfaces as a container element
-        // (Group/Other) rather than a StaticText, so a `.staticTexts` query
-        // wouldn't find it. And read `label` OR `value` — the combined text
-        // lands in `.value` on macOS (same as the history rows above).
-        let summary = app.descendants(matching: .any)
-            .matching(identifier: "liveAI.summary").firstMatch
-        if let claudePath = ProcessInfo.processInfo.environment["MILA_CLAUDE_PATH"],
-           !claudePath.isEmpty {
-            XCTAssertTrue(summary.waitForExistence(timeout: 30),
-                          "[\(language)] liveAI.summary element never rendered despite CLI configured")
-            let body = (summary.label + " " + ((summary.value as? String) ?? ""))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            print("FixtureE2E[\(language)]: summary len=\(body.count) body=\(body.prefix(200))")
-            XCTAssertFalse(body.isEmpty,
-                           "[\(language)] LLM summary is empty after 2 min — session didn't run or returned nothing")
-        } else {
-            if summary.exists {
-                print("FixtureE2E[\(language)]: summary present (no CLI configured — informational only)")
-            }
-        }
+        // With an AI program connected, Stop is followed by a summary and
+        // then a name. The name is what shows from outside: Home lists the
+        // recording under it instead of the temporary "Recording at 14:05".
+        guard let claudePath = ProcessInfo.processInfo.environment["MILA_CLAUDE_PATH"],
+              !claudePath.isEmpty else { return }
+        app.descendants(matching: .any).matching(identifier: "liveAI.stop").firstMatch.tap()
+        let save = app.descendants(matching: .any).matching(identifier: "save.save").firstMatch
+        XCTAssertTrue(save.waitForExistence(timeout: 30), "[\(language)] No save dialog after Stop")
+        save.tap()
+        let named = app.descendants(matching: .any).matching(NSPredicate(format: """
+            identifier BEGINSWITH 'home.recent.' AND identifier != 'home.recent.showAll' \
+            AND NOT identifier BEGINSWITH 'home.recent.Recording at'
+            """)).firstMatch
+        let wasNamed = named.waitForExistence(timeout: 120)
+        snap(app: app, name: "[\(language)] after stop named=\(wasNamed)")
+        XCTAssertTrue(wasNamed, "[\(language)] The recording got no summary or no name from the connected AI")
     }
 
     private func snap(app: XCUIApplication, name: String) {

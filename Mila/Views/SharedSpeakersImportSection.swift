@@ -13,49 +13,46 @@ struct SharedSpeakersImportSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Voice profiles")
-                .font(.callout.weight(.semibold))
-            Text(headline)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            // Scrolls past a few speakers so the sheet never outgrows a small
-            // window — a sheet taller than its window is clipped, not shrunk.
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach($plan.rows) { $row in
-                        SharedSpeakerImportRow(row: $row, threshold: plan.similarityThreshold)
-                        if row.id != plan.rows.last?.id { Divider() }
-                    }
-                }
-                .padding(12)
-            }
-            // No `fixedSize` here: it would make the scroll view take its
-            // full content height and ignore the cap.
-            .frame(maxWidth: .infinity, maxHeight: 240, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.4))
-            )
-
-            Text("Merging folds the sender's voice samples into your profile. Skip keeps the name on the transcript and changes nothing on this Mac.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            SettingsHeading("Voices")
+            SettingsNote(headline)
+            if sharedBlocker == nil { choices }
         }
     }
 
-    private var headline: String {
-        // Every row shares the same gate, so one sentence covers it.
-        if let blocker = plan.rows.first?.blocker,
-           plan.rows.allSatisfy({ $0.blocker == blocker }),
-           blocker == .voiceRecognitionOff || blocker == .voiceRecognitionNotReady {
-            let n = plan.rows.count
-            return "This file includes voice fingerprints for \(n) speaker\(n == 1 ? "" : "s"). "
-                + blocker.message
+    private var choices: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // Scrolls past a few speakers: a sheet taller than its window is
+            // clipped, not shrunk. No `fixedSize` here, it would ignore the cap.
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach($plan.rows) { $row in
+                        SharedSpeakerImportRow(row: $row, threshold: plan.similarityThreshold)
+                            .padding(14)
+                        if row.id != plan.rows.last?.id { Theme.line.frame(height: 1) }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 110, maxHeight: 240, alignment: .leading)
+            .groupedList()
+            SettingsNote("Merge adds the voice to someone you already have. Skip keeps the name on this transcript only.")
         }
-        return "This file includes voice fingerprints for the speakers below. Choose what to do with each; nothing is written until you click Import."
+    }
+
+    /// Set when no voice can be used, for one reason. That sentence is then
+    /// all there is to say: there is nothing to choose.
+    private var sharedBlocker: SpeakerProfileImportPlan.Blocker? {
+        guard let blocker = plan.rows.first?.blocker,
+              plan.rows.allSatisfy({ $0.blocker == blocker }),
+              blocker == .voiceRecognitionOff || blocker == .voiceRecognitionNotReady else { return nil }
+        return blocker
+    }
+
+    private var headline: String {
+        if let sharedBlocker {
+            let n = plan.rows.count
+            return "This file also has the voice\(n == 1 ? " of 1 person" : "s of \(n) people"). " + sharedBlocker.message
+        }
+        return "This file has the voices of these people, so Mila can recognize them later. Choose what to do with each."
     }
 }
 
@@ -71,20 +68,20 @@ private struct SharedSpeakerImportRow: View {
         // never squeeze the other into a one-character column.
         VStack(alignment: .leading, spacing: 4) {
             Text(row.incoming.name)
-                .fontWeight(.semibold)
+                .font(.system(size: 14, weight: .medium))
                 .fixedSize(horizontal: false, vertical: true)
             Text(detail)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(Theme.small)
+                .foregroundStyle(Theme.muted)
             Text(statusLine)
-                .font(.caption)
-                .foregroundStyle(warns ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                .font(Theme.small)
+                .foregroundStyle(warns ? Theme.red : Theme.muted)
                 .fixedSize(horizontal: false, vertical: true)
 
             if row.isBlocked {
                 Text("Can't import")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    .font(Theme.small)
+                    .foregroundStyle(Theme.muted)
             } else {
                 // A button that opens a searchable popover, not a `Menu`: a
                 // library with dozens of voice profiles needs type-to-filter,
@@ -96,12 +93,10 @@ private struct SharedSpeakerImportRow: View {
                         Text(currentChoiceLabel)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                        MilaIcon.chevronDown.view(size: 13)
                     }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.milaNormal)
                 .frame(maxWidth: 320, alignment: .leading)
                 .padding(.top, 2)
                 .popover(isPresented: $showingPicker, arrowEdge: .bottom) {
@@ -133,7 +128,7 @@ private struct SharedSpeakerImportRow: View {
     private var detail: String {
         let samples = row.incoming.sampleCount == 1 ? "1 sample" : "\(row.incoming.sampleCount) samples"
         if row.rawIDs.isEmpty { return "\(samples) · not in this transcript" }
-        return "\(samples) · \(row.rawIDs.joined(separator: ", "))"
+        return samples
     }
 
     /// The suggestion while the user hasn't touched the row; once they pick
@@ -154,7 +149,7 @@ private struct SharedSpeakerImportRow: View {
         }
     }
 
-    /// Orange when the merge in effect is below the user's own threshold:
+    /// Red when the merge in effect is below the user's own threshold:
     /// the resolver's name-only suggestion, or a manual pick of a weak match.
     private var warns: Bool {
         guard case .merge = row.target, let c = row.selectedCandidate else { return false }
@@ -162,114 +157,87 @@ private struct SharedSpeakerImportRow: View {
     }
 }
 
+/// Which voice Return merges into: only one whose name was typed in full, or
+/// the one the arrow keys went to. The best match is first in the list, but a
+/// merge into the wrong voice can't be taken apart again.
+func voiceNamed(_ query: String, in candidates: [SpeakerProfileImportPlan.Candidate]) -> UUID? {
+    candidates.first { !query.isEmpty && $0.profile.name.isSameName(as: query) }?.id
+}
+
 /// Popover for choosing what happens to one shared voice profile:
 /// type-to-filter over every local profile (best voice match first, with
 /// its percentage), plus "add as new" and "skip". Mirrors
 /// `SpeakerNamePicker`, so the two pickers feel like one control.
-private struct SharedSpeakerTargetPicker: View {
+struct SharedSpeakerTargetPicker: View {
     @Binding var row: SpeakerProfileImportPlan.Row
 
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
+    /// Where the arrow keys went, until the text changes.
+    @State private var moved: UUID?
     @FocusState private var searchFocused: Bool
 
     private var filtered: [SpeakerProfileImportPlan.Candidate] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return row.candidates }
-        return row.candidates.filter { $0.profile.name.localizedCaseInsensitiveContains(trimmed) }
+        return row.candidates.filter { $0.profile.name.contains(name: trimmed) }
     }
 
     var body: some View {
+        let highlighted = moved ?? voiceNamed(query, in: filtered)
         VStack(alignment: .leading, spacing: 0) {
-            TextField("Search your voice profiles…", text: $query)
-                .textFieldStyle(.roundedBorder)
+            TextField("Find a voice profile", text: $query)
+                .milaField(isFocused: searchFocused)
                 .focused($searchFocused)
-                .onSubmit(submitQuery)
-                .padding(10)
+                .onSubmit { if let highlighted { choose(.merge(into: highlighted)) } }
+                .onChange(of: query) { moved = nil }
+                .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+                    moved = filtered.map(\.id).row(from: highlighted, down: press.key == .downArrow)
+                    return .handled
+                }
+                .padding(12)
                 .accessibilityIdentifier("share.import.voiceProfiles.search")
-
-            Divider()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(filtered) { candidate in
-                        pickerRow(selected: row.target == .merge(into: candidate.id)) {
-                            choose(.merge(into: candidate.id))
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text(candidate.profile.name)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(filtered) { candidate in
+                            PopoverRow(isChosen: row.target == .merge(into: candidate.id),
+                                       isHighlighted: candidate.id == highlighted) {
+                                choose(.merge(into: candidate.id))
+                            } label: {
+                                Text(candidate.profile.name).truncationMode(.middle)
                                 Spacer(minLength: 4)
                                 Text("\(candidate.percent)%")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(candidate.nameMatches ? .primary : .secondary)
+                                    .font(Theme.small.monospacedDigit())
+                                    .foregroundStyle(candidate.nameMatches ? Theme.ink : Theme.muted)
                             }
                         }
-                    }
-                    if filtered.isEmpty {
-                        Text(row.candidates.isEmpty
-                             ? "You have no voice profiles yet."
-                             : "No profile matches “\(query.trimmingCharacters(in: .whitespacesAndNewlines))”.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
+                        if filtered.isEmpty {
+                            SettingsNote(row.candidates.isEmpty
+                                         ? "You have no voice profiles yet."
+                                         : "No profile matches “\(query.trimmingCharacters(in: .whitespacesAndNewlines))”.")
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                        }
                     }
                 }
-                .padding(.vertical, 4)
+                .frame(maxHeight: 220)
+                .onChange(of: highlighted) { _, id in if let id { scroll.scrollTo(id) } }
             }
-            .frame(maxHeight: 220)
-
-            Divider()
-            VStack(alignment: .leading, spacing: 0) {
-                pickerRow(selected: row.target == .addAsNew(name: row.suggestedNewName)) {
-                    choose(.addAsNew(name: row.suggestedNewName))
-                } label: {
-                    Label("Add as “\(row.suggestedNewName)”", systemImage: "plus.circle.fill")
-                        .lineLimit(1)
-                }
-                pickerRow(selected: row.target == .skip) {
-                    choose(.skip)
-                } label: {
-                    Label("Skip — keep the name on the transcript only", systemImage: "forward.end")
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-            .padding(.vertical, 4)
+            Theme.line.frame(height: 1).padding(.vertical, 6)
+            PopoverRow(isChosen: row.target == .addAsNew(name: row.suggestedNewName)) {
+                choose(.addAsNew(name: row.suggestedNewName))
+            } label: { Text("Add as “\(row.suggestedNewName)”") }
+            PopoverRow(isChosen: row.target == .skip) { choose(.skip) } label: { Text("Skip, keep only the name") }
         }
+        .padding(.bottom, 6)
+        .foregroundStyle(Theme.ink)
         .frame(width: 320)
         .onAppear { searchFocused = true }
-    }
-
-    /// Enter picks the top filtered profile, if any.
-    private func submitQuery() {
-        if let top = filtered.first { choose(.merge(into: top.id)) }
     }
 
     private func choose(_ target: SpeakerProfileImportPlan.Target) {
         row.target = target
         dismiss()
-    }
-
-    private func pickerRow<L: View>(selected: Bool,
-                                    action: @escaping () -> Void,
-                                    @ViewBuilder label: () -> L) -> some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                label()
-                if selected {
-                    Image(systemName: "checkmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 }

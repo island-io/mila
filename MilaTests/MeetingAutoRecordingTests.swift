@@ -1582,8 +1582,7 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
                 defaults: UserDefaults(suiteName: "MeetingAutoRecordingControllerTests.language")!),
             postRecording: PostRecordingCoordinator(
                 store: store,
-                transcription: service,
-                llm: LLMSettings(defaults: UserDefaults(suiteName: "MeetingAutoRecordingControllerTests.llm")!)))
+                transcription: service))
         controller.microphonePermissionOverride = { true }
         session.mic.bringUpOverride = { }
         session.system.bringUpOverride = { }
@@ -1681,6 +1680,7 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
             remote: TestSupport.isolatedRemoteSettings(label: "MeetingAutoRecordingControllerTests"),
             language: controller.languageSettings,
             liveAI: LiveAISettings(defaults: defaults),
+            llm: LLMSettings(defaults: defaults, apiKeyKeychainKey: "MeetingAutoRecordingTests.llm"),
             diarization: DiarizationSettings(defaults: defaults),
             meetingDetection: settings)
         return MilaAppDelegate.blockingUIState(
@@ -1688,9 +1688,9 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
             shareImporter: RecordingShareImporter(store: store), configImporter: configImporter, store: store)
     }
 
-    /// The user is back in another app when the countdown runs out. The rename
-    /// sheet may show Mila's window, but not take the keyboard.
-    func test_the_rename_sheet_takes_the_keyboard_only_after_a_click() async throws {
+    /// The user is back in another app when the countdown runs out. The save
+    /// dialog may show Mila's window, but not take the keyboard.
+    func test_the_save_dialog_takes_the_keyboard_only_after_a_click() async throws {
         for clicked in [false, true] {
             try startAutomatically()
             let recording = await waitUntil { self.controller.isRecording && self.coordinator.card == nil }
@@ -1707,7 +1707,7 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
             XCTAssertTrue(presented)
             XCTAssertEqual(blockingState(),
                            MenuBarBlockingState(userPrompt: clicked, backgroundAlert: !clicked))
-            controller.postRecording.pending = nil
+            controller.postRecording.save(name: "")
             await finishTails()
         }
     }
@@ -1918,20 +1918,20 @@ final class MeetingAutoRecordingControllerTests: XCTestCase {
         XCTAssertTrue(entered)
         XCTAssertTrue(controller.isStartingRecording)
 
-        if !StorageSettingsTab.recordingUsesFolder(controller) {
+        if !StorageSettingsPage.recordingUsesFolder(controller) {
             store.relocateRecordings(to: tempRoot.appendingPathComponent("Chosen"))
         }
         await gate.open()
         let recording = await waitUntil { self.controller.isRecording }
         XCTAssertTrue(recording)
-        XCTAssertTrue(StorageSettingsTab.recordingUsesFolder(controller))
+        XCTAssertTrue(StorageSettingsPage.recordingUsesFolder(controller))
         await controller.stopRecording()
         await finishTails()
 
         let row = try XCTUnwrap(store.recordings.first)
         XCTAssertTrue(FileManager.default.fileExists(atPath: store.audioURL(for: row).path),
                       "the recording's audio is where Mila looks for it")
-        XCTAssertFalse(StorageSettingsTab.recordingUsesFolder(controller))
+        XCTAssertFalse(StorageSettingsPage.recordingUsesFolder(controller))
     }
 
     /// #484 again: with no room on the disk the start is refused.
@@ -2037,7 +2037,7 @@ final class MeetingPromptViewTests: XCTestCase {
         XCTAssertEqual(box.label, "Record next time by default")
         XCTAssertTrue(box.help.contains("your next Zoom meeting"), box.help)
         XCTAssertTrue(box.help.contains("10-second countdown you can cancel"), box.help)
-        XCTAssertTrue(box.help.contains("Settings → Meetings"), box.help)
+        XCTAssertTrue(box.help.contains("Settings → Recording"), box.help)
         XCTAssertFalse(box.help.contains("browser"))
 
         XCTAssertFalse(card.recordNextTime)

@@ -544,9 +544,20 @@ public actor WhisperEngine {
     /// So: `detect_language` is always false, and an empty language string
     /// (which whisper would reject in `whisper_lang_id`) normalizes to
     /// `"auto"`.
+    ///
+    /// So does a code whisper doesn't have, which a recording shared by
+    /// another version of Mila may carry; a regional form (`"en-US"`) becomes
+    /// its language.
     static func languageParams(for language: String) -> (language: String, detectLanguage: Bool) {
-        (language: language.isEmpty ? "auto" : language, detectLanguage: false)
+        let base = language.lowercased().split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? ""
+        let code = base == "iw" ? "he" : base
+        return (language: supportedLanguageCodes.contains(code) ? code : "auto", detectLanguage: false)
     }
+
+    /// Every language code whisper.cpp can transcribe, from the library's own
+    /// table, so no model has to be loaded.
+    public static let supportedLanguageCodes: [String] =
+        (0...whisper_lang_max_id()).compactMap { whisper_lang_str($0).map { String(cString: $0) } }
 
     /// Classify whisper.cpp's init-time log lines into a `CoreMLStatus`.
     ///

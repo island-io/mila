@@ -7,9 +7,16 @@ struct MenuBarStatusLabel: View {
     @ObservedObject var controller: MenuBarController
 
     var body: some View {
-        Image(systemName: controller.status.symbolName)
+        image
             .accessibilityLabel(controller.status.accessibilityLabel)
             .help(controller.status.accessibilityLabel)
+    }
+
+    private var image: Image {
+        switch controller.status.icon {
+        case .mila: Image("MenuBarMark")
+        case .symbol(let name): Image(systemName: name)
+        }
     }
 }
 
@@ -54,11 +61,9 @@ struct MenuBarMenuView: View {
         // without activating the app, leaving Settings behind the frontmost
         // app. Closing that window keeps its normal close behaviour because
         // only the main window is registered with the resident controller.
-        Button {
+        Button("Settings…") {
             NSApp.activate(ignoringOtherApps: true)
             openSettings()
-        } label: {
-            Label("Settings…", systemImage: "gearshape")
         }
         .accessibilityIdentifier("menuBar.settings")
 

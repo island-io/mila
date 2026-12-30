@@ -51,6 +51,16 @@ final class RecordingStoreUpsertTests: XCTestCase {
         XCTAssertEqual(relaunched.recordings.map(\.title), ["other", "replaced"])
     }
 
+    /// A shared file never holds the meeting's invitation.
+    func test_replacing_a_recording_keeps_its_calendar_event() {
+        let store = RecordingStore(rootDirectory: root)
+        let id = UUID()
+        store.add(recording("first", at: 100, id: id))
+        store.setMeetingInvite(MeetingInvite(CalendarEvent(id: "1", title: "Weekly", start: Date(), end: Date())), recordingID: id)
+        XCTAssertEqual(store.upsertImported(recording("replaced", at: 100, id: id)), .saved)
+        XCTAssertEqual(store.recordings.first?.meetingInvite?.title, "Weekly")
+    }
+
     /// `recordings.json` is the commit point. When it cannot be written the
     /// in-memory list and the sidecars are rolled back, so the caller can
     /// safely treat `.notSaved` as "nothing happened" — and delete the audio

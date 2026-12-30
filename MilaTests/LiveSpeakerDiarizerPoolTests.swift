@@ -212,13 +212,13 @@ final class LiveSpeakerDiarizerPoolTests: XCTestCase {
             // Long enough to mint: the mismatched entry is not a confident
             // match, so it forks instead of folding.
             let minted = d.assign(embedding: [1, 0, 0, 0], utteranceDuration: 2.0)
-            XCTAssertEqual(minted, "SPEAKER_01",
+            XCTAssertEqual(minted, "SPEAKER_00",
                 "A dimension-mismatched entry must not count as a confident match (threshold \(threshold))")
 
             // Too short to mint: attaches to the closest entry — which is the
-            // mismatched one — still without folding into it.
+            // mismatched one, heard now — still without folding into it.
             let attached = d.assign(embedding: [0, 1, 0, 0], utteranceDuration: 0.5)
-            XCTAssertEqual(attached, "SPEAKER_00",
+            XCTAssertEqual(attached, "SPEAKER_01",
                 "A short utterance attaches to the closest entry (threshold \(threshold))")
 
             let seeded = d.currentProfiles().first { $0.profileName == "Ada" }
@@ -248,9 +248,7 @@ final class LiveSpeakerDiarizerPoolTests: XCTestCase {
     /// A seeded entry that has not been heard yet holds nothing but the
     /// deleted profile, so after `forgetSeededProfiles` its owner is a
     /// stranger: she mints a fresh, nameless speaker instead of being
-    /// recognised. The emptied entry is kept rather than removed — ids are
-    /// minted positionally from `pool.count`, so removing it would collide
-    /// the next mint with an id already in `intervals`.
+    /// recognised.
     func test_forgetSeededProfiles_stops_an_unheard_voice_being_recognised() {
         let d = LiveSpeakerDiarizer()
         d.similarityThreshold = 0.7
@@ -258,12 +256,12 @@ final class LiveSpeakerDiarizerPoolTests: XCTestCase {
 
         d.forgetSeededProfiles()
 
-        XCTAssertEqual(d.assign(embedding: [0.99, 0.01, 0, 0]), "SPEAKER_01",
-                       "the erased centroid must not match her any more")
+        XCTAssertTrue(d.savedVoices.isEmpty, "the erased centroid must not match her any more")
+        XCTAssertEqual(d.assign(embedding: [0.99, 0.01, 0, 0]), "SPEAKER_00")
         let pool = d.currentProfiles()
-        XCTAssertEqual(pool.count, 2, "the emptied entry stays so ids cannot collide")
-        XCTAssertEqual(pool.map(\.id), ["SPEAKER_00", "SPEAKER_01"])
-        XCTAssertTrue(pool.allSatisfy { $0.profileName == nil }, "and carries no name")
+        XCTAssertEqual(pool.map(\.id), ["SPEAKER_00"])
+        XCTAssertNil(pool.first?.profileName, "a stranger, without a name")
+        XCTAssertTrue(d.recognisedNames.isEmpty)
     }
 
     /// Control for the same fixture without the deletion: she *is*
@@ -289,8 +287,9 @@ final class LiveSpeakerDiarizerPoolTests: XCTestCase {
         d.seedPool(with: [(id: "Alice", name: "Alice", centroid: [1, 0, 0, 0], sampleCount: 40)])
         d.forgetSeededProfiles()
 
-        XCTAssertEqual(d.assign(embedding: [0, 0, 1, 0], utteranceDuration: 0.4), "SPEAKER_01",
-                       "too short to mint, but there is no longer anything to attach to")
+        XCTAssertEqual(d.assign(embedding: [0, 0, 1, 0], utteranceDuration: 0.4), "SPEAKER_00")
+        XCTAssertEqual(d.currentProfiles().first?.observedCount, 1,
+                       "a new speaker: there is no longer anything to attach to")
     }
 
     /// What a heard-from entry keeps is exactly what *this recording*
@@ -338,10 +337,9 @@ final class LiveSpeakerDiarizerPoolTests: XCTestCase {
 
         d.forgetSeededProfiles(named: ["Alice"])
 
-        XCTAssertEqual(d.assign(embedding: [0.02, 0.99, 0, 0]), "SPEAKER_01", "Bob is untouched")
-        XCTAssertEqual(d.currentProfiles().first { $0.id == "SPEAKER_01" }?.profileName, "Bob")
-        XCTAssertEqual(d.assign(embedding: [0.99, 0.01, 0, 0]), "SPEAKER_02", "Alice is a stranger")
-        XCTAssertNil(d.currentProfiles().first { $0.id == "SPEAKER_00" }?.profileName)
+        XCTAssertEqual(d.assign(embedding: [0.02, 0.99, 0, 0]), "SPEAKER_00")
+        XCTAssertEqual(d.assign(embedding: [0.99, 0.01, 0, 0]), "SPEAKER_01")
+        XCTAssertEqual(d.recognisedNames, ["SPEAKER_00": "Bob"], "Bob is untouched, Alice is a stranger")
     }
 
     func test_higher_threshold_makes_pool_more_conservative() {

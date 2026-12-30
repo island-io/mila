@@ -216,9 +216,9 @@ final class SeedAnchorWeightTests: XCTestCase {
     /// weight gets written back into `speaker-profiles.json`.
     func test_the_seed_anchor_never_reaches_the_persisted_count() {
         let d = diarizer(seededWith: 40)
-        XCTAssertEqual(observedCount(d), 0,
-                       "a seeded entry that has not been heard yet has observed nothing, "
-                       + "however much weight it anchors with")
+        XCTAssertTrue(d.currentProfiles().isEmpty,
+                      "a seeded entry that has not been heard yet has observed nothing, "
+                      + "however much weight it anchors with")
 
         XCTAssertEqual(d.assign(embedding: sessionVoice), "SPEAKER_00")
         XCTAssertEqual(observedCount(d), 1,

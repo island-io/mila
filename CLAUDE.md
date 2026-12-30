@@ -52,6 +52,9 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 - For verification/setup state that should survive app restarts, persist a `verified` flag alongside the verified parameter values (path). On launch, restore only if current values match the persisted ones.
 - Computed `status` properties must check `verificationStatus` before `lastVerifyResult` -- the persisted verified state should take precedence over nil in-memory verify results on launch.
 
+### Keys and tokens (`KeychainHelper`)
+- Go through `KeychainHelper`, never `SecItem` directly. A build with no Apple team ID (`make dmg`, `install-debug.sh`) keeps them through `/usr/bin/security` (`LocalBuildKeychain`), or macOS asks for the keychain password after every new build. The secret goes in on stdin only, never as an argument, and tests never start the real `security`.
+
 ### MDM-managed settings (`ManagedSettings`)
 - A configuration profile can force the `.milaconfig` keys (nested dictionaries) for the `io.island.whisper.IslandWhisper` domain (docs/mdm.md, #360). `ManagedSettings.loadFromSystem()` reads them once in `MilaApp.init()` — only **forced** values, via `CFPreferencesAppValueIsForced` — and the one snapshot is passed as `managed:` to each settings object that owns a `.milaconfig` field and to `MilaConfigImporter`. A forced flat key (the dotted path, or Mila's own storage key — `ManagedField.storageKey`) counts as managed too, because cfprefsd serves it to every reader anyway. Tests inject a `ManagedPreferencesSource` fake or build a `ManagedSettings` by hand — never read the real domain.
 - `ManagedField` is the single list of manageable fields; the parser, the importer's precedence and the tests all iterate it. Each managed property is a computed property over private `@Published` storage whose setter opens with `guard !isManaged(.field)`, so a locked write is refused before anything is stored, published or persisted, and the user's own stored value survives underneath. Never revert in `didSet` (it publishes the rejected value first). A managed `apiKey` never touches the Keychain.
@@ -82,6 +85,48 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 - Imports go through `RecordingStore.upsertImported`, never `add`: it replaces by id or inserts at the recording's own `createdAt`, and is the one entry point that guarantees a UUID appears at most once (every lookup is `firstIndex(where: id ==)`, so a duplicate would shadow). Audio is copied to `<dest>.partial` and renamed in the same main-actor turn as the store write so a crash can't leave a `.wav` for `recoverOrphanRecordings` to resurrect. **`recordings.json` is the commit point for the whole import.** The voice-profile plan is applied BEFORE the row (the row's labels come out of its `nameMapping`), so `confirm()` applies it inside `SpeakerProfileStore.staged { }` — memory only, `speaker-profiles.json` untouched — and `commit`s it after `.saved` / `.savedWithoutTranscript` or `discard`s it on `.notSaved`. A failed or crashed import must leave no fold, no new profile and no import token on disk, or the retry reads as "already imported" (#319, #329); a crash between the row and the profile commit loses only the merge, which a re-import redoes. Do not move the profile write back ahead of the row. Separately, a `speaker-profiles.json` that `load()` could not parse is moved aside to `speaker-profiles.damaged-<timestamp>.json` by the first `save()`, never written over; those copies count toward `hasStoredProfilesOnDisk` and `deleteAllProfiles` removes them.
 - Voice profiles travel only when the sender ticks the opt-in (`SharedSpeakersExportSelection.includeProfiles`, default off, never persisted). On import, `SpeakerProfileImportResolver` matches each shared voice against every local profile by cosine similarity; the suggestion only seeds `Row.target`, and **every row's menu must keep offering every local profile, "add as new" and "skip"** — only the hard blockers (voice recognition off / not ready, unknown model, wrong width, invalid profile) remove it. `VoiceProfile` carries an `embeddingModel` stamp (legacy rows resolve to `SpeakerEmbeddingModel.current`, valid only while a single model has ever shipped) and `importedShares` tokens that make re-importing a bundle a no-op; the tokens live on the profile so deleting it forgets them.
 
+### Menus
+
+- A view gets the microphones from `InputDeviceList.shared`, never from `AudioDeviceManager.inputDevices()`: Core Audio can take 30 seconds a question, and on the main thread that freezes the whole app.
+- A menu with Mila's own look uses `.milaMenu(style)`, never `.menuStyle(.button)` directly: before macOS 27 VoiceOver's press doesn't open such a menu. `MeetingPromptLanguageMenuTests` opens one that way on CI.
+- Every recording row in a list is a `RecordingRow`: ⋯ and then delete under the pointer, and the same as VoiceOver actions. The ⋯ opens `RecordingMenu`, a `PopoverMenu` drawn by Mila. Rows have no right-click menu, and with several rows checked only the bar below the list acts.
+- `MilaAppDelegate.applyChrome` runs on every window of the app, and the menu bar item is one of them. Whatever it sets must skip windows without a title bar (`isChromeExempt`).
+
+### Deleting
+
+- Recordings go to the trash through `ToastCenter.moveToTrash` and folders are deleted through `ToastCenter.deleteFolder`, so every delete in the window has an Undo.
+- The trash ends the recording's job (`RecordingStore.trashed` → `TranscriptionService.stopForTrash`): a first transcription waits and goes on after a restore, a re-process is undone.
+
+### The main window's width
+
+- The window goes down to 620 points without the sidebar and 840 with it (`MainWindowSize`). Look at a new page or card at both.
+- It is a `Window`, not a `WindowGroup`: a group opens another window for every file opened from Finder, with the same dialog in each. Closing it only hides it, so what shows a dialog there calls `restoreMainWindow()`.
+- macOS never shrinks a toolbar item: what doesn't fit goes behind ">>", Stop included. A toolbar item that is new or gets wider must be counted in `ToolbarRoom`, where names get shorter and buttons lose their text first.
+
+### Languages
+
+- `RecordingLanguage` is every language in whisper's own table, not two cases. A menu shows `RecordingLanguageSettings.choices` and ends with `MoreLanguagesButton`; never list `RecordingLanguage.all` outside `AddLanguageSheet`. Hebrew has its own model, everything else uses the general one, and the Hebrew model never stands in for a language other than English.
+- For layout ask `isPredominantlyRTL` / `RecordingLanguage.isRTL`. `isPredominantlyHebrew` is only for words Mila adds in Hebrew: Arabic is right to left too.
+
+### Re-process
+
+- One AI call writes the summary and returns the name and the folder (`RecordingOrganizer.summaryRules`, `Answer.take`). The rules are left out of `SummaryInputs`' comparison on purpose: a folder made or a name typed during the call must not cost a second summary. `Answer.take` has to remove every trace of them from the summary; a new shape a model comes up with is a new line in `NameWithSummaryTests`. The organizer's own call is only for when that gave no name.
+- `TranscriptionService.reprocess` is the one way to run a recording again from the UI: transcript, then summary, then name. The wish is kept as `PendingOrganizing.isRedo`, so it survives a relaunch and also runs while the AI doesn't work by itself; a run that is stopped or fails puts back what was still to do before it (`restoreRetranscriptionPriorState`). Asking for it ends what `RecordingOrganizer` is doing about the old transcript (`reprocessingStarted`), and a run that ends without a new one gives that its turn back (`rerunEndedWithoutTranscript`).
+- It never replaces a name the user typed: `Recording.isNamedByUser`, set by `RecordingStore.rename`. A name Mila gives must pass `byUser: false`. Replacing any other name shows a message with Undo, because rows from before the flag can't say who named them.
+
+### Quitting while recording
+
+- Quit doesn't save a running recording as Stop does: it closes the audio, and the next start recovers it. What only the running app knows (name, folder, language, source, app, meeting, notes for the summary, whether the AI may have it) is in `RecordingNote`, a small file beside the audio, written at the start and when one of these changes. A new thing the user can set for a running recording goes in there too, or a quit loses it.
+- The note is removed only once the row is in `recordings.json`. Recovery reads it as untrusted: a bad one gives a plain "Recovered recording".
+
+### Folders and the calendar event
+
+- `FolderSorter` sorts old recordings when the user asks, `RecordingOrganizer` files new ones. Whatever moves recordings for the AI must tell `FiledHistory` (`add` or `moved`), or each move reads as a correction by the user and is taught to the AI.
+- The sorter saves its job (`folder-sort.json`: what is left, where everything was) BEFORE it moves anything, and moves only rows still in the folder they had at the start. Undo needs both.
+- "All recordings" is everything and never opens. What is in no folder is under "No folder", the last row, there only while something is in it or it is open (a `List` whose selected row goes away loses its page). A place for a recording comes from `SidebarSelection.place(of:)`.
+- A sort looks twice: what fit in no folder gets folders picked just for it, once. New fields of its saved job are optional, or a sort that is going on is lost with the update.
+- `Recording.meetingInvite` is what the calendar says about the meeting. Anyone can send an invitation, so prompts get it only through `MeetingInvite.facts()`. It is not in `StoredRecording` or a `.milashare` (allowlisted in both tests): it names people who may not have been there.
+
 ### Speaker name suggestions (#348)
 
 - `SpeakerNameSuggester` proposes names for unnamed speakers — "Your name" (`SpeakerIdentitySettings`, Settings → Speakers) for the single voice on a `.microphone`/`.voiceMemo` recording, and names an LLM finds stated in the transcript. **It only ever writes `Recording.speakerNameSuggestions`, never `speakerNames`.** Accepting goes through `RecordingStore.acceptSpeakerNameSuggestion` → `setSpeakerName`, the normal rename path, so a voice profile learns a name only after the user accepts it. Do not add a path that applies a suggestion automatically: a wrong name folded into a profile auto-names that voice in every future recording.
@@ -92,9 +137,31 @@ These patches live in `SpeakerDiarizer.swift`'s inline diarize script. If upgrad
 
 ### Speaker names and voice profiles (#433)
 
+- A label is not a person: `SpeakerLabels.isGeneric` ("Speaker A", "דובר א׳", `SPEAKER_03`) is refused by `SpeakerDirectory` and `SpeakerProfileStore`, and old ones are removed when either loads. A new place that remembers names across recordings must ask it too.
+- While recording, `SPEAKER_NN` ids go by who talks first; a saved voice gets one when it is first heard. Show `LiveTranscriber.shownNames`. Never write a recognized name into `speakerNames`: Stop hands those over as typed by the user, and the voice would be learned twice.
 - Naming a speaker saves `speaker-profiles.json` first and `recordings.json` in the background after it (`RecordingStore.persistSpeakerChange`), so a crash can keep the voice and lose the name. Each contribution is therefore saved together with a note, `VoiceProfile.unsavedNames`, in the same atomic write; `SpeakerProfileStore.confirmNames` drops the note once the library is on disk (`RecordingStore.whenSaved`), and a note still there after a relaunch makes the next naming in that recording replace the contribution instead of adding to it. A new path that folds a named speaker's voice in must pass `for:` to `updateProfile`, and call `confirmNames` if it runs after the name was handed to the writer.
 - `confirmNames` skips notes left by an earlier session: the naming that replaces one may still be extracting the voice, and forgetting the note first counts it twice.
 - The hooks between the two stores are in `VoiceProfileNaming.connect`, not in `MilaApp.init`, so `SpeakerNamingCrashSafetyTests` runs the real wiring. It crashes at each step by copying the folder and opening new stores on the copy. The notes are never part of a `.milashare`.
+
+### Setup, and people who upgrade
+
+- `SetupGuide` shows once to new users and once to people who used Mila before (`isUpgrade`, with their own texts and the question about folders). A new question for people who upgrade goes in there, or in the one card on Home (`HomeSetupCard`) when it has to wait. Never in a window or alert of its own.
+- "Seen" is `setup.finished`. Don't read `setup.done`: test versions set it for people who never saw the setup. A test run shows nothing by itself and saves nothing.
+- Connecting an AI is for new recordings: whenever none was ready and now one is, `LLMSettings` sets `automaticSince`, and nothing older is sent by itself. Everything that sends without being asked checks `LLMSettings.isFromBefore(_:)`, not `createdAt`: a Voice Memo that comes in today can be years old (`Recording.arrivedAt`), and what the user asked for goes out whatever its age. Change "Another model" through `LLMSettings.endpoint`, not field by field, or an incomplete one that becomes ready skips that. A check whose page was left must end (`AIConnector.reset`).
+- Buttons in setup that start something (`Turn it on`, `Sort N recordings`) have no Return key and ignore the second click of a double click.
+
+### Calendar, Slack and Gmail through the user's AI program (`Mila/Assistant/`)
+
+- Mila holds no Google or Slack sign-in. `ToolConnections` stores only which server to use and who the user is there; the user's own `claude` does the calls.
+- **Every `LLMRunner.run` gets no tools unless the caller passes `access:`** (`ToolAccess.none` is the default). Names, summaries, folders and drawings read the transcript, which is untrusted, so never give them tools. Only a user's own quick action uses `.full`.
+- **A tool call goes through `ToolGate`.** It allows only the listed tools of the listed servers. For a send, Mila writes the whole input itself (recipient and text), the gate puts it in place of whatever the AI wrote, and lets one call through, ever. Recipients come from settings or the calendar event, never from the transcript or an answer. `permissions.ask ["mcp__*"]` keeps it closed when hooks are switched off; keep it in both the gate and the server list.
+- A line the user deletes takes the slides with it: `applyTranscriptEdit` drops the saved ones, and `VisualsController.linesRemoved` the ones on screen and an answer still on its way, which would otherwise be saved over them.
+- `AfterMeetingRunner` decides what happened from the gate's files, not from what the AI says. A call that started but was not confirmed becomes `maybe` and is never repeated unless the user asks. `sending` is saved with `persistNow` before anything leaves the Mac. Deleting the recording closes the gate and ends the program if no call has started; `RecordingStore.restored` (undo) sends it after all.
+- `Recording.afterMeeting` is written only by `RecordingStore.setAfterMeeting`; `update` keeps the live value, so a stale copy can't undo a send. Replacing a recording from a `.milashare` keeps what was done and drops what was waiting; a split leaves it all on the first part. It is not in `StoredRecording` or a `.milashare` (allowlisted in both tests).
+- A call Mila makes itself runs inside `llm.withModel(llm.modelChoice(for:liveAI:))`, never with `model(for:)` alone: an older program, a smaller plan or a company setup can refuse Mila's default model, or quietly use a dearer one. A model the user or their organization chose is a single name there, so it is never replaced.
+- Connecting an AI edits nothing that is in use until the new one answered (`AIConnector.connect`, `ModelEndpoint` as the draft). Changing `LLMSettings.tool` clears the program path, extra options and model, which belong to the old program.
+- A Claude older than `ToolGate.oldestClaude` can't do this. Mila's own copy (`ClaudeManagedInstall`) is updated without asking, inside `ClaudeProgram.servers()`; the user's own only when they press "Update Claude". Every run that uses servers needs `ToolGate.environment`, or a slow one is reported as "pending" with no tools and a long answer is replaced by an error. Read a tool's answer from the gate's receipt first: what Claude prints about it differs between versions.
+- "Something else" may use only tools the user ticked, and `CustomTools` never offers ones that write to people.
 
 ### Tests
 

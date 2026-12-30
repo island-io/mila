@@ -559,6 +559,7 @@ final class SpeakerProfileStore: ObservableObject {
         // addition below trap, and an unbounded component makes the fold's
         // `component * Float(count)` overflow to infinity.
         guard !trimmed.isEmpty,
+              !SpeakerLabels.isGeneric(trimmed),
               !embedding.isEmpty,
               embedding.allSatisfy({ $0.isFinite && abs($0) <= VoiceProfile.maxEmbeddingMagnitude }),
               sampleCount > 0,
@@ -1151,7 +1152,7 @@ final class SpeakerProfileStore: ObservableObject {
     /// Rename a profile.
     func renameProfile(from oldName: String, to newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != oldName else { return }
+        guard !trimmed.isEmpty, trimmed != oldName, !SpeakerLabels.isGeneric(trimmed) else { return }
         // Reject if the target name is already taken by another profile.
         guard !profiles.contains(where: { $0.name == trimmed }) else {
             profileLog.log("renameProfile: target name already exists: \(trimmed, privacy: .private)")
@@ -1641,7 +1642,14 @@ final class SpeakerProfileStore: ObservableObject {
             let decoded = try Self.decodeProfiles(from: Data(contentsOf: storeURL))
             var accepted: [VoiceProfile] = []
             accepted.reserveCapacity(decoded.count)
+            var hadLabels = false
             for profile in decoded {
+                // A voice saved as "Speaker A" would come back as Speaker A in
+                // every recording. The one case where the file is cleaned too.
+                if SpeakerLabels.isGeneric(profile.name) {
+                    hadLabels = true
+                    continue
+                }
                 if let reason = profile.unusableReason {
                     profileLog.log("load: dropped \(profile.name, privacy: .private) — \(reason, privacy: .public)")
                     continue
@@ -1652,6 +1660,7 @@ final class SpeakerProfileStore: ObservableObject {
             hasUnsavedChanges = false
             unsavedDeletions.removeAll()
             loadedFromDamagedFile = false
+            if hadLabels { save() }
             profileLog.log("loaded \(accepted.count) of \(decoded.count) voice profiles")
         } catch {
             // Left on disk for the user to repair; `save()` moves it aside

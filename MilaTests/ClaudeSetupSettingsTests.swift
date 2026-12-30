@@ -78,6 +78,43 @@ final class ClaudeSetupSettingsTests: XCTestCase {
                             systemCLILookup: { systemCLI })
     }
 
+    // MARK: - Update
+
+    private struct NoInternet: ClaudeBinaryDownloading {
+        func data(from url: URL) async throws -> Data { throw URLError(.notConnectedToInternet) }
+        func downloadFile(from url: URL, to destination: URL, progress: @escaping (Double) -> Void) async throws {}
+    }
+
+    func test_an_update_that_fails_says_so_and_keeps_the_old_copy() async throws {
+        try installFakeBinary()
+        let settings = ClaudeSetupSettings(defaults: defaults, tokenStore: InMemoryTokenStore(),
+                                           installer: ClaudeBinaryInstaller(downloader: NoInternet(), appSupportRoot: root),
+                                           appSupportRoot: root, systemCLILookup: { nil })
+        do {
+            try await settings.update { _ in }
+            XCTFail("there was no internet")
+        } catch { XCTAssertFalse((error as? LocalizedError)?.errorDescription?.isEmpty ?? true) }
+        XCTAssertTrue(settings.isInstalled)
+    }
+
+    func test_an_update_never_interrupts_a_sign_in() async throws {
+        try installFakeBinary()
+        let binary = ClaudeManagedInstall.binaryURL(appSupportRoot: root)
+        try Data("#!/bin/sh\nexec sleep 20\n".utf8).write(to: binary)
+        let settings = ClaudeSetupSettings(defaults: defaults, tokenStore: InMemoryTokenStore(),
+                                           installer: ClaudeBinaryInstaller(downloader: NoInternet(), appSupportRoot: root),
+                                           appSupportRoot: root, systemCLILookup: { nil })
+        settings.startSignIn()
+        defer { settings.cancelSignIn() }
+        let before = settings.state
+        do {
+            try await settings.update { _ in }
+            XCTFail("the user is signing in")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("signing in"), error.localizedDescription) }
+        XCTAssertNotNil(settings.session)
+        XCTAssertEqual(settings.state, before)
+    }
+
     // MARK: - Status
 
     func test_status_is_not_set_up_with_no_binary() {
@@ -177,6 +214,19 @@ final class ClaudeSetupSettingsTests: XCTestCase {
 
         XCTAssertTrue(settings.verified)
         XCTAssertEqual(settings.status, .signedIn(verified: true))
+    }
+
+    /// Settings checks Claude again after each one, also when an expired
+    /// sign-in is replaced and `hasToken` was true all along.
+    func test_signing_in_again_counts_as_a_new_sign_in() throws {
+        try installFakeBinary()
+        let settings = makeSettings(tokenStore: InMemoryTokenStore(token: "expired"))
+        XCTAssertTrue(settings.hasToken)
+        let before = settings.signIns
+        settings.startSignIn()
+        settings.session?.onToken?("fresh")
+        settings.cancelSignIn()
+        XCTAssertEqual(settings.signIns, before + 1)
     }
 
     func test_a_failing_test_clears_the_verification() async throws {

@@ -170,7 +170,7 @@ final class VoiceMemosImporter: ObservableObject {
             stop()
             return
         case .accessDenied(let reason):
-            log.error("VoiceMemos sync is enabled but macOS denied access to \(self.library.databaseDisplayPath, privacy: .public) (\(reason, privacy: .public)). Grant access to the Voice Memos folder from Settings → Voice Memos.")
+            log.error("VoiceMemos sync is enabled but macOS denied access to \(self.library.databaseDisplayPath, privacy: .public) (\(reason, privacy: .public)). Grant access to the Voice Memos folder from Settings → Recording.")
             lastError = VoiceMemosLibrary.LibraryError.accessDenied(reason).localizedDescription
             stop()
             return

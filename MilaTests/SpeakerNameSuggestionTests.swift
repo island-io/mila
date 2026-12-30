@@ -624,45 +624,6 @@ final class SpeakerNameSuggestionTests: XCTestCase {
         XCTAssertEqual(reloaded.resolvedName, "Uri Cohen")
     }
 
-    // MARK: - Settings gate
-
-    func test_transcript_suggestions_default_follows_auto_summary_live() {
-        XCTAssertTrue(llm.speakerNameSuggestionsEnabled, "fresh install: auto-summary is on, so this is on")
-        llm.summaryEnabled = false
-        XCTAssertFalse(llm.speakerNameSuggestionsEnabled,
-                       "follows auto-summary within the session, not a copy taken at launch")
-        XCTAssertNil(llmDefaults.object(forKey: "llm.speakerNames.enabled"),
-                     "following the default writes nothing")
-        let relaunched = LLMSettings(defaults: llmDefaults, apiKeyKeychainKey: "SpeakerNameSuggestionTests.\(UUID())")
-        XCTAssertFalse(relaunched.speakerNameSuggestionsEnabled, "and agrees after a relaunch")
-
-        relaunched.speakerNameSuggestionsEnabled = true
-        relaunched.summaryEnabled = false
-        XCTAssertTrue(relaunched.speakerNameSuggestionsEnabled, "an explicit choice wins")
-        let explicit = LLMSettings(defaults: llmDefaults, apiKeyKeychainKey: "SpeakerNameSuggestionTests.\(UUID())")
-        XCTAssertTrue(explicit.speakerNameSuggestionsEnabled, "and is persisted")
-        XCTAssertEqual(llmDefaults.object(forKey: "llm.speakerNames.enabled") as? Bool, true)
-    }
-
-    func test_background_model_choice_is_shared_and_tool_conditional() {
-        XCTAssertEqual(LLMSettings.backgroundModelName(tool: .openaiCompatible,
-                                                       openAIModelName: "gpt-4o-mini",
-                                                       liveAIModel: "claude-sonnet"), "gpt-4o-mini")
-        XCTAssertEqual(LLMSettings.backgroundModelName(tool: .claude,
-                                                       openAIModelName: "gpt-4o-mini",
-                                                       liveAIModel: "claude-sonnet"), "claude-sonnet")
-    }
-
-    func test_ready_requires_a_configured_provider() {
-        llm.speakerNameSuggestionsEnabled = true
-        llm.tool = .none
-        XCTAssertFalse(llm.isSpeakerNameSuggestionReady)
-        llm.tool = .claude
-        XCTAssertTrue(llm.isSpeakerNameSuggestionReady)
-        llm.speakerNameSuggestionsEnabled = false
-        XCTAssertFalse(llm.isSpeakerNameSuggestionReady)
-    }
-
     // MARK: - Suggester end to end (stub runner)
 
     private final class CallLog {
@@ -716,7 +677,7 @@ final class SpeakerNameSuggestionTests: XCTestCase {
         XCTAssertEqual(log.calls.count, 1)
     }
 
-    func test_suggester_sends_nothing_when_switched_off_or_unconfigured() async {
+    func test_suggester_sends_nothing_when_the_ai_is_off_or_may_not_run_by_itself() async {
         let rec = meeting()
         store.add(rec)
         let log = CallLog()
@@ -726,7 +687,7 @@ final class SpeakerNameSuggestionTests: XCTestCase {
         suggester.suggest(recordingID: rec.id)
         await suggester.awaitIdle()
         llm.tool = .claude
-        llm.speakerNameSuggestionsEnabled = false
+        llm.noteFailure(OpenAIRequestError.server(status: 429, message: "slow down"))
         suggester.suggest(recordingID: rec.id)
         await suggester.awaitIdle()
 

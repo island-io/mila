@@ -87,25 +87,25 @@ final class RecordingSummarizerTests: XCTestCase {
         XCTAssertTrue(summarizer.shouldSummarize(rec))
     }
 
-    /// The auto-summary master switch. When the user turns off
-    /// "Automatically summarize recordings" the post-recording summary
-    /// must NOT fire, even with the LLM configured and a transcript ready.
-    func test_should_summarize_false_when_auto_summary_disabled() {
-        llm.tool = .claude
-        llm.summaryEnabled = false
+    /// AI is connected, but the user still has to say whether it may work by
+    /// itself: they had summaries off before the switches went away.
+    func test_should_summarize_false_until_the_user_answered_the_notice() {
+        llm = llmWithNotice()
         let rec = Recording(title: "T", source: .microphone, audioFileName: "t.wav",
                             fullText: "the transcript")
-        XCTAssertFalse(summarizer.shouldSummarize(rec),
-                       "Disabling auto-summary must gate shouldSummarize")
+        summarizer = RecordingSummarizer(store: store, llmSettings: llm, liveAISettings: liveAI)
+        XCTAssertFalse(summarizer.shouldSummarize(rec))
+        llm.turnOnAutomaticAI()
+        XCTAssertTrue(summarizer.shouldSummarize(rec))
     }
 
-    /// Default-on: existing users (and fresh installs) keep getting
-    /// summaries unless they explicitly opt out. A bare `defaults.bool`
-    /// would default to false and silently disable the feature for
-    /// everyone, so the property must default to true.
-    func test_summary_enabled_defaults_true() {
-        XCTAssertTrue(llm.summaryEnabled,
-                      "Auto-summary must default to on to preserve existing behaviour")
+    private func llmWithNotice() -> LLMSettings {
+        llmDefaults.set("claude", forKey: "llm.tool")
+        llmDefaults.set(false, forKey: "llm.summary.enabled")
+        let settings = LLMSettings(defaults: llmDefaults)
+        XCTAssertTrue(settings.isConfigured)
+        XCTAssertFalse(settings.runsByItself)
+        return settings
     }
 
     func test_should_summarize_treats_whitespace_summary_as_empty() {
@@ -673,12 +673,10 @@ final class RecordingSummarizerTests: XCTestCase {
                        "Late-arriving CLI output must not overwrite a summary that already exists")
     }
 
-    /// End-to-end: with auto-summary disabled, a freshly transcribed
-    /// recording must be left untouched — the runner is never invoked and no
-    /// summary lands.
-    func test_summarize_skips_when_auto_summary_disabled() async throws {
-        llm.tool = .claude
-        llm.summaryEnabled = false
+    /// End to end: while the AI may not work by itself, a new recording is
+    /// left alone and nothing is sent.
+    func test_summarize_skips_while_the_ai_may_not_run_by_itself() async throws {
+        llm = llmWithNotice()
         var called = false
         useStubRunner { _, _, _, _, _, _, _, _, _, _, _ in
             called = true
@@ -696,23 +694,21 @@ final class RecordingSummarizerTests: XCTestCase {
         store.add(rec)
 
         summarizer.summarizeIfNeeded(rec)
-        // The auto-summary gate is synchronous: a disabled toggle means
+        // The gate is synchronous:
         // `runSummary` is never reached, so no CLI task is ever spawned.
         XCTAssertFalse(summarizer.isSummarizing(rec.id),
-                       "Disabled auto-summary must not spawn a CLI task")
+                       "nothing may be sent")
         await summarizer.awaitInFlight(rec.id)
-        XCTAssertFalse(called, "the runner must not be invoked while auto-summary is disabled")
+        XCTAssertFalse(called, "the runner must not be invoked")
         let updated = try XCTUnwrap(store.recordings.first { $0.id == rec.id })
         XCTAssertNil(updated.summary,
-                     "No summary should be written while auto-summary is disabled")
+                     "no summary should be written")
     }
 
-    /// The explicit "Regenerate summary" affordance is a deliberate user
-    /// action and must work even when AUTOMATIC summaries are turned off —
-    /// the toggle governs the post-recording auto path, not on-demand use.
-    func test_regenerate_works_even_when_auto_summary_disabled() async throws {
-        llm.tool = .claude
-        llm.summaryEnabled = false
+    /// "Regenerate summary" is a click, so it works even while the AI may not
+    /// work by itself.
+    func test_regenerate_works_while_the_ai_may_not_run_by_itself() async throws {
+        llm = llmWithNotice()
         useStubRunner { _, _, _, _, _, _, _, _, _, _, _ in "ON DEMAND" }
 
         let audioURL = store.freshAudioURL(suggestedName: "Manual")
@@ -724,10 +720,8 @@ final class RecordingSummarizerTests: XCTestCase {
             fullText: "transcript text"
         )
         // Mirrors the real UI path: the "Regenerate summary" action is only
-        // reachable on a recording that already has a summary (e.g. made
-        // before the user disabled auto-summary). Regenerate must still
-        // refresh it on demand despite the master switch being off.
-        rec.summary = "stale summary from before auto-summary was disabled"
+        // reachable on a recording that already has a summary.
+        rec.summary = "stale summary"
         store.add(rec)
 
         summarizer.regenerate(rec)
@@ -869,13 +863,107 @@ final class RecordingSummarizerTests: XCTestCase {
                        "isSummarizing should clear after CLI returns")
     }
 
+    // MARK: - Ticked action items
+
+    func test_ticked_items_are_saved_and_stay_ticked_when_the_summary_is_written_again() async throws {
+        llm.tool = .claude
+        func item(_ id: String, _ text: String) -> ActionItem {
+            ActionItem(id: id, text: text, speaker: nil, timestampSeconds: 0, source: .llmInferred, addedAt: Date())
+        }
+        var recording = try addRecording(named: "Ticks", text: "a transcript")
+        recording.actionItems = [item("a", "Send the deck"), item("b", "Book a room")]
+        store.update(recording)
+        store.setActionItem("a", done: true, recordingID: recording.id)
+        store.setActionItem("gone", done: true, recordingID: recording.id)
+        let relaunched = RecordingStore(rootDirectory: tempRoot)
+        XCTAssertEqual(relaunched.recordings.first?.actionItems?.map(\.isDone), [true, nil])
+
+        // Other ids, another order, and one item that is new.
+        useStubRunner { _, _, _, _, _, _, _, _, _, _, _ in
+            #"{"summary": "New.", "items": [{"id": "1", "text": "Call Dana"}, {"id": "2", "text": "send the  deck"}, {"id": "a", "text": "Book a room"}]}"#
+        }
+        summarizer.regenerate(recording)
+        await summarizer.awaitInFlight(recording.id)
+        let items = try XCTUnwrap(store.recordings.first?.actionItems)
+        XCTAssertEqual(items.map(\.text), ["Call Dana", "send the  deck", "Book a room"])
+        XCTAssertEqual(items.map(\.isDone), [nil, true, nil])
+
+        store.setActionItem("2", done: false, recordingID: recording.id)
+        XCTAssertEqual(store.recordings.first?.actionItems?.map(\.isDone), [nil, nil, nil])
+    }
+
+    // MARK: - Waiting for the speakers
+
+    /// Right after Stop a recording can be complete while the pass that
+    /// decides its speakers still runs. The scan must leave it to that pass,
+    /// or the summary is written, and kept, with the wrong speakers.
+    func test_backfill_leaves_a_recording_whose_speakers_are_not_final() async throws {
+        llm.tool = .claude
+        var sent: [String] = []
+        useStubRunner { _, _, transcript, _, _, _, _, _, _, _, _ in
+            sent.append(transcript)
+            return "A summary."
+        }
+        let waiting = try addRecording(named: "Waiting", text: "waiting", status: .completed)
+        let ready = try addRecording(named: "Ready", text: "ready", status: .completed)
+        summarizer.isAwaitingSpeakers = { $0 == waiting.id }
+        summarizer.backfillIfNeeded()
+        for recording in [waiting, ready] { await summarizer.awaitInFlight(recording.id) }
+        XCTAssertEqual(sent, ["ready"])
+
+        // The pass is done and asks for the summary itself.
+        summarizer.isAwaitingSpeakers = { _ in false }
+        summarizer.summarizeIfNeeded(waiting)
+        await summarizer.awaitInFlight(waiting.id)
+        XCTAssertEqual(sent, ["ready", "waiting"])
+    }
+
+    func test_a_failure_is_told_until_the_next_attempt() async throws {
+        llm.tool = .claude
+        let recording = try addRecording(named: "Failing", text: "a transcript")
+        useStubRunner { _, _, _, _, _, _, _, _, _, _, _ in throw LLMRunnerError.timedOut(seconds: 300) }
+        summarizer.summarizeIfNeeded(recording)
+        await summarizer.awaitInFlight(recording.id)
+        XCTAssertEqual(summarizer.failures[recording.id], "Claude didn't answer in time. Try again.")
+        XCTAssertFalse(llm.isPaused)
+
+        summarizer.regenerate(recording)
+        XCTAssertNil(summarizer.failures[recording.id])
+        await summarizer.awaitInFlight(recording.id)
+        store.permanentlyDelete(recording)
+        XCTAssertTrue(summarizer.failures.isEmpty)
+    }
+
+    func test_a_usage_limit_pauses_and_the_rest_follows_when_it_is_over() async throws {
+        llm.tool = .claude
+        var isOver = false
+        useStubRunner { _, _, _, _, _, _, _, _, _, _, _ in
+            guard isOver else { throw LLMRunnerError.nonZeroExit(code: 1, stderr: "Claude usage limit reached") }
+            return "A summary."
+        }
+        let first = try addRecording(named: "First", text: "a transcript", status: .completed)
+        summarizer.summarizeIfNeeded(first)
+        await summarizer.awaitInFlight(first.id)
+        XCTAssertTrue(llm.isPaused)
+        // Let the summarizer see the pause, as it would in the half hour.
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        let second = try addRecording(named: "Second", text: "another transcript", status: .completed)
+        summarizer.summarizeIfNeeded(second)
+        XCTAssertFalse(summarizer.isSummarizing(second.id))
+
+        isOver = true
+        llm.noteSuccess()
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        for recording in [first, second] { await summarizer.awaitInFlight(recording.id) }
+        XCTAssertEqual(store.recordings.map(\.summary), ["A summary.", "A summary."])
+    }
+
     // MARK: - OpenAI-compatible model threading (issue celarent7/mila#4)
 
     /// The OpenAI-compatible summarizer must send `openAIModelName` (the
     /// user's configured endpoint model), NOT `liveAISettings.model` (a Live
     /// AI CLI override such as "claude-sonnet-4-6"). The latter 404's at the
-    /// endpoint as model-not-found. Mirrors `LiveAISession.kick`'s
-    /// tool-conditional selection.
+    /// endpoint as model-not-found.
     func test_summarize_threadsOpenAIModelName_forOpenAICompatible() async throws {
         llm.tool = .openaiCompatible
         llm.openAIBaseURL = "https://api.openai.com/v1"
@@ -1614,6 +1702,25 @@ final class RecordingSummarizerTests: XCTestCase {
                       "a literal global value applies regardless of the transcript's language")
     }
 
+    func test_a_recording_in_an_added_language_is_summarized_and_named_in_it() throws {
+        func name(_ code: String, _ text: String, summary: String? = nil,
+                  global: LiveAISettings.OutputLanguage = .auto) -> String {
+            var recording = Recording(title: "r", source: .microphone, audioFileName: "a.wav", language: code, fullText: text)
+            recording.summaryLanguage = summary
+            return RecordingSummarizer.promptLanguageName(for: recording, global: global)
+        }
+        XCTAssertEqual(name("fr", "bonjour à tous"), "French")
+        XCTAssertEqual(name("ar", "مرحبا بالجميع"), "Arabic")
+        XCTAssertEqual(name("yi", "גוט מאָרגן"), "Yiddish")
+        XCTAssertEqual(name("fr", "bonjour", global: .english), "English")
+        XCTAssertEqual(name("fr", "bonjour", summary: "he", global: .english), "Hebrew")
+        XCTAssertEqual(name("he", "hello", summary: "ru"), "Russian")
+        // Between Hebrew and English, and for the retired "auto", the text decides.
+        XCTAssertEqual(name("en", "שלום לכולם"), "Hebrew")
+        XCTAssertEqual(name("he", "hello everyone"), "English")
+        XCTAssertEqual(name("auto", "שלום לכולם"), "Hebrew")
+    }
+
     /// recordings.json is user-editable on disk. A code the app does not know
     /// must fall back to the global setting — NOT to Hebrew, which is what
     /// `RecordingLanguage.fromCode` would have done
@@ -1628,7 +1735,7 @@ final class RecordingSummarizerTests: XCTestCase {
         }
 
         var rec = try addRecording(named: "Unknown", text: "we discussed the roadmap")
-        rec.summaryLanguage = "fr"
+        rec.summaryLanguage = "xx"
         store.update(rec)
         XCTAssertNil(rec.summaryLanguageOverride, "an unknown code is not an override")
 
@@ -2123,7 +2230,7 @@ final class RecordingSummarizerTests: XCTestCase {
         }
 
         let rec = try addRecording(named: "Junk", text: "a transcript")
-        _ = store.setSummaryLanguage("fr", recordingID: rec.id)
+        _ = store.setSummaryLanguage("xx", recordingID: rec.id)
         summarizer.summarizeIfNeeded(try XCTUnwrap(store.recordings.first { $0.id == rec.id }))
         summarizer.setSummaryLanguage(nil, for: rec.id)
         XCTAssertNil(store.recordings.first { $0.id == rec.id }?.summaryLanguage)
@@ -2322,8 +2429,8 @@ final class RecordingSummarizerTests: XCTestCase {
         XCTAssertEqual(calls, 0, "a deleted recording must not cost an LLM call")
     }
 
-    /// A request that is SKIPPED (no call: auto-summary off, LLM not
-    /// configured, empty transcript) for a recording that was already
+    /// A request that is SKIPPED (no call: the AI is not connected or
+    /// the transcript is empty) for a recording that was already
     /// permanently deleted signals nothing. The skip paths used to signal
     /// with the caller's stale copy, so the completion hook ran for a row
     /// that no longer exists. A row still in the store keeps its signal.
@@ -2341,8 +2448,8 @@ final class RecordingSummarizerTests: XCTestCase {
         let kept = try addRecording(named: "Kept", text: "a transcript")
         store.permanentlyDelete(gone)
 
-        // summarizeIfNeeded's skip: auto-summary off.
-        llm.summaryEnabled = false
+        // summarizeIfNeeded's skip: AI off.
+        llm.tool = .none
         summarizer.summarizeIfNeeded(gone)
         summarizer.summarizeIfNeeded(kept)
         XCTAssertEqual(finished, [kept.id],
@@ -2350,8 +2457,6 @@ final class RecordingSummarizerTests: XCTestCase {
 
         // regenerate's skips: LLM not configured, then an empty transcript.
         finished = []
-        llm.summaryEnabled = true
-        llm.tool = .none
         summarizer.regenerate(gone)
         summarizer.regenerate(kept)
         XCTAssertEqual(finished, [kept.id],
@@ -2448,6 +2553,74 @@ final class RecordingSummarizerTests: XCTestCase {
         XCTAssertTrue(TranscriptionService.isRetranscription(hadSummaryBeforeRun: false, persisted: row))
     }
 
+    /// The choice is stored before anything is written. When that failed, or
+    /// Mila was closed, picking the language again has to write it.
+    func test_picking_a_language_again_writes_a_summary_that_was_never_written() async throws {
+        llm.tool = .claude
+        var calls = 0
+        useStubRunner { _, _, _, _, _, _, _, _, _, _, _ in
+            calls += 1
+            return "הצוות החליט להשיק את התוכנית החדשה בשבוע הבא, ודנה תכין את המצגת."
+        }
+        let rec = try addRecording(named: "Again", text: "we discussed the roadmap")
+        var summarized = rec
+        summarized.summary = "The team agreed to ship the new plan next week, and Dana will prepare the slides."
+        summarized.summaryLanguage = "he"
+        store.update(summarized)
+
+        summarizer.setSummaryLanguage(.hebrew, for: rec.id)
+        await summarizer.awaitInFlight(rec.id)
+        XCTAssertEqual(calls, 1)
+        // Now it is in Hebrew, and picking it does nothing.
+        summarizer.setSummaryLanguage(.hebrew, for: rec.id)
+        XCTAssertFalse(summarizer.isSummarizing(rec.id))
+        XCTAssertEqual(calls, 1)
+    }
+
+    /// The other way round: the summary is still in the old language, which is
+    /// ticked. Picking that takes the choice back and keeps the summary.
+    func test_picking_the_language_the_summary_is_in_only_takes_the_choice_back() async throws {
+        llm.tool = .claude
+        var calls = 0
+        useStubRunner { _, _, _, _, _, _, _, _, _, _, _ in
+            calls += 1
+            return "Another summary"
+        }
+        let english = "The team agreed to ship the new plan next week, and Dana will prepare the slides."
+        for (global, pick) in [(LiveAISettings.OutputLanguage.english, nil), (.hebrew, RecordingLanguage.english)] {
+            liveAI.outputLanguage = global
+            let rec = try addRecording(named: "Back \(global)", text: "we discussed the roadmap")
+            var summarized = rec
+            summarized.summary = english
+            summarized.summaryLanguage = "fr"
+            store.update(summarized)
+
+            summarizer.setSummaryLanguage(pick, for: rec.id)
+            await summarizer.awaitInFlight(rec.id)
+            let live = store.recordings.first { $0.id == rec.id }
+            XCTAssertEqual(calls, 0)
+            XCTAssertEqual(live?.summary, english)
+            XCTAssertEqual(live?.summaryLanguage, pick?.rawValue)
+        }
+    }
+
+    /// "Couldn't write the summary. Try again" stayed above a good summary.
+    func test_taking_the_choice_back_ends_the_message_about_the_failed_try() async throws {
+        llm.tool = .claude
+        liveAI.outputLanguage = .english
+        useStubRunner { _, _, _, _, _, _, _, _, _, _, _ in throw LLMRunnerError.emptyOutput }
+        let rec = try addRecording(named: "Back", text: "we discussed the roadmap")
+        var summarized = rec
+        summarized.summary = "The team agreed to ship the new plan next week, and Dana will prepare the slides."
+        store.update(summarized)
+
+        summarizer.setSummaryLanguage(RecordingLanguage(rawValue: "fr"), for: rec.id)
+        await summarizer.awaitInFlight(rec.id)
+        XCTAssertNotNil(summarizer.failures[rec.id])
+        summarizer.setSummaryLanguage(nil, for: rec.id)
+        XCTAssertNil(summarizer.failures[rec.id])
+    }
+
     /// Re-picking the entry that is already ✓'d — Default while no override
     /// is set, or the language already in force — must neither write the row
     /// nor start an LLM call. The menu's job is to CHANGE the language;
@@ -2496,7 +2669,7 @@ final class RecordingSummarizerTests: XCTestCase {
         // so picking Default cleans the stored value WITHOUT an LLM call —
         // the language in force did not change — while a concrete language
         // is a real change.
-        store.setSummaryLanguage("fr", recordingID: rec.id)
+        store.setSummaryLanguage("xx", recordingID: rec.id)
         summarizer.setSummaryLanguage(nil, for: rec.id)
         XCTAssertFalse(summarizer.isSummarizing(rec.id))
         XCTAssertEqual(callCount, 2, "Default on an unknown code is still the ✓'d entry")
@@ -2516,12 +2689,13 @@ final class RecordingSummarizerTests: XCTestCase {
     /// Add a completed-looking recording with `text` as its transcript (the
     /// summarizer never reads the audio, but `RecordingStore.add` wants the
     /// file to exist).
-    private func addRecording(named name: String, text: String) throws -> Recording {
+    private func addRecording(named name: String, text: String,
+                              status: TranscriptionStatus = .pending) throws -> Recording {
         let audioURL = store.freshAudioURL(suggestedName: name)
         try Data("x".utf8).write(to: audioURL)
         let rec = Recording(title: name, source: .microphone,
                             audioFileName: audioURL.lastPathComponent,
-                            fullText: text)
+                            status: status, fullText: text)
         store.add(rec)
         return rec
     }
@@ -2584,6 +2758,72 @@ final class RecordingSummarizerTests: XCTestCase {
     /// Rebuild `summarizer` with a deterministic `runLLM` stub so the
     /// end-to-end tests don't depend on a real subprocess. Call after
     /// configuring `llm` / `liveAI` for the test.
+    // MARK: - The calendar
+
+    private func invite(_ title: String) -> MeetingInvite {
+        MeetingInvite(CalendarEvent(id: "1", title: title, start: Date(), end: Date()))
+    }
+
+    private func addMeeting(_ invite: MeetingInvite? = nil, isNew: Bool = true) -> Recording {
+        let recording = Recording(
+            title: "Recording", duration: 60, source: .meeting, audioFileName: "\(UUID()).wav", status: .completed,
+            fullText: "hello there", pendingOrganizing: isNew ? PendingOrganizing(
+                defaultTitle: "Recording", wantsName: true, wantsFolder: true) : nil, meetingInvite: invite)
+        store.add(recording)
+        return recording
+    }
+
+    private func summarize(_ recording: Recording) async {
+        summarizer.summarizeIfNeeded(recording)
+        await until { store.recordings.first { $0.id == recording.id }?.summary != nil }
+    }
+
+    func test_the_summary_gets_what_the_calendar_says() async throws {
+        llm.tool = .claude
+        var prompts: [String] = []
+        useStubRunner { _, prompt, _, _, _, _, _, _, _, _, _ in prompts.append(prompt); return "S" }
+        await summarize(addMeeting(invite("Weekly sync")))
+        await summarize(addMeeting())
+        XCTAssertEqual(prompts.count, 2)
+        XCTAssertTrue(prompts[0].contains("Title: Weekly sync"))
+        XCTAssertFalse(prompts[1].contains("calendar_event"))
+    }
+
+    func test_an_event_that_became_known_after_stop_is_noted() async {
+        llm.tool = .claude
+        useStubRunner { _, prompt, _, _, _, _, _, _, _, _, _ in prompt.contains("Title: Weekly sync") ? "with" : "without" }
+        summarizer.cachedInvite = { [unowned self] _ in invite("Weekly sync") }
+        let new = addMeeting()
+        await summarize(new)
+        XCTAssertEqual(store.recordings.first { $0.id == new.id }?.summary, "with")
+        XCTAssertNotNil(store.recordings.first { $0.id == new.id }?.meetingInvite)
+        // Processed again, from before Mila read the calendar.
+        let again = addMeeting()
+        store.setPendingOrganizing(for: again.id) { $0?.isRedo = true }
+        await summarize(again)
+        XCTAssertEqual(store.recordings.first { $0.id == again.id }?.summary, "with")
+        // Nothing is owed to one that was finished earlier.
+        let old = addMeeting(isNew: false)
+        await summarize(old)
+        XCTAssertEqual(store.recordings.first { $0.id == old.id }?.summary, "without")
+    }
+
+    /// The organizer looks at the calendar at about the same time.
+    func test_an_event_that_turns_up_during_the_call_starts_no_second_one() async {
+        llm.tool = .claude
+        let recording = addMeeting()
+        var runs = 0
+        useStubRunner { [unowned self] _, _, _, _, _, _, _, _, _, _, _ in
+            runs += 1
+            store.setMeetingInvite(invite("Weekly sync"), recordingID: recording.id)
+            return "S"
+        }
+        await summarize(recording)
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(runs, 1)
+        XCTAssertEqual(store.recordings.first?.summary, "S")
+    }
+
     private func useStubRunner(_ run: @escaping RecordingSummarizer.RunLLM) {
         summarizer = RecordingSummarizer(store: store,
                                          llmSettings: llm,

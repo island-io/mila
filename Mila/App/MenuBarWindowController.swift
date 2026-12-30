@@ -96,7 +96,7 @@ final class MenuBarWindowController: NSObject {
     }
 
     /// Register the first (main) window only. A later window — Settings, a
-    /// panel, or a secondary WindowGroup window — is left alone.
+    /// panel — is left alone.
     func attach(window: NSWindow) {
         guard !isTerminating else { return }
         if let existing = mainWindow {

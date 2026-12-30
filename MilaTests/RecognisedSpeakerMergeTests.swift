@@ -332,13 +332,10 @@ final class RecognisedSpeakerMergeTests: XCTestCase {
         diarizer.reset()
         diarizer.seedPool(with: profiles.seedEntries())
 
-        let entry = diarizer.currentProfiles().first { $0.id == "SPEAKER_00" }
-        XCTAssertEqual(entry?.observedCount, 0)
-        XCTAssertEqual(entry?.observedCentroid, [])
+        XCTAssertEqual(diarizer.savedVoices, ["Alice"])
+        XCTAssertTrue(diarizer.currentProfiles().isEmpty, "nobody was heard, so there is nothing to save")
 
-        profiles.updateProfile(name: "Alice",
-                               embedding: entry?.observedCentroid ?? [],
-                               sampleCount: entry?.observedCount ?? 0)
+        profiles.updateProfile(name: "Alice", embedding: [], sampleCount: 0)
         XCTAssertEqual(alice(profiles)?.sampleCount, 40, "untouched")
         XCTAssertEqual(alice(profiles)?.embedding, [1, 0, 0, 0], "untouched")
     }

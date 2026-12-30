@@ -312,7 +312,7 @@ final class MenuBarUITests: XCTestCase {
             "-home.record.microphone", microphone ? "YES" : "NO",
             "-home.record.withSystemAudio", appAudio ? "YES" : "NO",
             // Keep Home (with its Pause control) visible during the fake
-            // recording instead of the live split pane.
+            // recording instead of the live page.
             "-liveAI.transcribeWhileRecording", "YES",
             "-liveAI.backgroundMode", "YES",
             "-liveAI.enabled", "NO",
@@ -321,9 +321,6 @@ final class MenuBarUITests: XCTestCase {
             "-diarization.enabled", "NO",
             "-speakers.voiceRecognition.enabled", "NO",
             "-llm.tool", "none",
-            "-llm.name.enabled", "NO",
-            "-llm.summary.enabled", "NO",
-            "-llm.action.enabled", "NO",
             "-transcription.backend", "local",
         ]
         if fakeRecording {

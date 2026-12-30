@@ -69,20 +69,23 @@ public struct StoredRecording: Codable, Identifiable, Sendable {
         /// the in-recording position. Mirrored for completeness; the tool
         /// surface exposes the offset, which is what a client can act on.
         public var addedAt: Date?
+        /// Ticked off by the user on the recording's page.
+        public var isDone: Bool?
 
         public init(id: String = "", text: String, speaker: String? = nil,
                     timestampSeconds: Double? = nil, source: String = "",
-                    addedAt: Date? = nil) {
+                    addedAt: Date? = nil, isDone: Bool? = nil) {
             self.id = id
             self.text = text
             self.speaker = speaker
             self.timestampSeconds = timestampSeconds
             self.source = source
             self.addedAt = addedAt
+            self.isDone = isDone
         }
 
         private enum CodingKeys: String, CodingKey {
-            case id, text, speaker, timestampSeconds, source, addedAt
+            case id, text, speaker, timestampSeconds, source, addedAt, isDone
         }
 
         public init(from decoder: Decoder) throws {
@@ -93,6 +96,7 @@ public struct StoredRecording: Codable, Identifiable, Sendable {
             timestampSeconds = try c.decodeIfPresent(Double.self, forKey: .timestampSeconds)
             source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
             addedAt = try c.decodeIfPresent(Date.self, forKey: .addedAt)
+            isDone = try c.decodeIfPresent(Bool.self, forKey: .isDone)
         }
     }
 

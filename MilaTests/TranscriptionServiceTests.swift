@@ -710,7 +710,7 @@ final class TranscriptionServiceTests: XCTestCase {
 
         let message = try XCTUnwrap(service.lastError)
         XCTAssertTrue(message.contains("Settings"),
-                      "The dead end is only escapable via Settings → Models, so say so: \(message)")
+                      "The dead end is only escapable via Settings → Recording, so say so: \(message)")
         XCTAssertFalse(message.lowercased().contains("downloading"),
                        "Nothing is downloading — the user deleted it: \(message)")
     }
@@ -820,8 +820,7 @@ final class TranscriptionServiceTests: XCTestCase {
                           "User-cancelled recordings must not surface as engine failures")
     }
 
-    /// The Queue's "Stop" button flow: abort the active run via the service AND
-    /// flip the store status (the service leaves it alone). The recording must
+    /// The Queue's delete button. The recording must
     /// end in a terminal state so it drops out of the Queue instead of showing
     /// "Transcribing" forever, but the audio + row must survive for a later
     /// re-transcribe.
@@ -836,9 +835,9 @@ final class TranscriptionServiceTests: XCTestCase {
         }
         XCTAssertEqual(service.activeRecordingID, target.recording.id)
 
-        // Mirror QueueRow.cancel(): trip the abort flag + stop (move to trash).
+        // Mirror QueueRow.cancel(): trip the abort flag and move it to the trash.
         service.cancel(recordingID: target.recording.id)
-        store.stopTranscription(target.recording)
+        store.softDelete(target.recording)
         await service.waitForIdle()
 
         let stored = try XCTUnwrap(store.recordings.first { $0.id == target.recording.id })
@@ -1133,10 +1132,8 @@ final class TranscriptionServiceTests: XCTestCase {
         XCTAssertEqual(stored.fullText, "fresh clustering")
     }
 
-    /// Soft-deleting mid-pass must NOT be undone by the write-back: the
-    /// recording stays in Recently Deleted. It still reaches a terminal status
-    /// (otherwise it sits in the queue UI as "Transcribing" forever) and keeps
-    /// its transcript for a later restore, but gets none of the user-facing
+    /// Soft-deleting mid-pass stops the pass and must NOT be undone by it: the
+    /// recording stays in Recently Deleted, stopped, and gets none of the
     /// completion work — no `.srt` sidecar, no summarizer/LLM spend.
     func test_soft_delete_during_transcription_is_not_resurrected() async throws {
         let fixture = try TestRecordingFixture.make(in: store, title: "Trashed mid-pass", durationSeconds: 1.0)
@@ -1156,10 +1153,8 @@ final class TranscriptionServiceTests: XCTestCase {
         let stored = try XCTUnwrap(store.recordings.first { $0.id == fixture.recording.id })
         XCTAssertTrue(stored.isTrashed,
                       "A recording the user deleted mid-pass must not be resurrected by the write-back")
-        XCTAssertEqual(stored.status, .completed,
-                       "It must still leave the running state or the queue shows it as Transcribing forever")
-        XCTAssertEqual(stored.fullText, "still transcribed",
-                       "The transcript is kept so a restore isn't empty")
+        XCTAssertTrue(stored.isTranscriptionDeferred,
+                      "It must leave the running state or the queue shows it as Transcribing forever")
         XCTAssertFalse(completionFired,
                        "No summarizer/LLM work for a recording on its way to the trash")
         let srt = store.recordingsDirectory.appendingPathComponent(stored.subtitleFileName)

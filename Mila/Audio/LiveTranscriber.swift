@@ -121,7 +121,29 @@ final class LiveTranscriber: ObservableObject {
     /// → name), set from the live pane's rename popover mid-recording.
     /// Copied into the saved `Recording` at stop (QuickActionsController),
     /// where the post-stop re-diarize remaps them onto the re-keyed IDs.
+    ///
+    /// Only what the user typed: Stop saves these through the normal rename,
+    /// which teaches the voice. An empty name means "not the voice Mila
+    /// recognized". Show `shownNames` instead.
     @Published var speakerNames: [String: String] = [:]
+
+    /// Names of saved voices heard so far (`LiveSpeakerDiarizer`). Never
+    /// written into `speakerNames`: Stop applies them itself, once.
+    @Published private(set) var recognisedNames: [String: String] = [:]
+
+    func setRecognisedNames(_ names: [String: String]) {
+        if names != recognisedNames { recognisedNames = names }
+    }
+
+    /// The name to show for each speaker. The user's own wins.
+    var shownNames: [String: String] {
+        recognisedNames.merging(speakerNames) { $1 }.filter { !$0.value.isEmpty }
+    }
+
+    /// The user named a live speaker, or, with nil, wants the plain label back.
+    func nameSpeaker(_ rawID: String, _ name: String?) {
+        speakerNames[rawID] = name ?? (recognisedNames[rawID] == nil ? nil : "")
+    }
 
     var chunkSeconds: Double = 30.0
     var windowSeconds: Double = 30.0
@@ -195,7 +217,7 @@ final class LiveTranscriber: ObservableObject {
     /// a buffer that `onLiveSamples` kept filling. Deliberately left set by
     /// `stop()`: Stop reads it after the capture has stopped.
     private(set) var wasStartedSinceReset = false
-    private var language: String = "he"
+    private(set) var language: String = "he"
     /// Incremented on every `stop()` — and so on every `reset()` and
     /// `start()`, which begin with one. A `transcribeUtterance` call
     /// captures this at entry and re-checks before mutating state —
@@ -235,11 +257,12 @@ final class LiveTranscriber: ObservableObject {
         stop()
         self.buffer.removeAll(keepingCapacity: true)
         self.samplesDropped = 0
+        self.talkRanges = []
         self.deletedRanges = []
-        self.deletionCount = 0
         self.fullText = ""
         self.segments = []
         self.speakerNames = [:]
+        self.recognisedNames = [:]
         self.lastError = nil
         self.untranscribedSpans = []
         self.drainFoundServerUnreachable = false
@@ -272,6 +295,7 @@ final class LiveTranscriber: ObservableObject {
 
     @discardableResult
     func stop() -> String {
+        endTalk()
         tickTask?.cancel()
         tickTask = nil
         inFlight?.cancel()
@@ -446,7 +470,11 @@ final class LiveTranscriber: ObservableObject {
     }
 
     func ingest(_ samples: ArraySlice<Float>) {
-        if let detector {
+        if talk != nil {
+            talk?.append(contentsOf: samples)
+            // The rolling buffer is also the clock of the fixed-window mode.
+            if detector == nil { buffer.append(contentsOf: repeatElement(0, count: samples.count)) }
+        } else if let detector {
             detector.ingest(samples)
         } else {
             buffer.append(contentsOf: samples)
@@ -466,6 +494,42 @@ final class LiveTranscriber: ObservableObject {
         detector?.flushForPause()
     }
 
+    // MARK: - Said to Mila, not to the meeting
+
+    /// Audio of a spoken change to the drawing. While it is collected, none of
+    /// it reaches the transcript, the speaker labels or anything built on them.
+    private var talk: [Float]?
+    private var talkStart: Double = 0
+    /// The stretches collected that way, finished or cancelled. Kept through
+    /// `stop()`: the recording saves them, so transcribing it again leaves
+    /// them out too.
+    private(set) var talkRanges: [TalkRange] = []
+
+    /// The recording has them now. The next one may never start the live
+    /// transcript, and must not get them.
+    func forgetTalks() { talkRanges = [] }
+
+    /// False when no live transcript is running.
+    func beginTalk() -> Bool {
+        guard detector != nil || tickTask != nil else { return false }
+        guard talk == nil else { return true }
+        detector?.flushForPause()
+        talkStart = detector?.elapsed ?? Double(samplesDropped + buffer.count) / sampleRate
+        talk = []
+        return true
+    }
+
+    /// Goes back to the meeting and returns what was said to Mila.
+    @discardableResult
+    func endTalk() -> [Float] {
+        guard let samples = talk else { return [] }
+        talk = nil
+        detector?.skip(samples: samples.count)
+        let range = TalkRange(start: talkStart, end: talkStart + Double(samples.count) / sampleRate)
+        if range.isValid { talkRanges.append(range) }
+        return samples
+    }
+
     /// Delete a line from the live transcript. Records the segment's time
     /// range so a later whisper tick (fixed-window mode re-transcribes a
     /// rolling buffer) can't re-emit it, removes it from `segments`, and
@@ -476,30 +540,14 @@ final class LiveTranscriber: ObservableObject {
         guard let idx = segments.firstIndex(where: { $0.id == id }) else { return }
         let seg = segments[idx]
         deletedRanges.append((start: seg.startSeconds, end: seg.endSeconds))
-        // Bumped BEFORE `segments` is published: the Live AI feed loop wakes on
-        // `$segments`, and it must already see the new count on the tick that
-        // carries the shortened transcript. The other order would feed the
-        // post-deletion text to a session still resuming the history that
-        // contains it (issue #239).
-        deletionCount += 1
         segments.remove(at: idx)
         fullText = segments.map(\.text).joined(separator: " ")
+        onSegmentRemoved?(seg.startSeconds)
         liveLog.log("LiveTranscriber.removeSegment start=\(seg.startSeconds, privacy: .public) end=\(seg.endSeconds, privacy: .public) remaining=\(self.segments.count, privacy: .public)")
     }
 
-    /// How many lines the user has deleted from THIS recording's live
-    /// transcript (reset by `start()` along with `deletedRanges`).
-    ///
-    /// Published, and a monotonically increasing count rather than a Bool,
-    /// because the Live AI feed loop needs to spot *each* deletion — not just
-    /// "has there ever been one" — to tell `LiveAISession` that text it has
-    /// already shipped to the model is gone. See issue #239: the LLM runs in
-    /// session mode, so a `--resume` tick carries every earlier turn and the
-    /// deleted line survives in the model's history unless the session is
-    /// restarted. A count also coalesces naturally: several deletions between
-    /// two ticks are one restart, because the loop compares counts rather than
-    /// reacting to events.
-    @Published private(set) var deletionCount: Int = 0
+    /// Told the start time of a line the user deleted, for what was made from it.
+    var onSegmentRemoved: ((Double) -> Void)?
 
     /// Whether the user deleted at least one line from THIS recording's live
     /// transcript (reset by `start()` along with `deletedRanges`).
@@ -591,7 +639,7 @@ final class LiveTranscriber: ObservableObject {
         }
     }
 
-    /// Used by `LiveAISession` as the LLM-feed format. Newline-separated
+    /// What the AI is given. Newline-separated
     /// so the LLM can see utterance boundaries, with `[mm:ss]` prefix
     /// per line for time anchoring.
     var formattedTranscript: String {
@@ -621,7 +669,7 @@ final class LiveTranscriber: ObservableObject {
     var clipboardText: String {
         TranscriptFormatter.plainText(segments: transcriptSegments,
                                       fallback: fullText,
-                                      names: speakerNames)
+                                      names: transcriptSegments.shownSpeakerNames(shownNames, language: language))
     }
 
     /// VAD path: enqueue a transcribe for a complete utterance. New

@@ -5,7 +5,7 @@ import Combine
 /// Ask, Auto or Off.
 ///
 ///   * `enabled` — global on/off. ON by default; the toggle lives in
-///     Settings → Meetings.
+///     Settings → Recording.
 ///   * `mode(forBundleID:)` — per app. Every app starts on **Ask**: Mila asks
 ///     before it records. **Auto** records after a countdown and is only ever
 ///     the user's own choice, made in Settings or with "Record next time by
@@ -99,6 +99,23 @@ final class MeetingDetectionSettings: ObservableObject {
         defaults.set(offBundleIDs.sorted().joined(separator: ","), forKey: Keys.offBundleIDs)
         defaults.set(autoBundleIDs.sorted().joined(separator: ","), forKey: Keys.autoBundleIDs)
         changes.send()
+    }
+
+    /// What Mila does when a call starts in this app, with the overall switch
+    /// counted in. Settings shows one choice per app and no overall switch.
+    func effectiveMode(forBundleID bundleID: String) -> AppMode {
+        enabled ? mode(forBundleID: bundleID) : .off
+    }
+
+    /// The choice made in Settings. Choosing anything but Off while detection
+    /// is off turns it on for this app only, so the others keep showing Off.
+    func chooseMode(_ mode: AppMode, forBundleID bundleID: String, among bundleIDs: [String]) {
+        if !enabled {
+            guard mode != .off, !isManaged(.meetingDetectionEnabled), !appModesAreManaged else { return }
+            for other in bundleIDs where other != bundleID { setMode(.off, forBundleID: other) }
+            enabled = true
+        }
+        setMode(mode, forBundleID: bundleID)
     }
 
     private static func list(_ key: String, in defaults: UserDefaults) -> Set<String> {

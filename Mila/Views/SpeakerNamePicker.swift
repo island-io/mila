@@ -11,6 +11,45 @@ struct SpeakerChoice: Identifiable, Equatable {
     var id: String { rawID }
 }
 
+/// The rows under the name field. Return picks the highlighted one and never
+/// guesses: "Dan" is not "Daniel", and a wrong name also teaches Mila the
+/// wrong voice.
+struct SpeakerNameRows {
+    enum Row: Hashable {
+        case saved(String), add(String)
+
+        var name: String {
+            switch self { case .saved(let name), .add(let name): name }
+        }
+    }
+
+    let rows: [Row]
+    /// Highlighted until the arrow keys move it.
+    let first: Row?
+
+    init(query: String, names: [String]) {
+        let typed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty else {
+            (rows, first) = (names.map(Row.saved), nil)
+            return
+        }
+        let isSaved = names.contains { $0.caseInsensitiveCompare(typed) == .orderedSame }
+        let same = names.first { $0.caseInsensitiveCompare(typed) == .orderedSame }
+            ?? names.first { $0.isSameName(as: typed) }
+        rows = names.filter { $0.contains(name: typed) }.map(Row.saved) + (isSaved ? [] : [.add(typed)])
+        first = same.map(Row.saved) ?? .add(typed)
+    }
+}
+
+extension Array where Element: Equatable {
+    /// The row an arrow key goes to, going round at the ends.
+    func row(from current: Element?, down: Bool) -> Element? {
+        guard !isEmpty else { return nil }
+        guard let index = current.flatMap(firstIndex(of:)) else { return down ? first : last }
+        return self[(index + (down ? 1 : count - 1)) % count]
+    }
+}
+
 /// Popover content for renaming a diarized speaker: type-to-filter over
 /// the persistent `SpeakerDirectory`, an "Add" row for new names, and a
 /// reset row back to the default "Speaker A" label. Shared by the
@@ -46,232 +85,124 @@ struct SpeakerNamePicker: View {
     @EnvironmentObject private var directory: SpeakerDirectory
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
+    /// Where the arrow keys went, until the text changes.
+    @State private var moved: SpeakerNameRows.Row?
     @FocusState private var searchFocused: Bool
 
-    private var filtered: [String] {
-        directory.matches(for: query)
-    }
-
-    /// The typed query has no exact (case-insensitive) match in the
-    /// directory yet — offer to add it as a brand-new name.
-    private var canAddQuery: Bool {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        return !directory.names.contains { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
-    }
-
     var body: some View {
+        let list = SpeakerNameRows(query: query, names: directory.names)
+        let highlighted = moved ?? list.first
         VStack(alignment: .leading, spacing: 0) {
-            TextField("Name this speaker…", text: $query)
-                .textFieldStyle(.roundedBorder)
+            TextField("Name", text: $query)
+                .milaField(isFocused: searchFocused)
                 .focused($searchFocused)
-                .onSubmit(submitQuery)
-                .padding(10)
-
-            Divider()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(filtered, id: \.self) { name in
-                        row {
-                            assign(name)
-                        } label: {
-                            HStack {
-                                Text(name).lineLimit(1)
-                                Spacer()
-                                if name == currentName {
-                                    Image(systemName: "checkmark")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Color.accentColor)
-                                }
+                .onSubmit { if let highlighted { assign(highlighted.name) } }
+                .onChange(of: query) { moved = nil }
+                .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+                    moved = list.rows.row(from: highlighted, down: press.key == .downArrow)
+                    return .handled
+                }
+                .padding(12)
+            if !list.rows.isEmpty {
+                ScrollViewReader { scroll in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(list.rows, id: \.self) { row in
+                                nameRow(row, isHighlighted: row == highlighted)
                             }
                         }
                     }
-                    if canAddQuery {
-                        row {
-                            assign(query)
-                        } label: {
-                            Label("Add \"\(query.trimmingCharacters(in: .whitespacesAndNewlines))\"",
-                                  systemImage: "plus.circle.fill")
-                                .lineLimit(1)
-                        }
-                    }
-                    if filtered.isEmpty && !canAddQuery {
-                        Text("Type a name to add it")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                    }
+                    .frame(maxHeight: 180)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onChange(of: highlighted) { _, row in if let row { scroll.scrollTo(row) } }
                 }
-                .padding(.vertical, 4)
             }
-            .frame(maxHeight: 180)
-
-            if currentName != nil || onSplit != nil {
-                Divider()
-                VStack(alignment: .leading, spacing: 0) {
-                    if currentName != nil {
-                        row {
-                            onAssign(nil)
-                            dismiss()
-                        } label: {
-                            Label("Use default (\(defaultLabel))", systemImage: "arrow.uturn.backward")
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    if onSplit != nil {
-                        row {
-                            onSplit?()
-                            dismiss()
-                        } label: {
-                            Label("Split this line", systemImage: "arrow.triangle.branch")
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-
-            if !otherSpeakers.isEmpty, onMoveLine != nil || onRequestMerge != nil {
-                Divider()
-                VStack(alignment: .leading, spacing: 0) {
-                    if let onMoveLine {
-                        speakerTargetMenu(
-                            title: "Move this line to…",
-                            systemImage: "arrow.turn.down.right"
-                        ) { target in
-                            onMoveLine(target)
-                            dismiss()
-                        }
-                    }
-                    if let onRequestMerge {
-                        speakerTargetMenu(
-                            title: "Merge all these lines into…",
-                            systemImage: "arrow.triangle.merge"
-                        ) { target in
-                            onRequestMerge(target)
-                            dismiss()
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
+            if hasCorrections {
+                Theme.line.frame(height: 1).padding(.vertical, 6)
+                corrections
             }
         }
+        .padding(.bottom, 6)
+        .foregroundStyle(Theme.ink)
         .frame(width: 260)
         .onAppear { searchFocused = true }
     }
 
-    /// Enter in the search field: exact match wins, otherwise the top
-    /// filtered suggestion, otherwise add the typed name.
-    private func submitQuery() {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if let exact = directory.names.first(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-            assign(exact)
-        } else if let top = filtered.first {
-            assign(top)
-        } else {
-            assign(trimmed)
+    @ViewBuilder
+    private func nameRow(_ row: SpeakerNameRows.Row, isHighlighted: Bool) -> some View {
+        switch row {
+        case .saved(let name):
+            PopoverRow(isChosen: name == currentName, isHighlighted: isHighlighted) { assign(name) } label: { Text(name) }
+        case .add(let name):
+            PopoverRow(isHighlighted: isHighlighted) { assign(name) } label: { Text("Add “\(name)”") }
+        }
+    }
+
+    private var hasCorrections: Bool {
+        currentName != nil || onSplit != nil
+            || (!otherSpeakers.isEmpty && (onMoveLine != nil || onRequestMerge != nil))
+    }
+
+    @ViewBuilder
+    private var corrections: some View {
+        if currentName != nil {
+            PopoverRow {
+                onAssign(nil)
+                dismiss()
+            } label: { Text("Back to \(defaultLabel)") }
+        }
+        if let onSplit {
+            PopoverRow {
+                onSplit()
+                dismiss()
+            } label: { Text("This line is someone else") }
+        }
+        if !otherSpeakers.isEmpty {
+            if let onMoveLine {
+                speakerTargetMenu(title: "Move this line to") { target in
+                    onMoveLine(target)
+                    dismiss()
+                }
+            }
+            if let onRequestMerge {
+                speakerTargetMenu(title: "Same person as") { target in
+                    onRequestMerge(target)
+                    dismiss()
+                }
+            }
         }
     }
 
     /// Route every assignment through the directory so names typed here
     /// (not just ones picked from the list) persist for future recordings.
+    /// "Speaker B" typed here names this speaker and isn't remembered.
     private func assign(_ name: String) {
-        guard let canonical = directory.add(name) else { return }
-        onAssign(canonical)
+        let typed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty else { return }
+        onAssign(directory.add(typed) ?? typed)
         dismiss()
     }
 
-    /// A submenu of the other speakers. A `Menu` rather than a flat list of
-    /// rows so a recording with six speakers doesn't push the naming UI —
-    /// what the popover is actually for — off the bottom.
-    private func speakerTargetMenu(title: String,
-                                   systemImage: String,
-                                   pick: @escaping (String) -> Void) -> some View {
+    /// The other speakers in a submenu, so a recording with six of them
+    /// doesn't push the naming off the popover.
+    private func speakerTargetMenu(title: String, pick: @escaping (String) -> Void) -> some View {
         Menu {
             ForEach(otherSpeakers) { choice in
                 Button(choice.displayName) { pick(choice.rawID) }
             }
         } label: {
-            Label(title, systemImage: systemImage)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        // `.borderlessButton` is the obvious spelling and is deprecated as of
-        // macOS 13 in favour of exactly this pair.
-        .menuStyle(.button)
-        .buttonStyle(.borderless)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-    }
-
-    private func row<L: View>(action: @escaping () -> Void,
-                              @ViewBuilder label: () -> L) -> some View {
-        Button(action: action) {
-            label()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-/// Clickable speaker label used by both transcript panes (recording
-/// detail + live). Shows the resolved display name, underlines on hover,
-/// and opens `SpeakerNamePicker` in an anchored popover on click. Its
-/// own tap gesture takes precedence over any enclosing row gesture
-/// (e.g. the detail view's seek-on-tap), so clicking the label never
-/// scrubs playback.
-struct SpeakerLabelButton: View {
-    let rawID: String
-    let names: [String: String]
-    let language: String
-    let color: Color
-    /// Text appended after the name — the detail view's tight-prefix
-    /// layout uses ":", the live pane's fixed column uses nothing.
-    var suffix: String = ""
-    var font: Font = .body.weight(.semibold)
-    /// Receives the chosen name (nil = reset to the default label);
-    /// the caller persists it wherever this transcript's names live.
-    let onAssign: (String?) -> Void
-    /// Split this segment into a new speaker.
-    var onSplit: (() -> Void)?
-    /// Other speakers in the same transcript, and the two correction actions
-    /// they are targets for. All empty/nil in the live pane, which has no
-    /// stable segment identity to move around.
-    var otherSpeakers: [SpeakerChoice] = []
-    var onMoveLine: ((String) -> Void)?
-    var onRequestMerge: ((String) -> Void)?
-
-    @State private var showingPicker = false
-    @State private var hovering = false
-
-    var body: some View {
-        Text(rawID.displaySpeakerName(names: names, language: language) + suffix)
-            .font(font)
-            .foregroundStyle(color)
-            .underline(hovering)
-            .contentShape(Rectangle())
-            .onHover { hovering = $0 }
-            .onTapGesture { showingPicker = true }
-            .popover(isPresented: $showingPicker, arrowEdge: .bottom) {
-                SpeakerNamePicker(
-                    defaultLabel: rawID.friendlySpeakerLabel(language: language),
-                    currentName: names[rawID],
-                    onAssign: onAssign,
-                    onSplit: onSplit,
-                    otherSpeakers: otherSpeakers,
-                    onMoveLine: onMoveLine,
-                    onRequestMerge: onRequestMerge
-                )
+            HStack(spacing: 8) {
+                Text(title)
+                Spacer(minLength: 0)
+                MilaIcon.right.view(size: 13).foregroundStyle(Theme.muted)
             }
-            .help("Rename speaker")
+            .font(Theme.text)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .milaMenu(.plain)
+        .menuIndicator(.hidden)
+        .padding(.horizontal, 6)
     }
 }

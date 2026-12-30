@@ -80,6 +80,9 @@ final class ClaudeSetupSettings: ObservableObject {
     @Published private(set) var isInstalled: Bool = false
     @Published private(set) var installedVersion: String?
     @Published private(set) var hasToken: Bool = false
+    /// Goes up when a sign-in is finished, also one that replaces an expired
+    /// sign-in, where `hasToken` stays true.
+    @Published private(set) var signIns = 0
 
     /// Where a non-managed `claude` was found, if anywhere — the same search
     /// `LLMRunner` performs minus the managed copy. Drives `.usingSystemCLI`,
@@ -245,10 +248,11 @@ final class ClaudeSetupSettings: ObservableObject {
 
     /// Re-download the binary, keeping any existing credential.
     ///
-    /// The v1 update story: there is no background updater and no version
-    /// check against the release feed, because the failure this has to cover is
-    /// "my CLI stopped working", not "my CLI is 3 days old". A user who sees a
-    /// failure presses this and gets the current release.
+    /// There is no background updater and no version check against the release
+    /// feed, because the failure this has to cover is "my CLI stopped working",
+    /// not "my CLI is 3 days old". A user who sees a failure presses this and
+    /// gets the current release. A copy too old for the calendar, Slack or
+    /// Gmail is updated without asking: see `update(progress:)`.
     func reinstall() {
         guard !state.isBusy else { return }
         let previous = installTask
@@ -262,6 +266,26 @@ final class ClaudeSetupSettings: ObservableObject {
             await previous?.value
             _ = await self?.performInstall(generation: generation)
         }
+    }
+
+    struct UpdateFailed: LocalizedError {
+        let errorDescription: String?
+    }
+
+    /// Reinstalls and waits for it. Joins one that is already running.
+    /// `progress` gets the percentage, or nil before the download starts.
+    func update(progress: @escaping (Int?) -> Void) async throws {
+        // The sign-in runs in the copy that would be replaced.
+        guard session == nil, state != .signingIn else {
+            throw UpdateFailed(errorDescription: "Finish signing in to Claude in Settings → AI, then try again.")
+        }
+        let watching = $state.sink {
+            if case .installing(let part) = $0 { progress(part >= 0 ? Int(part * 100) : nil) }
+        }
+        defer { watching.cancel() }
+        reinstall()
+        await installTask?.value
+        if case .failed(let why) = state { throw UpdateFailed(errorDescription: why) }
     }
 
     private func performInstall(generation: Int) async -> Bool {
@@ -407,6 +431,7 @@ final class ClaudeSetupSettings: ObservableObject {
             return
         }
         hasToken = true
+        signIns += 1
         // A fresh credential has not been proven to work yet — the Test button
         // is what turns "Signed in" into "Signed in and working".
         clearVerification()

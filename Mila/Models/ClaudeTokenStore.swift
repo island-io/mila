@@ -24,7 +24,9 @@ protocol ClaudeTokenStoring {
 /// **UserDefaults is not an option here and never becomes one.** This is a
 /// long-lived credential for the user's Claude account: `defaults read` would
 /// print it, it would ride along in a preferences backup, and it would sit in a
-/// plist that any process running as the user can read without prompting.
+/// plist that any process running as the user can read without prompting. (On a
+/// build made on this Mac such a process can ask `security` for it, see
+/// `LocalBuildKeychain`; a released build has no such way in.)
 ///
 /// `key` is injectable so tests can use their own item and never read or
 /// clobber the real one — the same treatment `LLMSettings` gives

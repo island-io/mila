@@ -46,7 +46,7 @@ private let suggesterLog = Logger(subsystem: "io.island.whisper.IslandWhisper",
 /// — and the summarizer's staleness machinery (#318) compares its input
 /// against `fullText` to decide whether a result is still current. The call
 /// is made only when there is an unnamed speaker to ask about and the user
-/// has the switch on (`LLMSettings.isSpeakerNameSuggestionReady`).
+/// lets the AI run by itself (`LLMSettings.runsByItself`).
 @MainActor
 final class SpeakerNameSuggester {
 
@@ -58,7 +58,7 @@ final class SpeakerNameSuggester {
         let prompt: String
         let transcript: String
         let executablePathOverride: String?
-        let model: String?
+        var model: String?
         let extraArgs: [String]
         let timeout: TimeInterval
         let openAIBaseURL: String?
@@ -88,6 +88,9 @@ final class SpeakerNameSuggester {
     /// request must not be dropped either: it runs once the call in flight
     /// has finished (`runEnded`), like the summarizer's follow-up.
     private var rerunRequested: Set<UUID> = []
+    /// Recordings whose transcript the user asked for, so their age doesn't
+    /// matter. The recording itself forgets that once it has its name.
+    private var asked: Set<UUID> = []
 
     /// One call at a time. This is a background nicety, not something the
     /// user is waiting on, and it already runs next to the summarizer's own
@@ -172,8 +175,10 @@ final class SpeakerNameSuggester {
             store.mergeSpeakerNameSuggestions([me], recordingID: id)
             suggesterLog.log("\(Self.shortID(id), privacy: .public): suggested the local user for the only voice")
         }
-        guard llmSettings.isSpeakerNameSuggestionReady else {
-            suggesterLog.log("\(Self.shortID(id), privacy: .public): transcript suggestions off or LLM not configured")
+        if live.wasAskedFor { asked.insert(id) }
+        guard maySend(live) else {
+            asked.remove(id)
+            suggesterLog.log("\(Self.shortID(id), privacy: .public): the AI is not connected or on hold, or came later")
             return
         }
         guard !Self.unnamedSpeakers(in: live).isEmpty else { return }
@@ -187,12 +192,17 @@ final class SpeakerNameSuggester {
         pump()
     }
 
+    private func maySend(_ recording: Recording) -> Bool {
+        llmSettings.runsByItself && (asked.contains(recording.id) || !llmSettings.isFromBefore(recording))
+    }
+
     /// Drop all work for `recordingID`: pending mark, queue entry, and the
     /// in-flight call (task cancellation is what `LLMRunner` turns into
     /// SIGTERM/SIGKILL for a CLI child).
     func cancel(recordingID: UUID) {
         pending.remove(recordingID)
         rerunRequested.remove(recordingID)
+        asked.remove(recordingID)
         queue.removeAll { $0 == recordingID }
         if let run = inFlight.removeValue(forKey: recordingID) {
             run.task.cancel()
@@ -218,21 +228,20 @@ final class SpeakerNameSuggester {
     private func start(_ id: UUID) {
         // Re-checked at start: the switch may have been turned off, or the
         // row trashed / renamed, while it waited.
-        guard llmSettings.isSpeakerNameSuggestionReady,
-              let live = liveRecording(id), Self.isEligible(live) else { return }
+        guard let live = liveRecording(id), Self.isEligible(live), maySend(live) else { return }
         let unnamed = Self.unnamedSpeakers(in: live)
         guard !unnamed.isEmpty else { return }
 
         let tool = llmSettings.tool
-        let model = LLMSettings.backgroundModelName(tool: tool,
-                                                    openAIModelName: llmSettings.openAIModelName,
-                                                    liveAIModel: liveAISettings.model)
+        let choice = llmSettings.modelChoice(for: .short, liveAI: liveAISettings)
         let call = Call(
             tool: tool,
-            prompt: Self.prompt(unnamedSpeakers: unnamed),
+            prompt: SummaryPromptContext.prompt(
+                Self.prompt(unnamedSpeakers: unnamed),
+                withContext: SummaryPromptContext.background(aboutMe: llmSettings.aboutMe, file: nil)),
             transcript: Self.labeledTranscript(for: live),
             executablePathOverride: llmSettings.executablePath.isEmpty ? nil : llmSettings.executablePath,
-            model: model.isEmpty ? nil : model,
+            model: choice.name,
             extraArgs: llmSettings.extraArgsTokens,
             timeout: llmSettings.cliTimeout,
             openAIBaseURL: llmSettings.openAIBaseURL,
@@ -241,16 +250,22 @@ final class SpeakerNameSuggester {
         let snapshot = Snapshot(live)
         let token = UUID()
         let runLLM = self.runLLM
+        let llm = llmSettings
         suggesterLog.log("started \(Self.shortID(id), privacy: .public) unnamed=\(unnamed.count, privacy: .public)")
 
         let task = Task { @MainActor [weak self] in
             defer { self?.runEnded(id: id, token: token) }
             let raw: String
             do {
-                raw = try await runLLM(call)
+                raw = try await llm.withModel(choice) { model in
+                    var call = call
+                    call.model = model
+                    return try await runLLM(call)
+                }
             } catch {
                 // `logMessage(for:)`, never `localizedDescription`: a CLI's
                 // stderr can echo the prompt, i.e. the transcript (#193).
+                self?.llmSettings.noteFailure(error)
                 suggesterLog.error("failed \(SpeakerNameSuggester.shortID(id), privacy: .public): \(LLMRunnerError.logMessage(for: error), privacy: .public)")
                 return
             }
@@ -270,6 +285,8 @@ final class SpeakerNameSuggester {
         // already cleared the request with everything else.
         if ownedSlot, rerunRequested.remove(id) != nil {
             suggest(recordingID: id)
+        } else if ownedSlot {
+            asked.remove(id)
         }
         pump()
     }
@@ -765,13 +782,13 @@ final class SpeakerNameSuggester {
     /// both). Nil when there is no readable JSON at all.
     static func wireEntries(in raw: String) -> [WireEntry]? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let range = LiveAISession.findFirstJSONStructure(in: trimmed, opening: "{", closing: "}"),
+        if let range = AIAnswer.findFirstJSONStructure(in: trimmed, opening: "{", closing: "}"),
            let data = String(trimmed[range]).data(using: .utf8),
            let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
            let speakers = envelope.speakers {
             return speakers
         }
-        if let range = LiveAISession.findFirstJSONArray(in: trimmed),
+        if let range = AIAnswer.findFirstJSONArray(in: trimmed),
            let data = String(trimmed[range]).data(using: .utf8),
            let entries = try? JSONDecoder().decode([WireEntry].self, from: data) {
             return entries

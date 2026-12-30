@@ -95,10 +95,10 @@ enum ManagedField: String, CaseIterable, Sendable {
         case .englishModel: return "English model"
         case .apiKey: return "API key"
         case .recordingLanguage: return "Recording language"
-        case .liveAIEnabled: return "Live AI"
-        case .liveAIModel: return "Live AI model"
-        case .diarizationEnabled: return "Speaker diarization"
-        case .meetingDetectionEnabled: return "Meeting detection"
+        case .liveAIEnabled: return "Drawing conversations"
+        case .liveAIModel: return "AI model"
+        case .diarizationEnabled: return "Telling speakers apart"
+        case .meetingDetectionEnabled: return "Noticing meetings"
         }
     }
 
@@ -358,19 +358,13 @@ extension ManagedSettings {
         return true
     }
 
-    /// A language code an administrator may lock: `he`/`iw`/`en` or a regional
-    /// form (`en-US`, `he_IL`). Stricter than `RecordingLanguage.fromCode`, which
+    /// A language an administrator may lock: the code or English name of one
+    /// Mila can transcribe, or a regional form (`en-US`, `he_IL`). Stricter than `RecordingLanguage.fromCode`, which
     /// reads anything unknown as Hebrew — right for legacy recordings, wrong for
     /// a lock, where a typo would silently pin every user to Hebrew. Unknown
     /// values are dropped (and logged) instead.
     static func strictLanguage(_ code: String) -> RecordingLanguage? {
-        let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let base = normalized.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map { String($0) } ?? ""
-        switch base {
-        case "he", "iw": return .hebrew
-        case "en": return .english
-        default: return nil
-        }
+        RecordingLanguage.named(code)
     }
 
     /// Read the system's managed preferences once, at launch, and log which

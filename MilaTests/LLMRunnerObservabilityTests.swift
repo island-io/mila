@@ -63,59 +63,6 @@ final class LLMRunnerObservabilityTests: XCTestCase {
         XCTAssertTrue(command.contains("/usr/local/bin/claude"))
     }
 
-    /// Issue #179 moves the transcript body out of argv and puts sidecar
-    /// **paths** there instead. The tempting conclusion is that the prompt
-    /// argument no longer needs redacting; it is wrong, and this test is the
-    /// statement of why.
-    ///
-    /// A recording's filename is derived from its title, and Mila generates
-    /// that title from the meeting with an LLM. So `…/Q3 layoffs — legal
-    /// review.srt` in a log line leaks the same class of thing the transcript
-    /// would, one line at a time, into a store that persists for days and is
-    /// readable by anything with the right entitlement. The prompt argument
-    /// also still carries the Live-AI summary in this mode.
-    ///
-    /// What replaces the lost detail is the `delivery=` / `refs=` pair on the
-    /// start line, which names extensions and never filenames.
-    func test_redacted_command_never_contains_referenced_sidecar_paths() {
-        let title = "Q3 layoffs — legal review"
-        let dir = "/Users/someone/Recordings"
-        let files = TranscriptFiles(subtitles: URL(fileURLWithPath: "\(dir)/\(title).srt"),
-                                    plainText: URL(fileURLWithPath: "\(dir)/\(title).txt"),
-                                    audio: URL(fileURLWithPath: "\(dir)/\(title).m4a"))
-        let prompt = LLMRunner.composedPrompt("File this.",
-                                              transcript: "the body",
-                                              summary: "We agreed to ship on Friday.",
-                                              delivery: .reference(files))
-        let args = LLMTool.claude.arguments(prompt: prompt)
-        let command = LLMRunner.redactedCommand(
-            executable: URL(fileURLWithPath: "/usr/local/bin/claude"),
-            arguments: args,
-            prompt: prompt)
-
-        XCTAssertEqual(command, "/usr/local/bin/claude -p <prompt:\(prompt.count)c>")
-        XCTAssertFalse(command.contains(title),
-                       "a recording title leaked into the logged command via its path: \(command)")
-        XCTAssertFalse(command.contains(".srt"),
-                       "a referenced sidecar path leaked into the logged command: \(command)")
-        XCTAssertFalse(command.contains("ship on Friday"),
-                       "the summary leaked into the logged command: \(command)")
-    }
-
-    /// The tokens that replace what reference delivery took away. Pinned as
-    /// literals because they are grep targets in the unified log, exactly like
-    /// the `feature=` tokens below.
-    func test_delivery_log_tokens_are_stable() {
-        XCTAssertEqual(TranscriptDelivery.inline.logToken, "inline")
-        XCTAssertEqual(TranscriptDelivery.inline.refsToken, "none")
-
-        let files = TranscriptFiles(subtitles: URL(fileURLWithPath: "/r/a.srt"),
-                                    plainText: URL(fileURLWithPath: "/r/a.txt"),
-                                    audio: URL(fileURLWithPath: "/r/a.m4a"))
-        XCTAssertEqual(TranscriptDelivery.reference(files).logToken, "reference")
-        XCTAssertEqual(TranscriptDelivery.reference(files).refsToken, "srt+txt+audio")
-    }
-
     /// An empty prompt must not turn into a wildcard that redacts every empty
     /// argument in argv.
     func test_redacted_command_leaves_empty_arguments_alone_when_prompt_is_empty() {
@@ -286,14 +233,14 @@ final class LLMRunnerObservabilityTests: XCTestCase {
     // MARK: - feature labels
 
     /// These `rawValue`s are the grep tokens in the log — a saved predicate
-    /// like `eventMessage CONTAINS "feature=live-ai"` breaks silently if one
+    /// like `eventMessage CONTAINS "feature=visuals"` breaks silently if one
     /// is renamed, so they are pinned here on purpose.
     func test_feature_log_tokens_are_stable() {
         XCTAssertEqual(LLMFeature.name.rawValue, "name")
         XCTAssertEqual(LLMFeature.summary.rawValue, "summary")
         XCTAssertEqual(LLMFeature.action.rawValue, "action")
         XCTAssertEqual(LLMFeature.speakerNames.rawValue, "speaker-names")
-        XCTAssertEqual(LLMFeature.liveAI.rawValue, "live-ai")
+        XCTAssertEqual(LLMFeature.visuals.rawValue, "visuals")
         XCTAssertEqual(LLMFeature.settingsTest.rawValue, "settings-test")
         XCTAssertEqual(LLMFeature.unspecified.rawValue, "unspecified")
     }
@@ -301,8 +248,8 @@ final class LLMRunnerObservabilityTests: XCTestCase {
     /// Tokens must be single words: a space would split a `key=value` pair in
     /// the log line and break naive parsing of it.
     func test_feature_log_tokens_have_no_whitespace() {
-        for feature in [LLMFeature.name, .summary, .action, .speakerNames, .liveAI,
-                        .settingsTest, .unspecified] {
+        for feature in [LLMFeature.name, .summary, .action, .speakerNames,
+                        .visuals, .settingsTest, .unspecified] {
             XCTAssertFalse(feature.rawValue.contains(where: { $0.isWhitespace }),
                            "\(feature) has whitespace in its log token")
             XCTAssertFalse(feature.rawValue.isEmpty)

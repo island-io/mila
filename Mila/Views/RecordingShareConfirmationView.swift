@@ -12,94 +12,51 @@ struct RecordingShareConfirmationView: View {
     private var recording: ShareManifest.RecordingPayload { pending.manifest.recording }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                Image(systemName: "square.and.arrow.down.on.square.fill")
-                    .font(.system(size: 28))
-                    .foregroundStyle(.tint)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Import shared recording?")
-                        .font(.headline)
-                    Text(pending.sourceName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                row("Title", recording.title)
-                row("Shared by", sharedBy)
-                row("Recorded", recording.createdAt.formatted(date: .abbreviated, time: .shortened))
-                row("Duration", formatDuration(recording.duration))
-                if !speakers.isEmpty { row("Speakers", speakers) }
-                row("Transcript", transcriptSummary)
-                row("Size", ByteCountFormatter.string(fromByteCount: pending.bundleByteCount,
-                                                      countStyle: .file))
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.4))
-            )
-
-            Text(dispositionText)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 14) {
+            DialogTitle(title: pending.isUpdate ? "Replace your copy?" : "Add this recording?",
+                        detail: pending.sourceName)
+            DialogFacts(rows: facts)
+            SettingsNote(dispositionText)
                 .accessibilityIdentifier("share.import.disposition")
-
             if let message = importer.refusalMessage {
-                // `confirm()` refused — the live cap check, a recording
-                // being transcribed — and left the sheet up so the user can
-                // still cancel. An alert cannot present over a sheet (it
-                // would queue behind it and pop after Cancel), so the
-                // refusal is said here, in the sheet.
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
+                // Said here and not in an alert, which would wait behind this
+                // sheet and open after Cancel.
+                SettingsWarning(message)
                     .accessibilityIdentifier("share.import.error")
             } else if pending.wouldExceedStorageCap {
-                Text("Importing this would exceed your storage limit. Free up space or raise the limit in Settings ▸ Storage.")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
+                SettingsWarning("This would go over your storage limit. Free up space, or raise the limit in Settings → Storage.")
             }
-
             if !pending.speakerPlan.isEmpty {
-                Divider()
                 SharedSpeakersImportSection(plan: Binding(
                     get: { importer.pending?.speakerPlan ?? pending.speakerPlan },
                     set: { importer.pending?.speakerPlan = $0 }
                 ))
             }
-
-            HStack {
+            HStack(spacing: 8) {
                 Spacer()
                 Button("Cancel", role: .cancel, action: onCancel)
+                    .buttonStyle(.milaPlain)
                     .keyboardShortcut(.cancelAction)
-                Button(pending.isUpdate ? "Replace" : "Import", action: onImport)
+                Button(pending.isUpdate ? "Replace" : "Add recording", action: onImport)
+                    .buttonStyle(.milaPrimary)
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
                     .disabled(pending.wouldExceedStorageCap || importer.isImporting)
                     .accessibilityIdentifier("share.import.confirm")
             }
+            .padding(.top, 6)
         }
-        .padding(20)
-        .frame(width: 520)
+        .milaDialog(width: 480)
     }
 
-    private func row(_ label: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 16) {
-            Text(label)
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 0)
-            Text(value)
-                .fontWeight(.medium)
-                .multilineTextAlignment(.trailing)
-                .textSelection(.enabled)
-        }
+    private var facts: [(name: String, value: String)] {
+        var rows = [("Name", recording.title),
+                    ("Shared by", sharedBy),
+                    ("Recorded", recording.createdAt.formatted(date: .abbreviated, time: .shortened)),
+                    ("Length", formatDuration(recording.duration))]
+        if !speakers.isEmpty { rows.append(("People", speakers)) }
+        rows.append(("Transcript", transcriptSummary))
+        rows.append(("Size", ByteCountFormatter.string(fromByteCount: pending.bundleByteCount, countStyle: .file)))
+        return rows
     }
 
     private var sharedBy: String {
@@ -109,7 +66,7 @@ struct RecordingShareConfirmationView: View {
 
     private var speakers: String {
         recording.speakerDisplayNames
-            .map { $0.displaySpeakerName(names: [:], language: recording.language) }
+            .map { $0.displaySpeakerName(names: recording.speakerNames, language: recording.language) }
             .joined(separator: ", ")
     }
 
@@ -124,9 +81,9 @@ struct RecordingShareConfirmationView: View {
         case .add:
             return "Will be added to your library."
         case .update(let existing):
-            var text = "Will replace your existing copy of “\(existing.title)”. Its title, transcript, speaker names, summary, action items and audio are taken from the shared file, so your local edits to those are overwritten; the folder it is filed in is kept."
+            var text = "Will replace your existing copy of “\(existing.title)”. Its title, transcript, speaker names, summary, action items and audio are taken from the shared file, so your local edits to those are overwritten; its folder and drawings are kept."
             if existing.isTrashed {
-                text += " It is in Recently Deleted and will be restored."
+                text += " It is in the Trash and will be restored."
             }
             return text
         }

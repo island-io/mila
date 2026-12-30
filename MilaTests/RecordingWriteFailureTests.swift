@@ -284,8 +284,7 @@ final class RecordingWriteFailureStopTests: XCTestCase {
         writer = FakeAudioWriter()
         let defaults = UserDefaults(suiteName: "RecordingWriteFailureStopTests.language")!
         postRecording = PostRecordingCoordinator(
-            store: store, transcription: transcription,
-            llm: LLMSettings(defaults: UserDefaults(suiteName: "RecordingWriteFailureStopTests.llm")!))
+            store: store, transcription: transcription)
         controller = QuickActionsController(
             session: session, store: store, transcription: transcription,
             languageSettings: RecordingLanguageSettings(defaults: defaults),

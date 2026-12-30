@@ -104,8 +104,8 @@ final class LogPrivacyRedactionTests: XCTestCase {
 
     /// Call sites catch `Error`, not `LLMRunnerError`, so the redaction has to
     /// survive the type being erased — otherwise it is skipped exactly when
-    /// it matters. This is the shape `PostRecordingCoordinator`,
-    /// `RecordingSummarizer` and `LiveAISession` actually use.
+    /// it matters. This is the shape `RecordingSummarizer`
+    /// and `RecordingOrganizer` actually use.
     func test_logMessage_redacts_a_nonZeroExit_thrown_as_a_bare_error() {
         let secret = "We agreed to let Dana go at the end of Q3."
         let thrown: Error = LLMRunnerError.nonZeroExit(code: 1, stderr: secret)
@@ -135,7 +135,7 @@ final class LogPrivacyRedactionTests: XCTestCase {
     // type, it is the second error whose `errorDescription` embeds bytes Mila
     // did not write. `LLMRunner.run`'s `.openaiCompatible` branch rethrows it
     // unchanged, so every log site that goes through `logMessage(for:)` —
-    // `PostRecordingCoordinator`, `RecordingSummarizer`, `LiveAISession`,
+    // `RecordingSummarizer`, `RecordingOrganizer`,
     // `logSetupFailure`, `logLaunchFailure`, `logHTTPFailure` — published it.
     // (Found by CodeRabbit on this PR.)
 

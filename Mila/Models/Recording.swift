@@ -95,7 +95,7 @@ struct Recording: Identifiable, Codable, Hashable {
     /// (RecordingStore handles I/O); NOT encoded into recordings.json so the
     /// metadata blob stays small as the user accumulates recordings.
     var fullText: String
-    /// When non-nil the recording is in the "Recently Deleted" trash.
+    /// When non-nil the recording is in the Trash.
     var deletedAt: Date?
     /// User-assigned folder. nil = unfiled. Flat namespace (no nesting).
     var folder: String?
@@ -114,8 +114,7 @@ struct Recording: Identifiable, Codable, Hashable {
     /// existed (those fall back to the `appName`/`title` substrings).
     var appBundleID: String?
 
-    /// Rolling Live-AI summary captured at the moment recording stopped.
-    /// nil for any recording that ran without Live AI mode active.
+    /// The summary the AI wrote. Nil until it is written.
     var summary: String?
 
     /// Action items surfaced by Live AI during the recording. nil when
@@ -150,8 +149,8 @@ struct Recording: Identifiable, Codable, Hashable {
     var speakerNames: [String: String]
 
     /// Per-recording override of the language the AI summary and action
-    /// items are written in — a `RecordingLanguage` raw value (`"he"` /
-    /// `"en"`). nil means "follow Settings → AI Features → Output language",
+    /// items are written in — a `RecordingLanguage` raw value (`"he"`,
+    /// `"en"`, …). nil means "follow Settings → AI → Output language",
     /// which is what every recording has until the user picks a language
     /// for it from the Summary language menu. Independent of `language`
     /// (the whisper model): a Hebrew meeting can carry an English summary.
@@ -159,13 +158,13 @@ struct Recording: Identifiable, Codable, Hashable {
     /// asked for, not what the transcript happened to be in.
     ///
     /// Read through `summaryLanguageOverride`, which refuses anything that
-    /// is not one of the two known codes.
+    /// is not a code Mila stores.
     var summaryLanguage: String?
 
     /// `summaryLanguage` as a `RecordingLanguage`, or nil when unset OR
     /// unrecognised. Deliberately `init(rawValue:)` rather than
     /// `RecordingLanguage.fromCode`: `fromCode` falls back to Hebrew for any
-    /// unknown string, which would turn a hand-edited `"fr"` in
+    /// unknown string, which would turn a hand-edited `"xx"` in
     /// recordings.json into a silent Hebrew override. Unknown → nil → the
     /// global setting applies (`bugbot-rules/untrusted-persisted-data.md`).
     var summaryLanguageOverride: RecordingLanguage? {
@@ -221,6 +220,9 @@ struct Recording: Identifiable, Codable, Hashable {
         var language: String
         var modelName: String?
         var transcriptionDeferredAt: Date?
+        /// What the AI still had to do. "Re-process" replaces it with a wish
+        /// of its own, which ends with the re-run.
+        var pendingOrganizing: PendingOrganizing?
     }
 
     /// See `RetranscriptionPriorState`. Omitted from recordings.json when nil,
@@ -253,6 +255,10 @@ struct Recording: Identifiable, Codable, Hashable {
     /// `StoredRecording`.
     var untranscribedSpans: [UntranscribedSpan]?
 
+    /// The slides drawn of this conversation (#476), with the stretches of the
+    /// audio that were said to Mila instead of the meeting. nil: never drawn.
+    var visuals: VisualBoard?
+
     /// Why the last transcription pass failed, in words the user can act on
     /// — the server's own refusal ("Remote server returned HTTP 400: …
     /// too large for this model"), a missing model, unusable audio (#376).
@@ -272,6 +278,16 @@ struct Recording: Identifiable, Codable, Hashable {
     /// response, and a 401 from OpenAI quotes the (masked) API key. It is the
     /// user's own failure for their own screen, not an MCP client's data.
     var transcriptionFailureReason: String?
+
+    /// The name and folder the AI still owes this recording. Nil (and left
+    /// out of recordings.json) for every other row. It is Mila's own to-do
+    /// note, so it is neither mirrored in MilaKit nor shared.
+    var pendingOrganizing: PendingOrganizing?
+
+    /// The user typed this name, so processing the recording again keeps it.
+    /// Left out of recordings.json when false, which is also what a row from
+    /// before this existed says.
+    var isNamedByUser = false
 
     /// `transcriptionFailureReason` when it describes the row as it is now:
     /// a failed, not stopped, transcription with a non-blank reason.
@@ -364,6 +380,8 @@ struct Recording: Identifiable, Codable, Hashable {
         language = before.language
         modelName = before.modelName
         transcriptionDeferredAt = before.transcriptionDeferredAt
+        // The new name was to come from the transcript that isn't coming.
+        if pendingOrganizing?.isRedo == true { pendingOrganizing = before.pendingOrganizing }
         return true
     }
 
@@ -399,6 +417,16 @@ struct Recording: Identifiable, Codable, Hashable {
         retranscriptionPriorState = nil
     }
 
+    /// What Mila does with this recording by itself and how it went. Changed
+    /// only through `RecordingStore.setAfterMeeting`, so that a stale copy of
+    /// the recording can't make something go out twice.
+    var afterMeeting: [AfterMeetingItem] = []
+
+    /// The calendar event this is a recording of. Holds the names and
+    /// addresses of everyone invited, so it stays in the app: neither mirrored
+    /// in MilaKit nor shared.
+    var meetingInvite: MeetingInvite?
+
     /// Sentinel stored in `voiceMemoFolderUUID` for memos imported from the
     /// Voice Memos "Unfiled" bucket, which has no real folder UUID. Keeps
     /// "imported from Unfiled" distinguishable from a legacy import whose
@@ -433,7 +461,12 @@ struct Recording: Identifiable, Codable, Hashable {
          retranscriptionPriorState: RetranscriptionPriorState? = nil,
          speakerNameSuggestions: [SpeakerNameSuggestion] = [],
          untranscribedSpans: [UntranscribedSpan]? = nil,
-         transcriptionFailureReason: String? = nil) {
+         transcriptionFailureReason: String? = nil,
+         pendingOrganizing: PendingOrganizing? = nil,
+         visuals: VisualBoard? = nil,
+         afterMeeting: [AfterMeetingItem] = [],
+         isNamedByUser: Bool = false,
+         meetingInvite: MeetingInvite? = nil) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
@@ -462,6 +495,11 @@ struct Recording: Identifiable, Codable, Hashable {
         self.speakerNameSuggestions = speakerNameSuggestions
         self.untranscribedSpans = untranscribedSpans
         self.transcriptionFailureReason = transcriptionFailureReason
+        self.pendingOrganizing = pendingOrganizing
+        self.visuals = visuals
+        self.afterMeeting = afterMeeting
+        self.isNamedByUser = isNamedByUser
+        self.meetingInvite = meetingInvite
     }
 
     var isTrashed: Bool { deletedAt != nil }
@@ -506,7 +544,8 @@ struct Recording: Identifiable, Codable, Hashable {
              summary, actionItems, voiceMemoUniqueID, voiceMemoFolderUUID,
              speakerNames, summaryLanguage, sharedBy, sharedAt, transcriptionDeferredAt,
              retranscriptionPriorState, speakerNameSuggestions,
-             untranscribedSpans, transcriptionFailureReason
+             untranscribedSpans, transcriptionFailureReason, pendingOrganizing, visuals, afterMeeting,
+             isNamedByUser, meetingInvite
         // `fullText` deliberately excluded — lives in a sidecar .txt file.
         // Legacy records that had it inline are decoded via the custom init.
         case fullText
@@ -557,6 +596,15 @@ struct Recording: Identifiable, Codable, Hashable {
         // the explanation under a failed row, never the library.
         self.transcriptionFailureReason = (try? c.decodeIfPresent(String.self,
                                                                   forKey: .transcriptionFailureReason)) ?? nil
+        self.pendingOrganizing = (try? c.decodeIfPresent(PendingOrganizing.self, forKey: .pendingOrganizing)) ?? nil
+        // `try?` for the same all-or-nothing reason.
+        self.visuals = (try? c.decodeIfPresent(VisualBoard.self, forKey: .visuals)) ?? nil
+        // `try?` for the same all-or-nothing reason. Losing it can't cause a
+        // second send: a recording without a list is never sent.
+        self.afterMeeting = (try? c.decodeIfPresent([AfterMeetingItem].self, forKey: .afterMeeting)) ?? []
+        self.isNamedByUser = (try? c.decodeIfPresent(Bool.self, forKey: .isNamedByUser)) ?? false
+        // `try?` for the same all-or-nothing reason.
+        self.meetingInvite = (try? c.decodeIfPresent(MeetingInvite.self, forKey: .meetingInvite)) ?? nil
         // Legacy records still have fullText inline; new records leave it
         // empty here and RecordingStore loads it from the sidecar .txt.
         self.fullText = try c.decodeIfPresent(String.self, forKey: .fullText) ?? ""
@@ -606,6 +654,13 @@ struct Recording: Identifiable, Codable, Hashable {
         // Omitted when nil — every row that never failed — so those encode
         // byte-identically to what the previous release wrote.
         try c.encodeIfPresent(transcriptionFailureReason, forKey: .transcriptionFailureReason)
+        try c.encodeIfPresent(pendingOrganizing, forKey: .pendingOrganizing)
+        try c.encodeIfPresent(visuals, forKey: .visuals)
+        if !afterMeeting.isEmpty {
+            try c.encode(afterMeeting, forKey: .afterMeeting)
+        }
+        if isNamedByUser { try c.encode(true, forKey: .isNamedByUser) }
+        try c.encodeIfPresent(meetingInvite, forKey: .meetingInvite)
         // fullText intentionally omitted — sidecar .txt is the source of truth.
     }
 
@@ -648,6 +703,24 @@ struct Recording: Identifiable, Codable, Hashable {
         guard Recording.meetingAppSources.contains(source) else { return nil }
         return MeetingApp.matching(text: title)
     }
+
+    /// Where it came from, as the lists say it.
+    var sourceName: String {
+        if let app = detectedMeetingApp { return app.info.displayName }
+        if source == .meeting { return "Meeting" }
+        return isImportedFile ? "Imported file" : source.displayName
+    }
+
+    /// Imported files are saved as system audio. What tells them apart is the
+    /// name of the audio file: one Mila recorded is named after the app, or
+    /// "System Audio" for all apps. Parts of a split are named later than the
+    /// recording's date, so they can't tell.
+    private var isImportedFile: Bool {
+        guard source == .systemAudio, appName == nil, appBundleID == nil, sharedBy == nil,
+              !audioFileName.hasPrefix("System Audio "),
+              let named = RecordingStore.mintedDate(ofAudioFileName: audioFileName) else { return false }
+        return named <= createdAt
+    }
 }
 
 /// Categories used by the sidebar.
@@ -663,7 +736,7 @@ enum HistoryCategory: String, CaseIterable, Identifiable, Hashable {
         case .transcriptions:   return "Transcriptions"
         case .meetings:         return "Meetings"
         case .dictations:       return "Dictations"
-        case .recentlyDeleted:  return "Recently Deleted"
+        case .recentlyDeleted:  return "Trash"
         }
     }
     var sfSymbol: String {

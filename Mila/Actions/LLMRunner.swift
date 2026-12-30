@@ -26,20 +26,30 @@ enum LLMFeature: String {
     /// Recording title suggestion (rename sheet's "Suggest", and the
     /// hands-off auto-title in `PostRecordingCoordinator`).
     case name
+    /// Sorting recordings into folders (`FolderSorter`).
+    case folders
     /// The automatic post-transcription summary (`RecordingSummarizer`).
     case summary
-    /// The user-triggered "Send to <tool>" post-recording action.
+    /// What happens after a meeting, and checking the tools it uses.
     case action
     /// Post-recording speaker-name suggestions (`SpeakerNameSuggester`).
     case speakerNames = "speaker-names"
-    /// Live AI's periodic in-meeting tick.
-    case liveAI = "live-ai"
-    /// Settings → AI Provider's "Test" button (the `diagnose` path).
+    /// Drawing a conversation as slides (`VisualsAI`).
+    case visuals
+    /// Settings → AI's "Test" button (the `diagnose` path).
     case settingsTest = "settings-test"
     /// Caller didn't say. Present so adding the parameter couldn't break any
     /// existing call site — a line tagged this way means a caller wasn't
     /// updated, which is itself worth seeing in the log.
     case unspecified
+
+    /// Claude thinks before it answers unless told not to. For a few words
+    /// that took Haiku 20 seconds, 19 of them thinking. Newer models can't
+    /// turn it off.
+    func environment(for tool: LLMTool) -> [String: String] {
+        guard tool == .claude, self == .name || self == .folders else { return [:] }
+        return ["MAX_THINKING_TOKENS": "0"]
+    }
 }
 
 /// Errors surfaced from the CLI invocation. The Settings UI / rename sheet
@@ -57,16 +67,16 @@ enum LLMRunnerError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .toolDisabled:
-            return "No LLM is configured in Settings → AI Provider."
+            return "No LLM is configured in Settings → AI."
         case .executableNotFound(let name):
-            return "Could not find \(name) on PATH. Install it or set the full path in Settings → AI Provider."
+            return "Could not find \(name) on PATH. Install it, or say where it is in Settings → AI, under Advanced."
         case .launchFailed(let err):
             return "Could not launch the LLM CLI: \(err.localizedDescription)"
         case .nonZeroExit(let code, let stderr):
             let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             return "LLM CLI exited with status \(code). \(trimmed)"
         case .timedOut(let seconds):
-            return "LLM CLI did not respond within \(seconds)s. If it's running an agentic task (e.g. calendar lookup), raise the timeout in Settings → AI Provider."
+            return "LLM CLI did not respond within \(seconds)s. If it's running an agentic task (e.g. calendar lookup), make “Give up after” longer in Settings → AI, under Advanced."
         case .emptyOutput:
             return "LLM CLI returned no output. Check the prompt or your CLI's auth."
         case .cancelled:
@@ -117,7 +127,7 @@ enum LLMRunnerError: LocalizedError {
             return """
                 LLM CLI exited with status \(code) \
                 (\(bytes)B of tool output withheld — it can contain the \
-                transcript; see Settings → AI Provider → Test)
+                transcript; see Settings → AI → Test)
                 """
         case .toolDisabled, .executableNotFound, .launchFailed,
              .timedOut, .emptyOutput, .cancelled:
@@ -153,7 +163,7 @@ enum LLMRunnerError: LocalizedError {
     }
 }
 
-/// Everything the Settings → AI Provider test panel needs to explain a run to
+/// Everything the Settings → AI test panel needs to explain a run to
 /// user. Produced by `LLMRunner.diagnose`. Unlike `LLMRunner.run`, nothing is
 /// thrown away on failure: the user sees the exact command, the exit code, and
 /// both streams so they can self-diagnose (or re-run `command` in a terminal).
@@ -192,111 +202,10 @@ struct LLMTestResult: Equatable {
     /// (`httpStatus != nil`). False for pure setup failures (no tool selected,
     /// executable not found, transport couldn't connect).
     var didLaunch: Bool { exitCode != nil || httpStatus != nil }
-}
 
-/// The on-disk artifacts a recording already has, for the *reference*
-/// transcript delivery (issue #179). Nothing here is produced for the LLM's
-/// benefit: these are the `.srt` / `.txt` / audio files `TranscriptionService`
-/// and `RecordingStore` write next to every completed recording anyway, so
-/// referencing them puts no new copy of the user's content on disk.
-///
-/// Every field is optional because none of them is guaranteed to exist at the
-/// moment a run starts: the `.srt` is written after the transcription pass and
-/// is skipped entirely for a recording with no segments, and the `.txt` is
-/// removed when the transcript comes up empty. Use `existing(...)` rather than
-/// the memberwise init so a path that is not actually on disk can never reach a
-/// prompt — a reference the CLI can't open is worse than no reference at all,
-/// because the model then answers from the prompt's framing instead of from
-/// anything that was said.
-struct TranscriptFiles: Equatable {
-    /// The `.srt` sidecar: SubRip cues carrying `00:00:07,000 --> 00:00:14,000`
-    /// timings and, when diarization ran, a `SPEAKER_00: ` prefix per cue. The
-    /// only artifact Mila writes that has timestamps at all.
-    var subtitles: URL?
-    /// The `.txt` sidecar. This is `Recording.fullText` — the plain join, with
-    /// **no** speaker labels (unlike the inlined body, which goes through
-    /// `TranscriptFormatter.plainText`). Offered as the easy-to-read whole-file
-    /// option, and it is the only reference available for a recording that has
-    /// no segments; `subtitles` is the richer one whenever it exists.
-    var plainText: URL?
-    /// The recording's audio. Referenced, never suggested for reading — an LLM
-    /// CLI can't decode it, but an agentic action ("file this recording in
-    /// $SYSTEM") needs to know where it is.
-    var audio: URL?
-
-    /// True when there is nothing to point the model at, which is the signal
-    /// for `LLMRunner.effectiveDelivery` to fall back to inlining.
-    var isEmpty: Bool { subtitles == nil && plainText == nil && audio == nil }
-
-    /// Which references survived, as a stable `+`-joined log token
-    /// (`srt+txt+audio`). Extensions only — a *filename* is derived from the
-    /// recording's title, which Mila generates from the meeting, so it is
-    /// content and does not belong in the unified log. See `redactedCommand`.
-    var logToken: String {
-        var parts: [String] = []
-        if subtitles != nil { parts.append("srt") }
-        if plainText != nil { parts.append("txt") }
-        if audio != nil { parts.append("audio") }
-        return parts.isEmpty ? "none" : parts.joined(separator: "+")
-    }
-
-    /// Keep only the paths that exist on disk *and* have bytes in them. The
-    /// zero-length check matters: `RecordingStore` deletes an emptied sidecar,
-    /// but an interrupted atomic write can still leave a 0-byte file behind,
-    /// and "read this empty file" reads to a model as "nothing was said".
-    static func existing(subtitles: URL? = nil,
-                         plainText: URL? = nil,
-                         audio: URL? = nil,
-                         fileManager: FileManager = .default) -> TranscriptFiles {
-        func usable(_ url: URL?) -> URL? {
-            guard let url else { return nil }
-            guard let size = (try? fileManager.attributesOfItem(atPath: url.path))?[.size] as? NSNumber,
-                  size.int64Value > 0 else { return nil }
-            return url
-        }
-        return TranscriptFiles(subtitles: usable(subtitles),
-                               plainText: usable(plainText),
-                               audio: usable(audio))
-    }
-}
-
-/// How the transcript reaches the model (issue #179).
-///
-/// `inline` is the historical behaviour and stays the default everywhere: the
-/// transcript body is pasted into the prompt argument. It is the only shape
-/// that works for a provider with no filesystem — notably the
-/// OpenAI-compatible HTTP endpoint.
-///
-/// `reference` swaps the body for the paths of files Mila already wrote. It
-/// exists because inlining is lossy in a way that is invisible from inside the
-/// prompt: `TranscriptFormatter.plainText` keeps speaker labels but drops every
-/// timestamp, while the `.srt` sitting next to the audio has both. It also
-/// turns a one-shot paste into something an agent can re-read, seek within and
-/// quote exact times out of — which is the point of the Send-to-LLM action.
-///
-/// A caller only ever *requests* a delivery; what actually happens is decided
-/// by `LLMRunner.effectiveDelivery(_:tool:)`, which downgrades to `inline` for
-/// a tool that cannot read files and for an empty reference set.
-enum TranscriptDelivery: Equatable {
-    case inline
-    case reference(TranscriptFiles)
-
-    /// `delivery=` log token.
-    var logToken: String {
-        switch self {
-        case .inline:    return "inline"
-        case .reference: return "reference"
-        }
-    }
-
-    /// `refs=` log token. `none` for inline, so the pair always reads
-    /// consistently.
-    var refsToken: String {
-        switch self {
-        case .inline:               return "none"
-        case .reference(let files): return files.logToken
-        }
-    }
+    /// It ran without an error and said something. An AI that answers with
+    /// nothing gives no names and no summaries.
+    var works: Bool { succeeded && !stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 }
 
 /// Spawns the configured `claude` or `cursor-agent` binary with the user's
@@ -307,8 +216,6 @@ enum TranscriptDelivery: Equatable {
 /// `cursor-agent -p` only looks at argv and silently asks "what transcript?"
 /// when stdin is closed. Putting the transcript in the prompt is the
 /// portable shape that works for both CLIs without the user having to know.
-/// (`TranscriptDelivery.reference` narrows *what* travels in that argument —
-/// paths instead of the body — but not the mechanism: it is still argv.)
 ///
 /// We deliberately don't try to manage authentication, model selection, or
 /// streaming — both CLIs handle that themselves. Our job is "give the user's
@@ -333,32 +240,11 @@ enum LLMRunner {
     /// transcript. Empty / whitespace-only `summary` is omitted entirely
     /// (we don't want "Summary: (empty)" confusing the model when Live AI
     /// wasn't configured for this recording).
-    ///
-    /// `delivery` selects between pasting the transcript body in (the default,
-    /// unchanged) and naming the on-disk sidecars instead (issue #179). Pass the
-    /// value `effectiveDelivery(_:tool:)` returned, not the caller's raw request
-    /// — this function trusts that the paths it is handed exist and that the
-    /// tool can open them. It stays the ONE place either wire format is built,
-    /// so the format tests cover both modes.
     static func composedPrompt(_ userPrompt: String,
                                transcript: String,
-                               summary: String = "",
-                               delivery: TranscriptDelivery = .inline) -> String {
+                               summary: String = "") -> String {
         let prompt = userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let gist = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if case .reference(let files) = delivery, !files.isEmpty {
-            // Reference mode: the body is deliberately dropped. The summary is
-            // NOT — it is a few hundred characters, it is the gist the model
-            // should read before deciding which file to open, and it may exist
-            // for a recording whose sidecars don't (a Send fired mid-meeting).
-            // Same envelope as inline mode — one `---` under the user's prompt,
-            // blank-line-separated sections after it — so a user who switches
-            // modes doesn't have to re-tune a prompt that says "below".
-            var sections: [String] = []
-            if !gist.isEmpty { sections.append("Summary:\n\(gist)") }
-            sections.append(referenceBlock(files))
-            return "\(prompt)\n\n---\n" + sections.joined(separator: "\n\n")
-        }
         let body = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         if body.isEmpty && gist.isEmpty { return prompt }
         if gist.isEmpty {
@@ -368,59 +254,6 @@ enum LLMRunner {
             return "\(prompt)\n\n---\nSummary:\n\(gist)"
         }
         return "\(prompt)\n\n---\nSummary:\n\(gist)\n\nFull transcript:\n\(body)"
-    }
-
-    /// The path-list half of the reference wire format.
-    ///
-    /// Labels describe the **format**, not the content: "with timestamps" is
-    /// true of every `.srt` Mila writes, whereas "diarized" would be a lie for
-    /// a recording transcribed with diarization off, and the URL alone can't
-    /// tell us which happened. `.srt` is listed first because it is a superset
-    /// of the `.txt` whenever both exist.
-    ///
-    /// The read instruction covers only the transcripts. The audio line sits
-    /// below it, unmentioned, so an agent doesn't spend a tool call trying to
-    /// read an `.m4a` it cannot decode — but an action that has to attach or
-    /// move the recording still knows where it is.
-    static func referenceBlock(_ files: TranscriptFiles) -> String {
-        var lines: [String] = []
-        if let srt = files.subtitles {
-            lines.append("Transcript (SubRip subtitles, with timestamps): \(srt.path)")
-        }
-        if let txt = files.plainText {
-            lines.append("Transcript (plain text): \(txt.path)")
-        }
-        if !lines.isEmpty {
-            lines.append("Read the transcript file(s) above before answering.")
-        }
-        if let audio = files.audio {
-            lines.append("Audio: \(audio.path)")
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    /// What `delivery` will actually do for `tool`, applied once in `run` so
-    /// the prompt builder and the log line can never disagree about it.
-    ///
-    /// Two downgrades to `inline`, both of them "the reference would be a lie":
-    ///
-    /// 1. **A tool with no filesystem.** `.openaiCompatible` is a remote HTTP
-    ///    endpoint; handing it `/Users/…/Foo.srt` sends a path it cannot open
-    ///    and gets back an answer about a meeting it never saw. The Settings UI
-    ///    doesn't offer the mode for that provider — this is the defence in
-    ///    depth behind it, exactly like `run`'s own re-check of the base URL.
-    /// 2. **No usable references.** `TranscriptFiles.existing` filtered every
-    ///    candidate out (transcription hasn't finished, or produced no
-    ///    segments and no text). Inlining whatever body we do have beats
-    ///    sending a prompt that points nowhere.
-    ///
-    /// Both degrade rather than throw: a Send that silently loses timestamps is
-    /// a worse answer, but a Send that fails outright is a lost one.
-    static func effectiveDelivery(_ delivery: TranscriptDelivery,
-                                 tool: LLMTool) -> TranscriptDelivery {
-        guard case .reference(let files) = delivery else { return .inline }
-        guard tool.readsLocalFiles, !files.isEmpty else { return .inline }
-        return delivery
     }
 
     /// Run `tool` with `prompt` + `transcript`. Returns stdout, trimmed.
@@ -435,15 +268,8 @@ enum LLMRunner {
     /// configured) — the wire format collapses to the old transcript-only
     /// shape in that case.
     ///
-    /// `delivery` chooses whether the transcript body is inlined into the
-    /// prompt argument (the default, and the historical behaviour) or replaced
-    /// by the paths of the recording's own sidecars (issue #179). Always pass
-    /// the transcript text as well, even in `.reference` mode: it is what
-    /// `effectiveDelivery`'s fallback inlines when the tool can't read files or
-    /// no sidecar turned out to exist.
-    ///
     /// `extraArgs` are appended verbatim after the tool's standard arguments
-    /// — the user's persisted "Extra args" from Settings → AI Provider (e.g.
+    /// — the user's persisted "Extra args" from Settings → AI (e.g.
     /// `--model …`, a permission flag). Empty for callers that manage their
     /// own args (Live AI pins its own model).
     ///
@@ -458,7 +284,6 @@ enum LLMRunner {
                     prompt: String,
                     transcript: String,
                     summary: String = "",
-                    delivery: TranscriptDelivery = .inline,
                     executablePathOverride: String?,
                     model: String? = nil,
                     session: LLMSession = .none,
@@ -477,7 +302,11 @@ enum LLMRunner {
                     jsonMode: Bool = false,
                     temperature: Double? = nil,
                     transport: OpenAITransport? = nil,
-                    feature: LLMFeature = .unspecified) async throws -> String {
+                    feature: LLMFeature = .unspecified,
+                    // Nothing unless a caller asks: the transcript is text
+                    // from other people. See `ToolAccess`.
+                    access: ToolAccess = .none,
+                    olderProgram: Bool = false) async throws -> String {
         guard tool != .none else {
             logSetupFailure(feature: feature, tool: tool,
                             error: LLMRunnerError.toolDisabled)
@@ -486,11 +315,7 @@ enum LLMRunner {
 
         // OpenAI-compatible HTTP path — handled before any CLI resolution, so
         // `executablePathOverride` / `session` / `extraArgs` (CLI-only) are
-        // irrelevant here. `delivery` is deliberately NOT forwarded either: a
-        // remote endpoint cannot open `/Users/…/Foo.srt`, so this path always
-        // sends the transcript inline (issue #179). `effectiveDelivery` encodes
-        // the same rule for anyone composing a prompt without going through
-        // here. Defense in depth: `run` has no `LLMSettings`, so it
+        // irrelevant here. Defense in depth: `run` has no `LLMSettings`, so it
         // re-checks the base-URL readiness gate the Settings UI also enforces
         // via `isConfigured` — a nil/empty base URL can't send anything.
         if tool == .openaiCompatible {
@@ -526,21 +351,16 @@ enum LLMRunner {
             logSetupFailure(feature: feature, tool: tool, error: error)
             throw error
         }
-        // Resolve the delivery ONCE, here: the prompt below and the log line
-        // after it must describe the same run, and the downgrade rules live in
-        // `effectiveDelivery` rather than being re-derived at each use.
-        let resolvedDelivery = effectiveDelivery(delivery, tool: tool)
         let fullPrompt = composedPrompt(prompt,
                                         transcript: transcript,
-                                        summary: summary,
-                                        delivery: resolvedDelivery)
-        let arguments = tool.arguments(prompt: fullPrompt,
-                                       model: model,
-                                       session: session) + extraArgs
+                                        summary: summary)
+        let launch = try access.launch(tool: tool, prompt: fullPrompt, model: model, session: session,
+                                       extraArgs: extraArgs, olderProgram: olderProgram)
+        let arguments = launch.arguments
         let command = redactedCommand(executable: executable,
                                       arguments: arguments,
                                       prompt: fullPrompt,
-                                      extraArgsCount: extraArgs.count)
+                                      extraArgsCount: launch.addedCount)
         let started = Date()
         logRunStart(feature: feature,
                     tool: tool,
@@ -552,7 +372,6 @@ enum LLMRunner {
                     summaryChars: summary.count,
                     transcriptChars: transcript.count,
                     composedChars: fullPrompt.count,
-                    delivery: resolvedDelivery,
                     timeout: timeout,
                     command: command)
         // ProcessHandle bridges Swift task cancellation to the underlying
@@ -563,58 +382,95 @@ enum LLMRunner {
         // cancel call on the Task fires `onCancel` below, which terminates
         // the live child.
         let handle = ProcessHandle()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                // A thread of its own: `executeProcess` blocks for the whole
-                // life of the child, and a pooled thread parked there starves
-                // everything else queued behind it (issue #246).
-                BlockingWork.onDedicatedThread(named: "io.island.mila.llm.run") {
-                    do {
-                        let outcome = try executeProcess(executable: executable,
-                                                         arguments: arguments,
-                                                         timeout: timeout,
-                                                         handle: handle)
-                        // Log the FULL outcome — exit code, stderr tail, byte
-                        // counts — before the throw below collapses it into a
-                        // single localized sentence. This is the "route real
-                        // runs through the capture `diagnose` uses" half of
-                        // issue #175: `run`'s contract still throws, but the
-                        // exit code and stderr no longer vanish with it.
-                        logRunEnd(feature: feature,
-                                  tool: tool,
-                                  outcome: outcome,
-                                  duration: Date().timeIntervalSince(started),
-                                  timeout: timeout,
-                                  command: command)
-                        // The Swift Task that drove us was cancelled mid-flight
-                        // — `handle` SIGTERM'd the process, so the user-visible
-                        // truth is "we cancelled it", not "the CLI crashed".
-                        if outcome.cancelled {
-                            continuation.resume(throwing: LLMRunnerError.cancelled)
-                        } else if outcome.timedOut {
-                            continuation.resume(throwing: LLMRunnerError.timedOut(seconds: Int(timeout.rounded(.up))))
-                        } else if outcome.exitCode != 0 {
-                            continuation.resume(throwing: LLMRunnerError.nonZeroExit(
-                                code: outcome.exitCode,
-                                stderr: outcome.stderr.isEmpty ? outcome.stdout : outcome.stderr))
-                        } else {
-                            continuation.resume(returning: outcome.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+        do {
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    // A thread of its own: `executeProcess` blocks for the whole
+                    // life of the child, and a pooled thread parked there starves
+                    // everything else queued behind it (issue #246).
+                    BlockingWork.onDedicatedThread(named: "io.island.mila.llm.run") {
+                        do {
+                            let outcome = try executeProcess(executable: executable,
+                                                             arguments: arguments,
+                                                             timeout: timeout,
+                                                             handle: handle,
+                                                             environment: feature.environment(for: tool)
+                                                                 .merging(launch.environment) { $1 })
+                            // Log the FULL outcome — exit code, stderr tail, byte
+                            // counts — before the throw below collapses it into a
+                            // single localized sentence. This is the "route real
+                            // runs through the capture `diagnose` uses" half of
+                            // issue #175: `run`'s contract still throws, but the
+                            // exit code and stderr no longer vanish with it.
+                            logRunEnd(feature: feature,
+                                      tool: tool,
+                                      outcome: outcome,
+                                      duration: Date().timeIntervalSince(started),
+                                      timeout: timeout,
+                                      command: command)
+                            // The Swift Task that drove us was cancelled mid-flight
+                            // — `handle` SIGTERM'd the process, so the user-visible
+                            // truth is "we cancelled it", not "the CLI crashed".
+                            if outcome.cancelled {
+                                continuation.resume(throwing: LLMRunnerError.cancelled)
+                            } else if outcome.timedOut {
+                                continuation.resume(throwing: LLMRunnerError.timedOut(seconds: Int(timeout.rounded(.up))))
+                            } else if outcome.exitCode != 0 {
+                                continuation.resume(throwing: LLMRunnerError.nonZeroExit(
+                                    code: outcome.exitCode,
+                                    stderr: failureText(stdout: outcome.stdout, stderr: outcome.stderr)))
+                            } else {
+                                continuation.resume(returning: outcome.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+                            }
+                        } catch {
+                            // Only `launchFailed` reaches here (the executable
+                            // resolved but `Process.run()` refused).
+                            logLaunchFailure(feature: feature,
+                                             tool: tool,
+                                             duration: Date().timeIntervalSince(started),
+                                             command: command,
+                                             error: error)
+                            continuation.resume(throwing: error)
                         }
-                    } catch {
-                        // Only `launchFailed` reaches here (the executable
-                        // resolved but `Process.run()` refused).
-                        logLaunchFailure(feature: feature,
-                                         tool: tool,
-                                         duration: Date().timeIntervalSince(started),
-                                         command: command,
-                                         error: error)
-                        continuation.resume(throwing: error)
                     }
                 }
+            } onCancel: {
+                handle.terminate()
             }
-        } onCancel: {
-            handle.terminate()
+        } catch LLMRunnerError.nonZeroExit(_, let stderr)
+            where access == .none && !olderProgram && stderr.contains("unknown option") {
+            // An older program that doesn't know a flag yet. Never without
+            // limits: if it doesn't know these either, the run fails.
+            return try await run(tool: tool, prompt: prompt, transcript: transcript, summary: summary,
+                                 executablePathOverride: executablePathOverride, model: model,
+                                 session: session, extraArgs: extraArgs, timeout: timeout,
+                                 feature: feature, olderProgram: true)
         }
+    }
+
+    /// What a program said about its failure. Claude's note about a model
+    /// newer than itself is not that, and would hide the real reason, which
+    /// Claude prints on the other stream.
+    static func failureText(stdout: String, stderr: String) -> String {
+        let lines = stderr.components(separatedBy: "\n").filter { !$0.contains("[claude-code:unrecognized_model]") }
+        let said = lines.joined(separator: "\n")
+        return said.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? stdout : said
+    }
+
+    /// Whether a program failed because of the model it was asked for: a
+    /// version, plan or company setup that doesn't have it.
+    static func refusedModel(_ error: Error) -> Bool {
+        guard case LLMRunnerError.nonZeroExit(_, let output) = error, !LLMSettings.isUsageLimit(error) else { return false }
+        // The ends only: some programs print the whole prompt back, and
+        // Cursor lists every model it has after the first words.
+        let words = [output.prefix(400), output.suffix(400)].joined(separator: "\n").lowercased()
+        let phrases = ["issue with the selected model", "cannot use this model", "named models unavailable",
+                       "modelnotfound", "requested entity was not found", "model identifier is invalid",
+                       "does not support this model", "restricts model selection", "outside your aws region"]
+        return phrases.contains { words.contains($0) }
+            || words.range(of: #"\bmodel\b[^\n]{0,200}(not found|not available|isn't available|not a recognized|isn't recognized|is restricted)"#,
+                           options: .regularExpression) != nil
+            || words.range(of: #"(opus|sonnet|haiku|fable)[^\n]{0,40} is not available"#, options: .regularExpression) != nil
     }
 
     /// HTTP path for `tool == .openaiCompatible`: build the
@@ -756,7 +612,7 @@ enum LLMRunner {
 
     /// Run the configured CLI like `run` does, but never throw — capture the
     /// exact command line, exit code, stdout, and stderr and hand them all
-    /// back so the Settings → AI Provider test panel can show precisely what
+    /// back so the Settings → AI test panel can show precisely what
     /// happened. This is the "why isn't my LLM working?" debugging path: the
     /// returned `command` is copy-pasteable into a terminal so the user can
     /// reproduce the run themselves.
@@ -783,7 +639,8 @@ enum LLMRunner {
                          openAIAPIKey: String? = nil,
                          jsonMode: Bool = false,
                          transport: OpenAITransport? = nil,
-                         feature: LLMFeature = .settingsTest) async -> LLMTestResult {
+                         feature: LLMFeature = .settingsTest,
+                         olderProgram: Bool = false) async -> LLMTestResult {
         guard tool != .none else {
             logSetupFailure(feature: feature, tool: tool,
                             error: LLMRunnerError.toolDisabled)
@@ -811,7 +668,15 @@ enum LLMRunner {
             return LLMTestResult(setupError: msg)
         }
         let fullPrompt = composedPrompt(prompt, transcript: transcript, summary: summary)
-        let args = tool.arguments(prompt: fullPrompt, model: model) + extraArgs
+        // The check runs like the real thing: without tools.
+        let launch: ToolAccess.Launch
+        do {
+            launch = try ToolAccess.none.launch(tool: tool, prompt: fullPrompt, model: model, session: .none,
+                                                extraArgs: extraArgs, olderProgram: olderProgram)
+        } catch {
+            return LLMTestResult(setupError: error.localizedDescription)
+        }
+        let args = launch.arguments
         // The panel's copy-pasteable command keeps the real prompt — it is
         // shown only to the user who owns the transcript, in their own UI. The
         // *logged* command is the redacted twin below; the two must not be
@@ -820,7 +685,7 @@ enum LLMRunner {
         let loggedCommand = redactedCommand(executable: executable,
                                             arguments: args,
                                             prompt: fullPrompt,
-                                            extraArgsCount: extraArgs.count)
+                                            extraArgsCount: launch.addedCount)
         let start = Date()
         logRunStart(feature: feature,
                     tool: tool,
@@ -832,19 +697,14 @@ enum LLMRunner {
                     summaryChars: summary.count,
                     transcriptChars: transcript.count,
                     composedChars: fullPrompt.count,
-                    // The Settings test panel runs against its own editable
-                    // sample transcript, not a recording, so there are no
-                    // sidecars to reference — this path is inline by
-                    // construction rather than by choice.
-                    delivery: .inline,
                     timeout: timeout,
                     command: loggedCommand)
         // Bridge Task cancellation to the child process, same as `run` — if
         // the test is cancelled (Settings closed, a newer run started), SIGTERM
         // the CLI instead of leaving it alive until the timeout.
         let handle = ProcessHandle()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<LLMTestResult, Never>) in
                 // See `run` above — `executeProcess` blocks, so it must not
                 // hold a shared pool thread (issue #246).
                 BlockingWork.onDedicatedThread(named: "io.island.mila.llm.diagnose") {
@@ -853,7 +713,8 @@ enum LLMRunner {
                         let outcome = try executeProcess(executable: executable,
                                                          arguments: args,
                                                          timeout: timeout,
-                                                         handle: handle)
+                                                         handle: handle,
+                                                         environment: launch.environment)
                         logRunEnd(feature: feature,
                                   tool: tool,
                                   outcome: outcome,
@@ -886,10 +747,14 @@ enum LLMRunner {
         } onCancel: {
             handle.terminate()
         }
+        guard !olderProgram, result.stderr.contains("unknown option") else { return result }
+        return await diagnose(tool: tool, prompt: prompt, transcript: transcript, summary: summary,
+                              extraArgs: extraArgs, executablePathOverride: executablePathOverride,
+                              model: model, timeout: timeout, feature: feature, olderProgram: true)
     }
 
     /// Non-throwing HTTP diagnostic for `tool == .openaiCompatible` — the
-    /// "test" path the Settings → AI Provider panel uses to explain an endpoint
+    /// "test" path the Settings → AI panel uses to explain an endpoint
     /// to the user. Mirrors `runOpenAICompatible`'s request building but,
     /// because `diagnose` never throws, captures every outcome into the
     /// `LLMTestResult` fields: `url`/`requestBody`/`httpStatus` for the request
@@ -910,7 +775,7 @@ enum LLMRunner {
         guard !trimmedBase.isEmpty else {
             return LLMTestResult(
                 setupError: LLMRunnerError.toolDisabled.errorDescription
-                    ?? "No OpenAI endpoint is configured in Settings → AI Provider.")
+                    ?? "The model has no address yet. Add it in Settings → AI.")
         }
         // `makeRequest` throws `invalidEndpoint` for a malformed base URL
         // (issue celarent7/mila#1). `diagnose` never throws, so surface it as
@@ -1106,18 +971,7 @@ enum LLMRunner {
     /// payload keeps the shape diagnosable without publishing the payload.
     /// Two things get redacted:
     ///
-    /// 1. **The composed prompt.** Under the default `inline` delivery this is
-    ///    the meeting transcript, verbatim. Under `reference` delivery (issue
-    ///    #179) the body is gone — but the argument is *not* thereby neutral,
-    ///    which is the trap: it still carries the Live-AI summary, and it
-    ///    carries the sidecar paths, whose filenames Mila derives from the
-    ///    recording's title, which the LLM generated from the meeting. A run
-    ///    log full of `…/Q3 layoffs — legal review.srt` leaks the same thing
-    ///    the transcript would, one line at a time. So the placeholder holds in
-    ///    both modes, and the thing the reference mode actually made
-    ///    un-diagnosable — "did it send paths or the body, and which files?" —
-    ///    is answered by the `delivery=` / `refs=` tokens on the start line,
-    ///    which name extensions and never filenames.
+    /// 1. **The composed prompt.** It is the meeting transcript, verbatim.
     /// 2. **The values of the user's own "Extra args"** (the trailing
     ///    `extraArgsCount` tokens). These are free text from Settings → AI
     ///    Provider and people do put credentials in them — `--api-key sk-…`,
@@ -1199,7 +1053,7 @@ enum LLMRunner {
     /// glance: exit code, stderr/stdout byte counts, duration, and the
     /// redacted command. "exit 1, 4 KB of stderr" is the triage signal; the
     /// bytes themselves are available to the user who asks for them, via
-    /// Settings → AI Provider's test panel (which shows full stderr in the
+    /// Settings → AI's test panel (which shows full stderr in the
     /// UI, at the user's request) or by enabling private-data logging.
     static func stderrTail(_ stderr: String, limit: Int = stderrLogLimit) -> String {
         let flattened = stderr
@@ -1222,15 +1076,6 @@ enum LLMRunner {
     /// to catch, and the path is useless when redacted. It can contain the
     /// account's short name — the same exposure the pre-existing sandbox-path
     /// line already accepts.
-    ///
-    /// `delivery=` / `refs=` are the counterpart for issue #179. The
-    /// transcript's *path* can't be logged (it embeds the recording title — see
-    /// `redactedCommand`), so these say the shape instead: `delivery=reference
-    /// refs=srt+txt+audio` versus `delivery=inline refs=none`. That is enough
-    /// to tell the two failures apart — "the mode is on but silently fell back
-    /// to inlining because the `.srt` wasn't written yet" reads as
-    /// `delivery=inline` with a non-zero `transcript=`, while a genuine
-    /// reference run shows `transcript=` bytes that never left the machine.
     static func logRunStart(feature: LLMFeature,
                             tool: LLMTool,
                             executable: URL,
@@ -1241,7 +1086,6 @@ enum LLMRunner {
                             summaryChars: Int,
                             transcriptChars: Int,
                             composedChars: Int,
-                            delivery: TranscriptDelivery,
                             timeout: TimeInterval,
                             command: String) {
         llmRunnerLog.notice("""
@@ -1255,8 +1099,6 @@ enum LLMRunner {
             summary=\(summaryChars, privacy: .public)c \
             transcript=\(transcriptChars, privacy: .public)c \
             composed=\(composedChars, privacy: .public)c \
-            delivery=\(delivery.logToken, privacy: .public) \
-            refs=\(delivery.refsToken, privacy: .public) \
             timeout=\(Int(timeout.rounded(.up)), privacy: .public)s
             """)
         // The redacted argv is `debug`: it repeats what the start line already
@@ -1287,6 +1129,7 @@ enum LLMRunner {
         let common = """
             feature=\(feature.rawValue) tool=\(tool.rawValue) \
             exit=\(outcome.exitCode) duration=\(durationTag(duration))s \
+            first-output=\(outcome.firstOutput.map { durationTag($0) + "s" } ?? "none") \
             stdout=\(outcome.stdout.utf8.count)B stderr=\(outcome.stderr.utf8.count)B
             """
         if outcome.cancelled {
@@ -1380,12 +1223,16 @@ enum LLMRunner {
         let exitCode: Int32
         let timedOut: Bool
         let cancelled: Bool
+        /// Seconds from the launch to the first byte of stdout. Tells a slow
+        /// start from a slow answer. nil when nothing came.
+        var firstOutput: TimeInterval?
     }
 
-    private static func executeProcess(executable: URL,
-                                       arguments: [String],
-                                       timeout: TimeInterval,
-                                       handle: ProcessHandle) throws -> ProcessOutcome {
+    static func executeProcess(executable: URL,
+                               arguments: [String],
+                               timeout: TimeInterval,
+                               handle: ProcessHandle,
+                               environment: [String: String] = [:]) throws -> ProcessOutcome {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
@@ -1394,7 +1241,7 @@ enum LLMRunner {
         // to, but AUGMENT PATH so node-shebang CLIs find their interpreter.
         // Spawning a Process from a sandboxed-style minimal environment
         // surprises users whose claude/cursor wrappers source nvm/asdf/etc.
-        process.environment = childEnvironment(for: executable)
+        process.environment = childEnvironment(for: executable).merging(environment) { $1 }
 
         // CRITICAL: spawn in a directory Mila owns that holds nothing — never
         // $HOME, `/`, or a user folder. macOS attributes any file access by the
@@ -1447,6 +1294,7 @@ enum LLMRunner {
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
 
+        let launched = DispatchTime.now()
         do {
             try process.run()
         } catch {
@@ -1476,6 +1324,7 @@ enum LLMRunner {
         // arrived so far without racing a still-blocked reader.
         let outBox = OSAllocatedUnfairLock(initialState: Data())
         let errBox = OSAllocatedUnfairLock(initialState: Data())
+        let firstOutput = OSAllocatedUnfairLock<TimeInterval?>(initialState: nil)
         let group = DispatchGroup()
         for (pipe, box) in [(stdoutPipe, outBox), (stderrPipe, errBox)] {
             group.enter()
@@ -1487,9 +1336,15 @@ enum LLMRunner {
             let stream = pipe === stdoutPipe ? "stdout" : "stderr"
             BlockingWork.onDedicatedThread(named: "io.island.mila.llm.drain.\(stream)") {
                 let handle = pipe.fileHandleForReading
+                var isFirst = stream == "stdout"
                 while true {
                     let chunk = handle.availableData   // blocks until data or EOF
                     if chunk.isEmpty { break }
+                    if isFirst {
+                        isFirst = false
+                        let nanoseconds = DispatchTime.now().uptimeNanoseconds - launched.uptimeNanoseconds
+                        firstOutput.withLock { $0 = Double(nanoseconds) / 1_000_000_000 }
+                    }
                     box.withLock { $0.append(chunk) }
                 }
                 group.leave()
@@ -1640,7 +1495,8 @@ enum LLMRunner {
                               // is running.
                               exitCode: (timedOut || cancelled) ? -1 : process.terminationStatus,
                               timedOut: timedOut,
-                              cancelled: cancelled)
+                              cancelled: cancelled,
+                              firstOutput: firstOutput.withLock { $0 })
     }
 
     /// The process group `pid` leads, or nil when it does not lead one.
@@ -1752,7 +1608,7 @@ enum LLMRunner {
     ///     crash or a force-quit too.
     ///   * An artifact an invocation writes here is therefore visible only to
     ///     invocations whose lifetime **overlaps** it. A later, non-overlapping
-    ///     call — a different recording's summary, a Settings → AI Provider
+    ///     call — a different recording's summary, a Settings → AI
     ///     test — never sees it.
     ///
     /// What it is **not**: a private directory per invocation. Concurrent
@@ -1933,7 +1789,7 @@ enum LLMRunner {
     /// or the button did nothing they can see.
     ///
     /// The explicit override still wins over both, and that is deliberate. It
-    /// is a path the user typed into Settings → AI Provider → Executable,
+    /// is a path the user typed into Settings → AI → Executable,
     /// which is Mila's own "run this one instead" control; a managed install
     /// that silently overrode it would make that field impossible to use and
     /// would break the documented escape hatch for custom installs and shims.

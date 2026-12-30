@@ -1,19 +1,11 @@
 import Foundation
 import Combine
 
-/// Persisted settings for the Live AI mode (split-pane recording with a
-/// background LLM loop emitting action items). Off by default — even with
-/// the toggle on, the feature only activates when the user has configured
-/// the upstream LLM CLI in `LLMSettings` (so `isLiveAIReady` requires both).
+/// Settings for the live transcript, and for how the AI writes: its language,
+/// the summary prompt and the notes for the current meeting.
 ///
-/// Two cost dials live here so power users can shave dollars without
-/// touching code: which model the CLI is asked to use (default = the
-/// cheapest current Claude / Cursor model), and the minimum spacing
-/// between LLM calls (`llmMinIntervalSeconds`, default 20 s). The LLM
-/// feed itself is event-driven — it fires whenever new transcript
-/// lands — so without a floor it can spawn a `claude` subprocess every
-/// few seconds in VAD mode. The interval caps that to at most one call
-/// per N seconds.
+/// "Live AI" is the feature's old name. The keys keep it, because
+/// configuration profiles and `.milaconfig` files use them.
 @MainActor
 final class LiveAISettings: ObservableObject {
     // `enabled` and `model` are manageable by a configuration profile
@@ -32,8 +24,10 @@ final class LiveAISettings: ObservableObject {
         }
     }
 
-    /// `enabled`'s change publisher (fires on willSet, like `$enabled` did).
-    var enabledPublisher: Published<Bool>.Publisher { $storedEnabled }
+    /// Drawing a conversation is what is left of "Live AI", so an organization
+    /// that turned Live AI off doesn't get it. The user's own old switch
+    /// doesn't count: drawings are made only on a click.
+    var allowsVisuals: Bool { managed.liveAIEnabled != false }
 
     /// The administrator-forced fields, if any. Empty (`ManagedSettings.empty`)
     /// unless `MilaApp` passes the system's managed preferences. Only
@@ -69,19 +63,6 @@ final class LiveAISettings: ObservableObject {
         didSet { defaults.set(chunkSeconds, forKey: Keys.chunkSeconds) }
     }
 
-    /// Minimum spacing, in seconds, between Live AI LLM calls. The feed
-    /// loop wakes on every new transcript segment (every few seconds in
-    /// VAD mode), and each call spawns a fresh `claude` / `cursor-agent`
-    /// subprocess — so back-to-back ticks pegged CPU on long recordings.
-    /// This is a floor measured from the START of the previous call: at
-    /// most one call begins per `llmMinIntervalSeconds`. The final
-    /// stop-time flush bypasses it so the saved summary always covers up
-    /// to stop. 0 disables the floor (legacy "fire as fast as segments
-    /// arrive" behaviour).
-    @Published var llmMinIntervalSeconds: Double {
-        didSet { defaults.set(llmMinIntervalSeconds, forKey: Keys.llmMinInterval) }
-    }
-
     /// When true, the live transcriber routes audio through a VAD
     /// instead of cutting on a fixed time interval. Whisper runs once
     /// per detected utterance (on silence ≥400ms), capped at 25s for
@@ -107,8 +88,8 @@ final class LiveAISettings: ObservableObject {
     }
 
     /// When true, the recording UI stays on the Home screen (just a
-    /// Stop button) instead of switching to the LiveAIRecordingView's
-    /// split pane. Transcription + summary continue to run in the
+    /// Stop button) instead of switching to the
+    /// live page (`LiveRecordingView`). Transcription + summary continue to run in the
     /// background and are saved when the recording stops. Useful for
     /// lower-power Macs (MacBook Air etc.) where the live pane's
     /// continuous rendering competes with whisper for CPU.
@@ -150,28 +131,10 @@ final class LiveAISettings: ObservableObject {
         didSet { defaults.set(speakerSimilarityThreshold, forKey: Keys.simThreshold) }
     }
 
-    /// System prompt sent to the CLI on every tick. Asks the model to emit
-    /// a STRICT JSON object containing a rolling summary plus a list of
-    /// action items so we can parse without a free-text regex. The
-    /// prompt also defines wake-word semantics: anything the speaker
-    /// says directly to "Mila" (or "מילה") becomes an item tagged
-    /// `source: "voice_command"`.
-    ///
-    /// The literal token `{{LANGUAGE}}` in the prompt is replaced at
-    /// send time with the user's chosen output language ("English" or
-    /// "Hebrew"). Two reasons it lives in the prompt rather than as an
-    /// instruction layered on top: (1) it makes the prompt itself
-    /// editable in Settings without losing the language directive, and
-    /// (2) keeping the substitution token visible reminds users not to
-    /// strip it when customising.
-    @Published var prompt: String {
-        didSet { defaults.set(prompt, forKey: Keys.prompt) }
-    }
-
     /// Background notes for the CURRENT meeting only — an agenda, a list
     /// of attendees, acronyms the model won't know. Injected into every
-    /// Live AI tick as a clearly-labelled non-transcript block (see
-    /// `LiveAISession.promptWithContext`) and cleared by
+    /// summary as a clearly-labelled non-transcript block (see
+    /// `AIAnswer.prompt(_:withNotes:)`) and cleared by
     /// `QuickActionsController.stopRecording` when the recording ends.
     ///
     /// Deliberately NOT persisted to `UserDefaults` and deliberately not
@@ -183,7 +146,9 @@ final class LiveAISettings: ObservableObject {
     /// action items lifted straight from the stale agenda (stamped
     /// `timestamp_seconds: 0`, since they were never said out loud).
     /// In-memory + cleared-at-stop means a meeting's context can never
-    /// outlive the meeting, even across an app relaunch.
+    /// reach another meeting, even across an app relaunch: after a quit
+    /// during a recording, `RecordingNote` gives it to that recording's
+    /// summary and never back to this field.
     @Published var meetingContext: String = ""
 
     /// Output language for the LLM's summary and action items.
@@ -192,6 +157,9 @@ final class LiveAISettings: ObservableObject {
     @Published var outputLanguage: OutputLanguage {
         didSet { defaults.set(outputLanguage.rawValue, forKey: Keys.outputLanguage) }
     }
+
+    /// Whether this Mac is fast enough on its own, before the user's override.
+    var isHardwareCapable: Bool { capabilities.isLiveAIRecommended }
 
     /// Whether Live AI's live-transcript / action-items pane should be
     /// offered on this hardware. False on MacBook Air (whisper +
@@ -240,33 +208,32 @@ final class LiveAISettings: ObservableObject {
         didSet { defaults.set(summaryPrompt, forKey: Keys.summaryPrompt) }
     }
 
-    enum OutputLanguage: String, CaseIterable, Identifiable {
-        case auto = "auto"
-        case english = "en"
-        case hebrew = "he"
+    /// `auto` is the language that was spoken, the right default since most
+    /// users won't change the setting and a meeting in Hebrew shouldn't get
+    /// English action items.
+    enum OutputLanguage: RawRepresentable, Hashable, Identifiable {
+        case auto
+        case language(RecordingLanguage)
 
+        static let english = OutputLanguage.language(.english)
+        static let hebrew = OutputLanguage.language(.hebrew)
+
+        init?(rawValue: String) {
+            if rawValue == "auto" { self = .auto; return }
+            guard let language = RecordingLanguage(rawValue: rawValue) else { return nil }
+            self = .language(language)
+        }
+
+        var rawValue: String { language?.rawValue ?? "auto" }
         var id: String { rawValue }
 
-        /// Name we substitute into the prompt's `{{LANGUAGE}}` slot. For
-        /// `.auto` we tell the LLM to match whichever language the
-        /// transcript itself is in — that's the right default since
-        /// most users won't change the setting and a meeting in Hebrew
-        /// shouldn't get English action items.
-        var promptName: String {
-            switch self {
-            case .auto:    return "the same language as the transcript below"
-            case .english: return "English"
-            case .hebrew:  return "Hebrew"
-            }
+        /// Nil for `auto`.
+        var language: RecordingLanguage? {
+            if case .language(let language) = self { return language }
+            return nil
         }
 
-        var displayName: String {
-            switch self {
-            case .auto:    return "Auto"
-            case .english: return "English"
-            case .hebrew:  return "Hebrew"
-            }
-        }
+        var displayName: String { language?.displayName ?? "Auto" }
     }
 
     private let defaults: UserDefaults
@@ -295,7 +262,6 @@ final class LiveAISettings: ObservableObject {
         // 0 is also the legitimate "disable the floor" value — so use a
         // sentinel via object(forKey:) to tell "never set" (→ 20) apart
         // from "user explicitly chose 0".
-        self.llmMinIntervalSeconds = (defaults.object(forKey: Keys.llmMinInterval) as? Double) ?? 20.0
         // Default ON: users who never touched the toggle get the
         // cleaner-boundary VAD path. Explicit false is preserved.
         self.useVAD = defaults.object(forKey: Keys.useVAD) as? Bool ?? true
@@ -326,7 +292,6 @@ final class LiveAISettings: ObservableObject {
             defaults.set(migrated, forKey: Keys.simThreshold)
             defaults.set(true, forKey: Keys.simThresholdMigrated)
         }
-        self.prompt = defaults.string(forKey: Keys.prompt) ?? Self.defaultPrompt
         let langRaw = defaults.string(forKey: Keys.outputLanguage) ?? OutputLanguage.auto.rawValue
         self.outputLanguage = OutputLanguage(rawValue: langRaw) ?? .auto
         // Migrate users still on the pre-1.8.x concise default up to the
@@ -348,50 +313,6 @@ final class LiveAISettings: ObservableObject {
     /// on cursor-agent can override in Settings if their CLI accepts
     /// a different model name.
     static let defaultModel = "claude-sonnet-4-6"
-
-    /// The default prompt. Idempotent: we re-send the full growing
-    /// transcript on every tick and the model re-emits the FULL list
-    /// (plus the latest rolling summary) every time, so the UI always
-    /// gets a complete snapshot. Dedup happens in Swift via the `id`
-    /// field on each item.
-    ///
-    /// `{{LANGUAGE}}` is substituted with the user's chosen output
-    /// language at send time. If a user removes it from a custom prompt
-    /// the LLM falls back to whatever language the transcript itself
-    /// is in — fine for matching the conversation, but the user picked
-    /// a setting for a reason, so we keep the substitution token in
-    /// the default text.
-    static let defaultPrompt = """
-You are Mila, a live meeting assistant. Output everything in {{LANGUAGE}}.
-
-You are called repeatedly as a live meeting unfolds. Each call gives
-you additional transcript. Your response REPLACES the entire panel
-the user sees, so you MUST output the COMPLETE current state on
-every single call:
-  • The FULL list of action items — every one you have ever
-    identified, not just the new ones.
-  • The FULL rolling summary — refresh and rewrite it to cover the
-    whole conversation so far, not just the latest chunk.
-
-Treat every response as if the previous response no longer exists.
-Do not assume the user retains anything from earlier calls. Repeat
-every action item, with its stable id, in every reply. If you
-realise an earlier item was wrong, simply omit it (the user's panel
-will reflect that). If you want to update an item, re-emit it with
-the SAME id and new text. If the speaker repeats themselves, the
-item still appears exactly ONCE.
-
-An action item is:
-- A concrete task someone committed to do (with or without a deadline).
-- An explicit instruction directed at you (e.g. "Mila, add ..." or in Hebrew "מילה, הוסף..."). Tag those with source: "voice_command".
-
-OUTPUT FORMAT: respond with ONLY a JSON object on a single line — no \
-preamble, no Markdown, no trailing text:
-{"summary": "...", "items": [{"id": "stable-slug", "text": "...", "speaker": "SPEAKER_00" or null, "timestamp_seconds": 0, "source": "inferred" or "voice_command"}]}
-
-If the call has just started and there is no transcript yet, output \
-{"summary": "", "items": []}.
-"""
 
     /// Default one-shot summary prompt. Plain-text, meeting-style — this
     /// runs ONCE against the full transcript after a recording finishes, so
@@ -444,7 +365,6 @@ the content.
         static let enabled = "liveAI.enabled"
         static let model = "liveAI.model"
         static let chunkSeconds = "liveAI.chunkSeconds"
-        static let llmMinInterval = "liveAI.llmMinIntervalSeconds"
         static let useVAD = "liveAI.useVAD"
         static let useNeuralVAD = "liveAI.useNeuralVAD"
         static let backgroundMode = "liveAI.backgroundMode"
@@ -452,16 +372,12 @@ the content.
         static let forceLowEnd = "liveAI.forceOnLowEndHardware"
         static let simThreshold = "liveAI.speakerSimilarityThreshold"
         static let simThresholdMigrated = "liveAI.speakerSimilarityThreshold.migrated"
-        static let prompt = "liveAI.prompt"
         static let outputLanguage = "liveAI.outputLanguage"
         static let summaryPrompt = "liveAI.summaryPrompt"
     }
 }
 
-/// One action item surfaced by `LiveAISession`. The `id` is chosen by the
-/// LLM and is stable across ticks so we can dedupe; `addedAt` is when the
-/// item first appeared in our UI (so the list can be sorted newest-first
-/// without trusting the LLM's `timestamp_seconds`).
+/// One task from a recording, found by the AI. `id` is the AI's own.
 struct ActionItem: Identifiable, Hashable, Codable {
     let id: String
     var text: String
@@ -469,6 +385,9 @@ struct ActionItem: Identifiable, Hashable, Codable {
     var timestampSeconds: Double
     var source: Source
     var addedAt: Date
+    /// Ticked off by the user. Nil, not false, while it is open, so items
+    /// nobody ticked are stored exactly as before.
+    var isDone: Bool?
 
     enum Source: String, Codable {
         case llmInferred = "inferred"

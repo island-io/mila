@@ -29,8 +29,22 @@ final class LanguageParamsTests: XCTestCase {
         XCTAssertFalse(p.detectLanguage)
     }
 
+    func test_every_language_of_the_model_is_there_once() {
+        let codes = WhisperEngine.supportedLanguageCodes
+        XCTAssertEqual(codes.count, 100)
+        XCTAssertEqual(Set(codes).count, codes.count)
+        XCTAssertTrue(Set(["he", "en", "fr", "ar", "yi", "haw", "yue"]).isSubset(of: codes))
+    }
+
+    /// whisper has no answer for these; its -1 would be used as a language.
+    func test_a_code_whisper_doesnt_have_becomes_one_it_does() {
+        for (code, expected) in [("en-US", "en"), ("pt_BR", "pt"), ("iw", "he"), ("FR", "fr"), ("xx", "auto")] {
+            XCTAssertEqual(WhisperEngine.languageParams(for: code).language, expected, code)
+        }
+    }
+
     func test_explicit_languages_pass_through_unchanged() {
-        for lang in ["en", "he"] {
+        for lang in WhisperEngine.supportedLanguageCodes {
             let p = WhisperEngine.languageParams(for: lang)
             XCTAssertEqual(p.language, lang)
             XCTAssertFalse(p.detectLanguage)

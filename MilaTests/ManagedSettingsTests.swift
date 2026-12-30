@@ -169,6 +169,25 @@ final class ManagedSettingsParsingTests: XCTestCase {
         XCTAssertEqual(managed.liveAIModel, "nested")
     }
 
+    /// The menus show the locked language, but it never becomes one of the
+    /// user's own.
+    @MainActor func test_a_locked_language_the_user_never_added() throws {
+        let suite = "ManagedSettingsTests.lockedLanguage"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let managed = ManagedSettings(source: FakeManagedPreferences(forced: ["recordingLanguage": "fr"]))
+        let settings = RecordingLanguageSettings(defaults: defaults, managed: managed)
+        XCTAssertEqual(settings.current.rawValue, "fr")
+        XCTAssertEqual(settings.choices.map(\.rawValue), ["he", "en", "fr"])
+        settings.current = .english
+        settings.add(try XCTUnwrap(RecordingLanguage(rawValue: "de")))
+        XCTAssertEqual(settings.current.rawValue, "fr")
+        XCTAssertNil(defaults.string(forKey: "recording.language"))
+        let released = RecordingLanguageSettings(defaults: defaults)
+        XCTAssertEqual(released.current, .hebrew)
+        XCTAssertEqual(released.choices.map(\.rawValue), ["he", "en", "de"])
+    }
+
     /// `RecordingLanguage.fromCode` reads anything unknown as Hebrew — fine for
     /// legacy recordings, wrong for a lock: a typo would pin everyone to Hebrew.
     func test_recordingLanguage_isValidatedStrictly() {
@@ -177,6 +196,8 @@ final class ManagedSettingsParsingTests: XCTestCase {
         XCTAssertEqual(ManagedSettings.strictLanguage(" EN "), .english)
         XCTAssertEqual(ManagedSettings.strictLanguage("he_IL"), .hebrew)
         XCTAssertEqual(ManagedSettings.strictLanguage("iw"), .hebrew)
+        XCTAssertEqual(ManagedSettings.strictLanguage("fr-CA")?.rawValue, "fr")
+        XCTAssertEqual(ManagedSettings.strictLanguage("French")?.rawValue, "fr", "like a .milaconfig")
         XCTAssertNil(ManagedSettings.strictLanguage("auto"))
         XCTAssertNil(ManagedSettings.strictLanguage("enochian"))
         XCTAssertNil(ManagedSettings.strictLanguage("eng"))
@@ -318,7 +339,7 @@ final class ManagedSettingsEnforcementTests: XCTestCase {
         case .recordingLanguage:
             let o = RecordingLanguageSettings(defaults: defaults, managed: managed)
             return Probe(object: o, objectWillChange: publisher(o), read: { o.current.rawValue },
-                         write: { o.current = o.current.other })
+                         write: { o.current = o.current == .hebrew ? .english : .hebrew })
         case .liveAIEnabled:
             let o = LiveAISettings(defaults: defaults, managed: managed)
             return Probe(object: o, objectWillChange: publisher(o), read: { "\(o.enabled)" },
@@ -637,6 +658,7 @@ final class ManagedSettingsMilaConfigPrecedenceTests: XCTestCase {
         let importer = MilaConfigImporter(remote: remote,
                                           language: language,
                                           liveAI: LiveAISettings(defaults: suite, managed: managed),
+                                          llm: LLMSettings(defaults: suite, apiKeyKeychainKey: keychainKey + ".llm"),
                                           diarization: DiarizationSettings(defaults: suite, managed: managed),
                                           meetingDetection: MeetingDetectionSettings(defaults: suite,
                                                                                      managed: managed),

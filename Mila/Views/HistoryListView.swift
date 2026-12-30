@@ -3,43 +3,19 @@ import AppKit
 
 struct HistoryListView: View {
     let category: HistoryCategory
+    @Binding var searchText: String
     let search: String
     @Binding var selection: SidebarSelection?
 
     @EnvironmentObject private var store: RecordingStore
 
-    init(category: HistoryCategory,
-         search: String = "",
-         selection: Binding<SidebarSelection?>) {
-        self.category = category
-        self.search = search
-        self._selection = selection
-    }
-
     var body: some View {
-        RecordingListWithBulkActions(inTrash: category == .recentlyDeleted) {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack {
-                    Text(category.displayName)
-                        .font(.title2.weight(.semibold))
-                    if category == .recentlyDeleted {
-                        Spacer()
-                        EmptyTrashButton()
-                    }
-                }
-                .padding(.horizontal, 24)
-                .padding(.top, 16)
-
-                BucketedRecordingsView(
-                    recordings: store.recordings(in: category),
-                    search: search,
-                    selection: $selection
-                )
-                .padding(.horizontal, 24)
-            }
-            .padding(.bottom, 24)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
+        RecordingListPage(title: category.displayName,
+                          recordings: store.recordings(in: category),
+                          inTrash: category == .recentlyDeleted,
+                          searchText: $searchText,
+                          search: search,
+                          selection: $selection)
     }
 }
 
@@ -47,65 +23,250 @@ struct HistoryListView: View {
 /// bucketed history layout so folder views look like the built-in categories.
 struct FolderListView: View {
     let folderName: String
+    @Binding var searchText: String
     let search: String
     @Binding var selection: SidebarSelection?
 
     @EnvironmentObject private var store: RecordingStore
 
     var body: some View {
-        RecordingListWithBulkActions(inTrash: false) {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack(spacing: 8) {
-                    Image(systemName: "folder.fill").foregroundStyle(.tint)
-                    Text(folderName).font(.title2.weight(.semibold))
-                }
-                .padding(.horizontal, 24)
-                .padding(.top, 16)
-
-                BucketedRecordingsView(
-                    recordings: store.recordings(inFolder: folderName),
-                    search: search,
-                    selection: $selection
-                )
-                .padding(.horizontal, 24)
-            }
-            .padding(.bottom, 24)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
+        RecordingListPage(title: folderName,
+                          recordings: store.recordings(inFolder: folderName),
+                          searchText: $searchText,
+                          search: search,
+                          selection: $selection)
         .accessibilityIdentifier("folder.list.\(folderName)")
     }
 }
 
 /// Detail view for the sidebar's `.defaultFolder` selection. Shows
-/// everything the user hasn't filed away yet — the catch-all bucket that
-/// replaces the old History categories.
+/// every recording that isn't in the trash, filed or not.
 struct DefaultFolderListView: View {
+    @Binding var searchText: String
     let search: String
     @Binding var selection: SidebarSelection?
 
     @EnvironmentObject private var store: RecordingStore
 
     var body: some View {
-        RecordingListWithBulkActions(inTrash: false) {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack(spacing: 8) {
-                    Image(systemName: "tray.fill").foregroundStyle(.tint)
-                    Text("All Transcriptions").font(.title2.weight(.semibold))
-                }
-                .padding(.horizontal, 24)
-                .padding(.top, 16)
-
-                BucketedRecordingsView(
-                    recordings: store.unfiledRecordings(),
-                    search: search,
-                    selection: $selection
-                )
-                .padding(.horizontal, 24)
-            }
-            .padding(.bottom, 24)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
+        RecordingListPage(title: "All recordings",
+                          recordings: store.recordings(in: .transcriptions),
+                          searchText: $searchText,
+                          search: search,
+                          selection: $selection)
         .accessibilityIdentifier("folder.list.default")
+    }
+}
+
+/// Detail view for the sidebar's "No folder".
+struct UnfiledListView: View {
+    @Binding var searchText: String
+    let search: String
+    @Binding var selection: SidebarSelection?
+
+    @EnvironmentObject private var store: RecordingStore
+
+    var body: some View {
+        RecordingListPage(title: "No folder",
+                          recordings: store.recordings(in: .transcriptions).filter { $0.folder == nil },
+                          isUnfiled: true,
+                          searchText: $searchText,
+                          search: search,
+                          selection: $selection)
+        .accessibilityIdentifier("folder.list.unfiled")
+    }
+}
+
+/// One page of recordings: its name, a search field and the list.
+private struct RecordingListPage: View {
+    let title: String
+    let recordings: [Recording]
+    var inTrash = false
+    /// With the card that sorts them.
+    var isUnfiled = false
+    /// What is in the field. `search` is the same text after a short pause,
+    /// which is what filters (see `ContentView.debouncedSearch`).
+    @Binding var searchText: String
+    let search: String
+    @Binding var selection: SidebarSelection?
+
+    private var emptyText: String {
+        inTrash ? "Trash is empty." : "No recordings here yet."
+    }
+
+    var body: some View {
+        RecordingListWithBulkActions(inTrash: inTrash) {
+            VStack(alignment: .leading, spacing: 30) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Text(title)
+                            .font(Theme.pageTitle)
+                            .tracking(-0.4)
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                            .accessibilityAddTraits(.isHeader)
+                        if inTrash {
+                            Spacer()
+                            EmptyTrashButton().buttonStyle(.milaNormal)
+                        }
+                    }
+                    if isUnfiled { UnfiledCard(recordings: recordings) }
+                    // The card says it when there are none.
+                    if !isUnfiled || !recordings.isEmpty { SearchField(text: $searchText) }
+                }
+                // Also when empty: it tells the bulk selection which rows are
+                // left, or Delete would reach the ones that were just filed.
+                BucketedRecordingsView(recordings: recordings,
+                                       search: isUnfiled && recordings.isEmpty ? "" : search,
+                                       emptyText: isUnfiled ? "" : emptyText, selection: $selection)
+            }
+            .padding(.horizontal, 28)
+            .padding(.top, 6)
+            .padding(.bottom, 40)
+            .frame(maxWidth: 760, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+    }
+}
+
+private struct SearchField: View {
+    @Binding var text: String
+    @EnvironmentObject private var multi: RecordingMultiSelection
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            TextField("Search", text: $text)
+                .textFieldStyle(.plain)
+                .font(Theme.text)
+                .focused($focused)
+                .onExitCommand { text = ""; focused = false }
+                .onKeyPress(.downArrow) {
+                    guard multi.move(down: true) else { return .ignored }
+                    focused = false
+                    return .handled
+                }
+                .accessibilityLabel("Search recordings")
+                .accessibilityIdentifier("recordings.search")
+            if !text.isEmpty {
+                Button { text = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 11)
+        .frame(maxWidth: 320)
+        .frame(height: 40)
+        .background(Theme.surface, in: shape)
+        .overlay(shape.strokeBorder(focused ? Theme.accent : Theme.line))
+        .contentShape(Rectangle())
+        .onTapGesture { focused = true }
+        // ⌘F, as in every other Mac app.
+        .background {
+            Button("Search") { focused = true }
+                .keyboardShortcut("f")
+                .hidden()
+                .accessibilityHidden(true)
+        }
+        // macOS gives a page's first text field the cursor. The Delete and
+        // arrow keys belong to the list until someone clicks the field.
+        .onAppear { DispatchQueue.main.async { focused = false } }
+    }
+
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous)
+    }
+}
+
+/// How a recording looks in every list: name, when, how long, where from,
+/// and the folder it is in.
+struct RecordingRowLabel: View {
+    let recording: Recording
+    var isChecked = false
+    /// 0...1 while this recording is being transcribed.
+    var progress: Double?
+    /// Off while the row's buttons are in its place.
+    var showsFolder = true
+
+    @EnvironmentObject private var organizer: RecordingOrganizer
+
+    var body: some View {
+        HStack(spacing: 12) {
+            icon.view()
+                .foregroundStyle(Theme.muted)
+                .frame(width: 32, height: 32)
+                .background(Theme.hover, in: RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
+                .overlay(alignment: .bottomTrailing) {
+                    if isChecked {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white, Theme.fill)
+                            .offset(x: 4, y: 4)
+                    }
+                }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(recording.title)
+                    .font(Theme.text.weight(.medium))
+                    .foregroundStyle(recording.isNameTemporary ? Theme.muted : Theme.ink)
+                    .lineLimit(1)
+                HStack(spacing: 8) {
+                    Text(details)
+                        .lineLimit(1)
+                        .help(recording.visibleTranscriptionFailureReason ?? "")
+                    if let progress {
+                        ProgressView(value: progress)
+                            .progressViewStyle(.linear)
+                            .frame(width: 80, height: 4)
+                    }
+                }
+                .font(Theme.small)
+                .foregroundStyle(Theme.muted)
+            }
+            Spacer(minLength: 12)
+            if showsFolder, let folder = recording.folder {
+                FolderChip(name: folder)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 62)
+    }
+
+    /// Its first drawing's kind, once it has been visualized.
+    private var icon: MilaIcon {
+        switch recording.visuals?.latest?.slides.first?.kind {
+        case .flow: return .flow
+        case .timeline: return .timeline
+        case .list, .text: return .list
+        case nil: return .mic
+        }
+    }
+
+    private var details: String { Self.details(of: recording, isNaming: organizer.isNaming(recording)) }
+
+    static func details(of recording: Recording, isNaming: Bool) -> String {
+        var parts = [
+            recording.createdAt.formatted(.dateTime.hour().minute()),
+            LengthText.length(recording.duration),
+            recording.sourceName,
+        ]
+        if let sharedBy = recording.sharedBy { parts.append("Shared by \(sharedBy)") }
+        if recording.isTranscriptionDeferred {
+            parts.append("Not transcribed")
+        } else if recording.visibleTranscriptionFailureReason != nil {
+            parts.append("Transcription failed")
+        } else if recording.status == .failed, recording.segments.isEmpty {
+            // From before a reason was kept, or cut off by a quit.
+            parts.append("Not transcribed")
+        } else if recording.status == .running {
+            parts.append("Transcribing…")
+        } else if recording.status == .pending {
+            parts.append("Waiting")
+        } else if isNaming {
+            parts.append("Naming…")
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -117,9 +278,26 @@ private struct RecordingListWithBulkActions<Content: View>: View {
         VStack(spacing: 0) {
             // Constrain the content to the detail pane and give the action
             // bar its own hit-test area outside the scroll view.
-            ScrollView { content }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ScrollViewReader { scroll in
+                ScrollView { content }
+                    .modifier(ScrollsToMovedRow(scroll: scroll))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             RecordingBulkActionBar(inTrash: inTrash)
+        }
+    }
+}
+
+/// Keeps the row the arrow keys moved to on screen. A modifier of its own for
+/// the reason below.
+private struct ScrollsToMovedRow: ViewModifier {
+    let scroll: ScrollViewProxy
+
+    @EnvironmentObject private var multi: RecordingMultiSelection
+
+    func body(content: Content) -> some View {
+        content.onChange(of: multi.movedTo) { _, id in
+            if let id { scroll.scrollTo(id) }
         }
     }
 }
@@ -143,6 +321,7 @@ private struct VisibleOrderReporter: ViewModifier {
 struct BucketedRecordingsView: View {
     let recordings: [Recording]
     let search: String
+    let emptyText: String
     @Binding var selection: SidebarSelection?
 
     var body: some View {
@@ -159,12 +338,7 @@ struct BucketedRecordingsView: View {
     @ViewBuilder
     private func list(filtered: [Recording], buckets: [DateBucket]) -> some View {
         if filtered.isEmpty {
-            HStack {
-                Spacer()
-                emptyState
-                Spacer()
-            }
-            .padding(.top, 60)
+            emptyState
         } else {
             // ONE lazy stack whose children are the bucket headers and the
             // rows themselves: a plain VStack built a row view for every
@@ -174,54 +348,48 @@ struct BucketedRecordingsView: View {
             // follows an estimated height and can be drawn in the wrong
             // place while scrolling. Each row draws its own slice of the
             // card instead, so the card always matches the rows that exist.
-            // Rows still vary in height (0-2 preview lines), so the scroll
-            // bar can adjust as rows not yet built are measured. That is
-            // normal for any lazy stack.
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(buckets.enumerated()), id: \.element.label) { bucketIndex, bucket in
                     Text(bucket.label)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 4)
-                        .padding(.top, bucketIndex == 0 ? 0 : 24)
-                        .padding(.bottom, 6)
+                        .font(Theme.sectionHeading)
+                        .foregroundStyle(Theme.ink)
+                        .accessibilityAddTraits(.isHeader)
+                        .padding(.top, bucketIndex == 0 ? 0 : 30)
+                        .padding(.bottom, 8)
 
                     ForEach(Array(bucket.items.enumerated()), id: \.element.id) { idx, rec in
                         let isFirst = idx == 0
                         let isLast = idx == bucket.items.count - 1
+                        let radius = Theme.Radius.list
                         let card = UnevenRoundedRectangle(
-                            topLeadingRadius: isFirst ? 10 : 0,
-                            bottomLeadingRadius: isLast ? 10 : 0,
-                            bottomTrailingRadius: isLast ? 10 : 0,
-                            topTrailingRadius: isFirst ? 10 : 0)
-                        VStack(spacing: 0) {
-                            HistoryRow(recording: rec, selection: $selection)
-                            if !isLast {
-                                Divider().padding(.leading, 36)
-                            }
-                        }
-                        .background(.regularMaterial, in: card)
-                        // The row's hover and selection fill is a plain
-                        // rectangle. Clip it to the card, or the first and
-                        // last rows show square corners on hover.
-                        .clipShape(card)
+                            topLeadingRadius: isFirst ? radius : 0,
+                            bottomLeadingRadius: isLast ? radius : 0,
+                            bottomTrailingRadius: isLast ? radius : 0,
+                            topTrailingRadius: isFirst ? radius : 0,
+                            style: .continuous)
+                        HistoryRow(recording: rec, selection: $selection)
+                            .padding(.vertical, 1)
+                            // The row's hover and selection fill is a plain
+                            // rectangle. Clip it to the card, or the first
+                            // and last rows show square corners on hover.
+                            .clipShape(card)
+                            // Every row draws its own border; the next row's
+                            // top edge covers this one's bottom edge, so
+                            // there is a single line between them.
+                            .overlay(card.strokeBorder(Theme.line))
+                            .padding(.top, isFirst ? 0 : -1)
                     }
                 }
             }
         }
     }
 
-    @ViewBuilder
     private var emptyState: some View {
-        if search.trimmingCharacters(in: .whitespaces).isEmpty {
-            ContentUnavailableView(
-                "Nothing here yet",
-                systemImage: "tray",
-                description: Text("New recordings will appear in this list.")
-            )
-        } else {
-            ContentUnavailableView.search(text: search)
-        }
+        Text(search.trimmingCharacters(in: .whitespaces).isEmpty
+             ? emptyText
+             : "Nothing matches “\(search)”.")
+            .font(Theme.text)
+            .foregroundStyle(Theme.muted)
     }
 }
 
@@ -232,8 +400,6 @@ private struct HistoryRow: View {
     @EnvironmentObject private var transcription: TranscriptionService
     @EnvironmentObject private var multi: RecordingMultiSelection
 
-    @State private var hovering = false
-
     var body: some View {
         let isChecked = multi.contains(recording.id)
         let isSelected: Bool = {
@@ -242,79 +408,19 @@ private struct HistoryRow: View {
             return false
         }()
 
-        HStack(alignment: .top, spacing: 12) {
-            RecordingSourceBadge(recording: recording, size: 24)
-                .padding(.top, 2)
-                .overlay(alignment: .bottomTrailing) {
-                    if isChecked {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(.white, Color.accentColor)
-                            .offset(x: 4, y: 4)
-                    }
-                }
+        let isTranscribing = transcription.activeRecordingID == recording.id
+            && transcription.stoppingRecordingID != recording.id
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(recording.title)
-                        .font(.headline)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    Text(formatDuration(recording.duration))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-
-                if !preview.isEmpty {
-                    Text(preview)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
-
-                HStack(spacing: 6) {
-                    Text(recording.createdAt, format: .dateTime.hour().minute())
-                    Text("·")
-                    Text(recording.detectedMeetingApp?.info.displayName ?? recording.source.displayName)
-                    if let sharedBy = recording.sharedBy {
-                        Text("·")
-                        Text("Shared by \(sharedBy)")
-                            .lineLimit(1)
-                    }
-                    // A stopped transcription leaves no preview text, so say
-                    // why the row is bare.
-                    if recording.isTranscriptionDeferred {
-                        Text("·")
-                        Text("Not transcribed")
-                    } else if let reason = recording.visibleTranscriptionFailureReason {
-                        // Same cue for a pass that failed, with the reason a
-                        // hover away (#376).
-                        Text("·")
-                        Text("Transcription failed")
-                            .help(reason)
-                    }
-                    if transcription.activeRecordingID == recording.id,
-                       transcription.stoppingRecordingID != recording.id {
-                        Text("·")
-                        ProgressView(value: transcription.progress)
-                            .progressViewStyle(.linear)
-                            .frame(width: 80)
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-            }
+        RecordingRow(recording: recording, selection: $selection, isSelected: isSelected) { showsButtons in
+            RecordingRowLabel(recording: recording,
+                              isChecked: isChecked,
+                              progress: isTranscribing ? transcription.progress : nil,
+                              showsFolder: !showsButtons)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(isChecked ? [.isButton, .isSelected] : .isButton)
+                .accessibilityAction { open() }
+                .accessibilityIdentifier("history.row.\(recording.title)")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(
-            isSelected
-                ? Color.accentColor.opacity(0.18)
-                : (hovering ? Color.primary.opacity(0.04) : Color.clear)
-        )
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
         .onTapGesture { tapped() }
         // Trashed rows can't be dragged into a folder — they're already in
         // the bin, restoring them via drag would be a UX surprise. Other
@@ -324,10 +430,6 @@ private struct HistoryRow: View {
         .draggable(recording.isTrashed
                    ? RecordingDragPayload(id: UUID())   // unused — won't be matched
                    : RecordingDragPayload(id: recording.id, ids: multi.dragIDs(for: recording.id)))
-        .recordingContextMenu(recording: recording, selection: $selection)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(isChecked ? .isSelected : [])
-        .accessibilityIdentifier("history.row.\(recording.title)")
     }
 
     /// Plain click opens the recording. ⌘-click toggles the row into the
@@ -349,21 +451,16 @@ private struct HistoryRow: View {
             }
             return
         }
+        open()
+    }
+
+    private func open() {
         multi.clear()
         selection = .recording(recording.id)
     }
-
-    private var preview: String {
-        let t = recording.fullText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.count <= 140 { return t }
-        let end = t.index(t.startIndex, offsetBy: 140)
-        return String(t[..<end]) + "…"
-    }
 }
 
-/// Bulk "Empty Trash" action shared by the "Recently Deleted" list header
-/// and the window toolbar (both placements so the affordance is easy to
-/// find). Gated behind a confirmation dialog — like the per-row "Delete
+/// Bulk "Empty Trash" action in the "Recently Deleted" page's heading. Gated behind a confirmation dialog — like the per-row "Delete
 /// Permanently", there's no undo. Disabled while the trash is empty.
 struct EmptyTrashButton: View {
     @EnvironmentObject private var store: RecordingStore
@@ -374,7 +471,7 @@ struct EmptyTrashButton: View {
         Button(role: .destructive) {
             confirming = true
         } label: {
-            Label("Empty Trash", systemImage: "trash.slash")
+            Text("Empty Trash")
         }
         .disabled(count == 0)
         .help("Permanently delete everything in the trash")
@@ -394,51 +491,6 @@ struct EmptyTrashButton: View {
     }
 }
 
-struct RenameSheet: View {
-    let initialTitle: String
-    let onConfirm: (String) -> Void
-    let onCancel: () -> Void
-
-    @State private var draft: String
-
-    init(initialTitle: String,
-         onConfirm: @escaping (String) -> Void,
-         onCancel: @escaping () -> Void) {
-        self.initialTitle = initialTitle
-        self.onConfirm = onConfirm
-        self.onCancel = onCancel
-        _draft = State(initialValue: initialTitle)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Rename Recording").font(.title3.weight(.semibold))
-            TextField("Title", text: $draft)
-                .textFieldStyle(.roundedBorder)
-                // Return must behave like the Save button below — without
-                // the guard it committed a blank title the disabled button
-                // was there to prevent.
-                .onSubmit {
-                    guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                    onConfirm(draft)
-                }
-                .accessibilityIdentifier("rename.title.field")
-            HStack {
-                Spacer()
-                Button("Cancel", action: onCancel)
-                    .keyboardShortcut(.cancelAction)
-                Button("Save") { onConfirm(draft) }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityIdentifier("rename.title.save")
-            }
-        }
-        .padding(20)
-        .frame(width: 400)
-    }
-}
-
 func filterRecordings(_ recs: [Recording], search: String) -> [Recording] {
     let q = search.trimmingCharacters(in: .whitespaces)
     guard !q.isEmpty else { return recs }
@@ -453,7 +505,10 @@ func filterRecordings(_ recs: [Recording], search: String) -> [Recording] {
     // from Mac to Mac.
     let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
     return recs.filter { r in
+        // The long one last.
         r.title.range(of: q, options: options, locale: searchLocale) != nil
+            || r.sharedBy?.range(of: q, options: options, locale: searchLocale) != nil
+            || r.speakerNames.values.contains { $0.range(of: q, options: options, locale: searchLocale) != nil }
             || r.fullText.range(of: q, options: options, locale: searchLocale) != nil
     }
 }

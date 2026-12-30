@@ -26,6 +26,35 @@ final class SubprocessRunnerTests: XCTestCase {
         XCTAssertTrue(r.stdout.isEmpty)
     }
 
+    // MARK: - Blocking
+
+    func test_blocking_run_hands_over_stdin() {
+        let r = SubprocessRunner.runBlocking(executable: URL(fileURLWithPath: "/bin/cat"), arguments: [],
+                                             stdin: Data("hello".utf8), timeout: 20)
+        XCTAssertEqual(r?.stdout, Data("hello".utf8))
+        XCTAssertEqual(r?.exitCode, 0)
+    }
+
+    func test_blocking_run_survives_a_child_that_ignores_stdin() {
+        let r = SubprocessRunner.runBlocking(executable: sh, arguments: ["-c", "exit 4"],
+                                             stdin: Data(repeating: 65, count: 4095), timeout: 20)
+        XCTAssertEqual(r?.exitCode, 4)
+    }
+
+    /// Even one that ignores SIGTERM, which takes seconds to end.
+    func test_blocking_run_returns_at_the_timeout() {
+        let started = Date()
+        let r = SubprocessRunner.runBlocking(
+            executable: sh, arguments: ["-c", "trap '' TERM; while :; do sleep 1; done"], timeout: 0.5)
+        XCTAssertNil(r)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.4)
+    }
+
+    func test_blocking_run_of_a_missing_program_is_nil() {
+        XCTAssertNil(SubprocessRunner.runBlocking(executable: URL(fileURLWithPath: "/nonexistent"),
+                                                  arguments: [], timeout: 20))
+    }
+
     func test_timeout_terminates_the_child() async throws {
         let started = Date()
         let r = try await SubprocessRunner.run(executable: sh, arguments: ["-c", "sleep 30"], timeout: 1)
@@ -142,5 +171,21 @@ final class SubprocessRunnerTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(probeStart), 1.0)
         let all = try await children.value
         XCTAssertEqual(all.count, 16)
+    }
+
+    /// Mila's own input can be open and silent, for example when it was
+    /// started from a script. A child that reads it would never finish.
+    func test_a_child_does_not_wait_for_milas_own_input() async throws {
+        let silent = Pipe()
+        let saved = dup(STDIN_FILENO)
+        dup2(silent.fileHandleForReading.fileDescriptor, STDIN_FILENO)
+        defer {
+            if saved >= 0 { dup2(saved, STDIN_FILENO); close(saved) } else { close(STDIN_FILENO) }
+        }
+        let result = try await SubprocessRunner.run(executable: URL(fileURLWithPath: "/bin/cat"), arguments: [],
+                                                    timeout: 3)
+        XCTAssertFalse(result.timedOut)
+        XCTAssertEqual(result.exitCode, 0)
+        withExtendedLifetime(silent) {}
     }
 }

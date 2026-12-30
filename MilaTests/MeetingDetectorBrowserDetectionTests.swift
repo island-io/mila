@@ -97,7 +97,7 @@ final class MeetingDetectorBrowserDetectionTests: XCTestCase {
     /// The regression that matters most, and the reason this file exists.
     ///
     /// Mila captures the microphone itself — while recording, and also while
-    /// the Settings ▸ Audio Input VU meter is live (`InputLevelMonitor` opens
+    /// the Settings ▸ Recording VU meter is live (`InputLevelMonitor` opens
     /// its own `AVAudioEngine` input tap when Mila is *not* recording). Its
     /// bundle ID is `io.island.whisper.IslandWhisper`, so a Meet helper prefix
     /// of `io.island` — rather than `io.island.Island` for the Island browser

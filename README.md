@@ -17,7 +17,7 @@ running through `whisper.cpp` (GPU via Metal).
 - **Record meetings** = mic + system audio mixed into one mono 16 kHz WAV file.
 - **Notice meetings** — when a call starts in Zoom, Microsoft Teams, Google Meet
   or a Slack huddle, a small prompt offers to record it, and offers to stop when
-  the call ends. In **Settings → Meetings** you choose per app: **Ask** (the
+  the call ends. In **Settings → Recording** you choose per app: **Ask** (the
   default), **Auto** or **Off**. On Auto, Mila starts recording after a
   10-second countdown you can cancel, and stops its own recording the same way.
   Ticking **Record next time by default** before you click **Start transcribing**
@@ -38,11 +38,15 @@ running through `whisper.cpp` (GPU via Metal).
     - `⌘2` — English dictation (OpenAI `large-v3-turbo`)
     - `⌘3` — Hebrew dictation (ivrit.ai `large-v3`)
   Both hotkeys are user-configurable in **Settings → General**.
+- **Record in other languages too.** Hebrew and English are always in the
+  language menus. Add any other language Whisper knows in **Settings → Recording
+  → Languages**; it uses the same model as English. Some are much less accurate,
+  and the list says which.
 - **Transcribe on-device** with ivrit.ai `large-v3` (Hebrew) or OpenAI
   `large-v3-turbo` (English / multilingual). Audio never leaves your Mac.
 - **Transcribe on a remote server** — point Mila at any OpenAI-compatible
   `/v1/audio/transcriptions` endpoint (OpenAI's hosted Whisper API, or a
-  self-hosted server) via **Settings → Models → Backend**. Useful on
+  self-hosted server) via **Settings → Recording → Transcribe on**. Useful on
   lower-powered Macs or when you want a Hebrew model too large to run locally.
   See [Setting up a remote transcription server](#remote-transcription-optional).
 - **Speaker diarization** — identifies who said what, displayed as color-coded
@@ -51,10 +55,9 @@ running through `whisper.cpp` (GPU via Metal).
 - **AI summaries and titles** — after each recording, Mila shells out to a
   local Claude/Cursor/OpenAI-compatible CLI to auto-name the recording and
   generate an AI overview. Point Mila at a provider once in
-  **Settings → AI Provider**, then turn features on and edit their prompts in
-  **Settings → AI Features** (which also hosts Live AI mode).
+  **Settings → AI**.
 - **iPhone Voice Memos sync** — Mila watches the folders iCloud syncs from your
-  iPhone and auto-transcribes new recordings. Set up in **Settings → Voice Memos**.
+  iPhone and auto-transcribes new recordings. Set up in **Settings → Recording**.
 - **One-click team setup with `.milaconfig` files** — double-click a config file
   to apply the transcription server, model, language, and more in one step.
   Perfect for handing a team a ready-made configuration.
@@ -64,7 +67,7 @@ running through `whisper.cpp` (GPU via Metal).
   put a whole company on one transcription server. Managed settings win over a
   `.milaconfig`, which wins over the user's own choice. See
   [`docs/mdm.md`](docs/mdm.md).
-- **Share a recording with a colleague** — right-click → **Share Recording…**
+- **Share a recording with a colleague** — ⋯ on its row → **Share with another Mila user…**
   produces a single `.milashare` file (audio + transcript + speaker names +
   summary + action items, optionally the speakers' voice profiles). They
   double-click it and it arrives in their library tagged "Shared by …";
@@ -73,10 +76,10 @@ running through `whisper.cpp` (GPU via Metal).
 - **Transcription queue** — view queued, in-progress, and recently-deleted jobs;
   stop or remove any item from the queue at any time.
 - **SRT export** (including mid-recording), per-segment timestamps, click to seek,
-  copy/share transcript, RTL rendering for Hebrew.
+  copy/share transcript, RTL rendering for Hebrew, Arabic, Persian and other right-to-left languages.
 - **Auto-discard accidental clips** — very short recordings with no speech are
   dropped automatically (threshold configurable in **Settings → Storage**).
-- **Opt into pre-release builds** via **Settings → General → Updates**.
+- **Opt into pre-release builds** via **Settings → General → Get test versions**.
 
 ## System requirements
 
@@ -156,7 +159,7 @@ The app picks them up from that directory automatically.
 
 By default Mila transcribes entirely on-device — audio never leaves your Mac.
 If you'd rather offload transcription (e.g. on a low-powered Mac, or to use a
-Hebrew-tuned model that's too large to run locally), **Settings → Models** lets
+Hebrew-tuned model that's too large to run locally), **Settings → Recording** lets
 you switch the backend to any OpenAI-compatible `/v1/audio/transcriptions`
 endpoint: OpenAI's own Whisper API, or a self-hosted server. The API key is
 stored in your Keychain, and the UI flags that audio leaves the device while

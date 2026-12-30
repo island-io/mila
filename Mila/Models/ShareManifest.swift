@@ -168,19 +168,22 @@ struct ShareManifest: Codable, Equatable {
             /// Raw `ActionItem.Source` (`inferred` / `voice_command`).
             var source: String
             var addedAt: Date?
+            /// Ticked off by the sender.
+            var isDone: Bool?
 
             init(id: String, text: String, speaker: String?, timestampSeconds: Double,
-                 source: String, addedAt: Date?) {
+                 source: String, addedAt: Date?, isDone: Bool? = nil) {
                 self.id = id
                 self.text = text
                 self.speaker = speaker
                 self.timestampSeconds = timestampSeconds
                 self.source = source
                 self.addedAt = addedAt
+                self.isDone = isDone
             }
 
             private enum CodingKeys: String, CodingKey {
-                case id, text, speaker, timestampSeconds, source, addedAt
+                case id, text, speaker, timestampSeconds, source, addedAt, isDone
             }
 
             init(from decoder: Decoder) throws {
@@ -191,6 +194,7 @@ struct ShareManifest: Codable, Equatable {
                 timestampSeconds = try c.decodeIfPresent(Double.self, forKey: .timestampSeconds) ?? 0
                 source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
                 addedAt = try c.decodeIfPresent(Date.self, forKey: .addedAt)
+                isDone = try c.decodeIfPresent(Bool.self, forKey: .isDone)
             }
 
             /// Same contract as `Segment.isSound`: the timestamp is rendered
@@ -431,7 +435,8 @@ extension ShareManifest.RecordingPayload {
             actionItems: recording.actionItems?.map {
                 ActionItem(id: $0.id, text: $0.text, speaker: $0.speaker,
                            timestampSeconds: $0.timestampSeconds,
-                           source: $0.source.rawValue, addedAt: $0.addedAt)
+                           source: $0.source.rawValue, addedAt: $0.addedAt,
+                           isDone: $0.isDone)
             },
             summaryLanguage: recording.summaryLanguage
         )
@@ -469,7 +474,8 @@ extension ShareManifest.RecordingPayload {
                 Mila.ActionItem(id: $0.id, text: $0.text, speaker: $0.speaker,
                                 timestampSeconds: $0.timestampSeconds,
                                 source: Mila.ActionItem.Source(rawValue: $0.source) ?? .llmInferred,
-                                addedAt: $0.addedAt ?? sharedAt)
+                                addedAt: $0.addedAt ?? sharedAt,
+                                isDone: $0.isDone)
             },
             speakerNames: speakerNames,
             summaryLanguage: summaryLanguage,

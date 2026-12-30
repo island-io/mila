@@ -139,19 +139,21 @@ final class LiveTranscriptSidecarWriterTests: XCTestCase {
     func test_finish_marks_completed_with_handoff_id_and_stops_updates() throws {
         let writer = LiveTranscriptSidecarWriter(root: root, minWriteInterval: 0)
         writer.begin(title: nil, source: nil, liveAvailable: true)
-        writer.update(segments: segs("hello"), speakerNames: [:])
+        writer.update(segments: segs("hello"), speakerNames: ["SPEAKER_00": "Dana"])
         let recordingID = UUID()
         writer.finish(recordingID: recordingID)
 
         var snap = try XCTUnwrap(snapshot())
         XCTAssertEqual(snap.state, .completed)
         XCTAssertEqual(snap.finalRecordingID, recordingID)
+        XCTAssertTrue(snap.segments.isEmpty, "a discarded recording's text must not stay on disk")
+        XCTAssertTrue(snap.speakerNames.isEmpty)
 
         // Snapshot stays on disk (poller handoff) and later updates are ignored.
         writer.update(segments: segs("late"), speakerNames: [:])
         snap = try XCTUnwrap(snapshot())
         XCTAssertEqual(snap.state, .completed)
-        XCTAssertEqual(snap.segments.map(\.text), ["hello"])
+        XCTAssertTrue(snap.segments.isEmpty)
     }
 
     func test_gated_hardware_snapshot_reports_live_unavailable() throws {
@@ -163,10 +165,28 @@ final class LiveTranscriptSidecarWriterTests: XCTestCase {
     func test_cleanup_at_launch_marks_leftover_recording_interrupted() throws {
         let writer = LiveTranscriptSidecarWriter(root: root, minWriteInterval: 0)
         writer.begin(title: nil, source: nil, liveAvailable: true)
+        writer.update(segments: segs("hello"), speakerNames: ["SPEAKER_00": "Dana"])
         // Simulate a crash: a fresh writer (new process) finds the stale file.
         let relaunched = LiveTranscriptSidecarWriter(root: root, minWriteInterval: 0)
         relaunched.cleanupAtLaunch()
-        XCTAssertEqual(try XCTUnwrap(snapshot()).state, .interrupted)
+        let snap = try XCTUnwrap(snapshot())
+        XCTAssertEqual(snap.state, .interrupted)
+        XCTAssertTrue(snap.segments.isEmpty)
+        XCTAssertTrue(snap.speakerNames.isEmpty)
+    }
+
+    /// Mila 2.0 and older kept the lines until the next recording.
+    func test_lines_an_older_mila_left_are_removed_at_launch() throws {
+        let recordingID = UUID()
+        try LiveTranscriptSnapshot(state: .completed, recordingStartedAt: Date(), updatedAt: Date(),
+                                   revision: 7, segments: [.init(start: 0, end: 1, text: "hello", speaker: nil)],
+                                   finalRecordingID: recordingID).write(root: root)
+        LiveTranscriptSidecarWriter(root: root).cleanupAtLaunch()
+        let snap = try XCTUnwrap(snapshot())
+        XCTAssertTrue(snap.segments.isEmpty)
+        XCTAssertEqual(snap.state, .completed)
+        XCTAssertEqual(snap.finalRecordingID, recordingID)
+        XCTAssertEqual(snap.revision, 7, "nothing a poller reads changed")
     }
 
     func test_new_session_gets_fresh_session_id() throws {

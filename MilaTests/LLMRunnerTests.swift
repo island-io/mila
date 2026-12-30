@@ -6,6 +6,25 @@ import XCTest
 /// depending on the user having a real LLM CLI installed.
 final class LLMRunnerTests: XCTestCase {
 
+    /// Tells a slow start from a slow answer in the log.
+    func test_the_time_until_the_first_output_is_measured() async throws {
+        let slow = makeScript("#!/bin/sh\nsleep 0.4\necho hello\nsleep 0.4\n")
+        let silent = makeScript("#!/bin/sh\necho oops >&2\n")
+        defer { [slow, silent].forEach { try? FileManager.default.removeItem(at: $0) } }
+        func run(_ script: URL) async throws -> LLMRunner.ProcessOutcome {
+            try await BlockingWork.run(named: "LLMRunnerTests") {
+                Result { try LLMRunner.executeProcess(executable: script, arguments: [], timeout: 30, handle: ProcessHandle()) }
+            }.get()
+        }
+        let start = Date()
+        let measured = try await run(slow).firstOutput
+        let first = try XCTUnwrap(measured)
+        XCTAssertGreaterThanOrEqual(first, 0.4)
+        XCTAssertLessThan(first, Date().timeIntervalSince(start) - 0.3, "not the end of the run")
+        let none = try await run(silent).firstOutput
+        XCTAssertNil(none)
+    }
+
     func test_runner_throws_when_tool_disabled() async {
         do {
             _ = try await LLMRunner.run(tool: .none,
@@ -172,7 +191,7 @@ final class LLMRunnerTests: XCTestCase {
         let script = makeScript("""
             #!/bin/sh
             # Echo the last argument (= the composed prompt we passed in).
-            printf '%s' "${@: -1}"
+            printf '%s' "$*"
             # And read stdin to EOF to prove it's already closed (would hang otherwise).
             cat >/dev/null
             """)
@@ -186,6 +205,21 @@ final class LLMRunnerTests: XCTestCase {
                       "prompt missing from argv: \(result)")
         XCTAssertTrue(result.contains("the audio"),
                       "transcript missing from argv: \(result)")
+    }
+
+    /// A name took 20 seconds, 19 of them thinking.
+    func test_claude_does_not_think_about_names_and_folders() async throws {
+        let script = makeScript("""
+            #!/bin/sh
+            printf 'thinking=%s' "$MAX_THINKING_TOKENS"
+            """)
+        defer { try? FileManager.default.removeItem(at: script) }
+        for (feature, tool, expected) in [(LLMFeature.name, LLMTool.claude, "thinking=0"), (.folders, .claude, "thinking=0"),
+                                          (.summary, .claude, "thinking="), (.name, .cursor, "thinking=")] {
+            let out = try await LLMRunner.run(tool: tool, prompt: "x", transcript: "y",
+                                              executablePathOverride: script.path, timeout: 30, feature: feature)
+            XCTAssertEqual(out, expected, "\(feature) \(tool)")
+        }
     }
 
     private func makeScript(_ body: String) -> URL {
@@ -733,7 +767,7 @@ final class LLMRunnerTests: XCTestCase {
         // arg so we can assert stdout is captured and success is reported.
         let script = makeScript("""
             #!/bin/sh
-            printf '%s' "${@: -1}"
+            printf '%s' "$*"
             """)
         defer { try? FileManager.default.removeItem(at: script) }
         let result = await LLMRunner.diagnose(tool: .claude,
@@ -786,7 +820,9 @@ final class LLMRunnerTests: XCTestCase {
                                           extraArgs: ["--model", "some-model"],
                                           timeout: 30)
         let argv = out.split(separator: "\0").map(String.init)
-        XCTAssertEqual(Array(argv.suffix(2)), ["--model", "some-model"],
+        // Mila's own limits come after them, so the user's can't undo those.
+        XCTAssertEqual(Array(argv.dropFirst(2).prefix(5)),
+                       ["--model", "some-model", "--tools", "--strict-mcp-config", "--settings"],
                        "extra args must be appended after standard args: \(argv)")
     }
 
@@ -863,7 +899,7 @@ final class LLMRunnerTests: XCTestCase {
     func test_run_claude_unchanged_resolvesExecutableAndSpawns() async throws {
         let script = makeScript("""
             #!/bin/sh
-            printf 'CLI-PATH-MARKER:%s' "${@: -1}"
+            printf 'CLI-PATH-MARKER:%s' "$*"
             """)
         defer { try? FileManager.default.removeItem(at: script) }
         let out = try await LLMRunner.run(
@@ -993,24 +1029,6 @@ final class LLMRunnerTests: XCTestCase {
         let args = LLMTool.agy.arguments(prompt: "Summarize",
                                          session: .new(UUID()))
         XCTAssertEqual(args, ["-p", "Summarize"])
-    }
-
-    @MainActor
-    func test_background_model_drops_the_claude_default_for_gemini_and_agy() {
-        for tool in [LLMTool.gemini, .agy] {
-            XCTAssertEqual(
-                LLMSettings.backgroundModelName(tool: tool, openAIModelName: "gpt-4o-mini",
-                                                liveAIModel: LiveAISettings.defaultModel),
-                "", "\(tool) must not be sent the Claude default model")
-            XCTAssertEqual(
-                LLMSettings.backgroundModelName(tool: tool, openAIModelName: "gpt-4o-mini",
-                                                liveAIModel: "gemini-2.5-flash"),
-                "gemini-2.5-flash", "a model the user typed for \(tool) is kept")
-        }
-        XCTAssertEqual(
-            LLMSettings.backgroundModelName(tool: .claude, openAIModelName: "gpt-4o-mini",
-                                            liveAIModel: LiveAISettings.defaultModel),
-            LiveAISettings.defaultModel)
     }
 
     // MARK: - Executable lookup directories

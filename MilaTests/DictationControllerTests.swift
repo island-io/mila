@@ -78,6 +78,21 @@ final class DictationControllerTests: XCTestCase {
         return condition()
     }
 
+    /// A changed shortcut used to work only after Mila was opened again.
+    func test_a_changed_shortcut_is_registered_right_away() {
+        var registered: [HotkeyAction: HotkeyBinding] = [:]
+        let controller = DictationController(
+            store: store, transcription: service, hotkeySettings: hotkeys,
+            liveTranscriber: LiveTranscriber(transcription: service),
+            registerHotkey: { action, binding, _ in registered[action] = binding },
+            promptsForAccessibility: false)
+        XCTAssertEqual(registered, HotkeyAction.defaults)
+        let new = HotkeyBinding(keyCode: 96, modifiers: 256)
+        hotkeys.setBinding(new, for: .dictateHebrew)
+        XCTAssertEqual(registered[.dictateHebrew], new)
+        withExtendedLifetime(controller) {}
+    }
+
     /// `transcribeOnce` must route Hebrew audio to the ivrit.ai model and
     /// English audio to the OpenAI turbo, even when a different model is
     /// "selected" globally. This is the dictation-language plumbing the new

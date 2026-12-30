@@ -93,7 +93,7 @@ final class InputTapTests: XCTestCase {
     func test_tap_install_error_names_the_device_and_where_to_change_it() {
         let text = MicrophoneError.tapInstallFailed(device: "AirPods Pro").localizedDescription
         XCTAssertTrue(text.hasPrefix("The microphone “AirPods Pro” couldn't be opened."), text)
-        XCTAssertTrue(text.contains("Settings → Audio"), text)
+        XCTAssertTrue(text.contains("Settings → Recording"), text)
         XCTAssertFalse(text.contains("MicrophoneError"), "fell back to Foundation's generic text: \(text)")
     }
 

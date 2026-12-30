@@ -73,7 +73,8 @@ struct UndoableTextEditor: NSViewRepresentable {
         textView.isAutomaticTextReplacementEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
         textView.font = Self.promptFont
-        textView.textContainerInset = NSSize(width: 2, height: 4)
+        textView.textContainerInset = .zero
+        textView.textContainer?.lineFragmentPadding = 0
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
@@ -106,9 +107,7 @@ struct UndoableTextEditor: NSViewRepresentable {
     }
 
     static var promptFont: NSFont {
-        NSFont.monospacedSystemFont(
-            ofSize: NSFont.preferredFont(forTextStyle: .callout).pointSize,
-            weight: .regular)
+        NSFont.systemFont(ofSize: 14)
     }
 
     // MARK: - Coordinator

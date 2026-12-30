@@ -14,9 +14,9 @@ struct ManagedSettingNote: View {
     init(path: String) { self.path = path }
 
     var body: some View {
-        Label(ManagedSettings.note, systemImage: "building.2")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+        Text(ManagedSettings.note)
+            .font(Theme.small)
+            .foregroundStyle(Theme.muted)
             .help("Set by a configuration profile your organization installed. Ask your IT administrator to change it.")
             .accessibilityIdentifier("managed.\(path)")
     }

@@ -59,16 +59,9 @@ final class RecordingStore: ObservableObject {
     /// without its name (#433).
     var onSpeakerChangeHandedOff: ((_ recordingID: UUID) -> Void)?
 
-    /// Called after the user removed lines from a recording's transcript
-    /// ("Delete Segment(s)" / "End Conversation Here", island-io/mila#357),
-    /// with the row as it now stands. The recording's own files are already
-    /// rewritten by then; this is for copies of the transcript the store
-    /// does not own — in production the completed live sidecar
-    /// (`live/current.json`), which keeps the meeting's live lines on disk
-    /// until the next recording starts and is served to mila-mcp. Deleted
-    /// lines must not stay readable there
-    /// (`bugbot-rules/deleted-data-stays-deleted.md`).
-    var onTranscriptLinesRemoved: ((Recording) -> Void)?
+    /// The user removed lines from a recording's transcript ("Delete line(s)" /
+    /// "End Conversation Here", island-io/mila#357): for an open drawing of it.
+    let transcriptLinesRemoved = PassthroughSubject<UUID, Never>()
 
     /// Emits the ids of recordings that were just permanently deleted, from
     /// every removal primitive — `permanentlyDelete(_:)`,
@@ -85,13 +78,24 @@ final class RecordingStore: ObservableObject {
     /// runs to completion, holding one of its `maxConcurrent` slots and
     /// spending an LLM call on output that has nowhere to go.
     /// `TranscriptionService` subscribes to stop a transcription still queued
-    /// or running for one (a trashed recording can still have one).
+    /// or running for one.
     ///
     /// A subject rather than an `on…` closure because the subscriber lives
     /// on an object (with its own cancellable bag), not in `MilaApp.init`,
     /// and a subject lets more than one object listen. Moving a row to
     /// Recently Deleted does NOT emit: that is reversible.
     let permanentlyDeleted = PassthroughSubject<[UUID], Never>()
+    /// Recordings that were just moved to "Recently Deleted". Sent before the
+    /// save, so what a listener changes about them is in the same write.
+    let trashed = PassthroughSubject<[UUID], Never>()
+    /// Recordings that just came back from "Recently Deleted".
+    let restored = PassthroughSubject<[UUID], Never>()
+    /// "Re-process" was asked for: what the AI is doing for this recording
+    /// is about the old transcript.
+    let reprocessingStarted = PassthroughSubject<UUID, Never>()
+    /// A transcription was stopped or failed, so the recording is what it was
+    /// before.
+    let rerunEndedWithoutTranscript = PassthroughSubject<UUID, Never>()
 
     private let fileManager = FileManager.default
     /// Writes `recordings.json` off the main actor; see `persist()`.
@@ -347,6 +351,11 @@ final class RecordingStore: ObservableObject {
         recordingsDirectory.appendingPathComponent(recording.audioFileName)
     }
 
+    /// False when the file was deleted, or its drive isn't connected.
+    func hasAudioFile(_ recording: Recording) -> Bool {
+        fileManager.fileExists(atPath: audioURL(for: recording).path)
+    }
+
     /// Total bytes used by recording audio files on disk — drives the
     /// storage cap (`RecordingStorageSettings.limitBytes`). Sums the audio
     /// files of all known recordings (trashed included; they occupy disk
@@ -516,6 +525,18 @@ final class RecordingStore: ObservableObject {
         ) != nil
     }
 
+    /// When Mila made this file, from its name. Nil for one Mila didn't name.
+    nonisolated static func mintedDate(ofAudioFileName name: String) -> Date? {
+        guard isMintedAudioFileName(name) else { return nil }
+        // "… 2026-12-29T10-05-00Z-0A1B2C"
+        let stem = (name as NSString).deletingPathExtension
+        return try? Date(String(stem.suffix(27).prefix(20)), strategy: audioNameStamp)
+    }
+
+    private nonisolated static let audioNameStamp = Date.VerbatimFormatStyle(
+        format: "\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits)T\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased))-\(minute: .twoDigits)-\(second: .twoDigits)Z",
+        locale: Locale(identifier: "en_US_POSIX"), timeZone: .gmt, calendar: Calendar(identifier: .gregorian)).parseStrategy
+
     /// Written before returning, unlike an edit (#406). A crash before a
     /// background write would lose the whole row, not one change to it:
     /// orphan recovery brings back only the audio and `.txt`, without the
@@ -548,7 +569,7 @@ final class RecordingStore: ObservableObject {
     @discardableResult
     func update(_ recording: Recording) -> Bool {
         guard let idx = recordings.firstIndex(where: { $0.id == recording.id }) else { return false }
-        recordings[idx] = recording
+        recordings[idx] = recording.keepingAfterMeeting(of: recordings[idx])
         let transcriptWritten = writeTranscript(for: recording)
         writeSummary(for: recording)
         let persisted = persistNow()
@@ -592,7 +613,13 @@ final class RecordingStore: ObservableObject {
     func upsertImported(_ recording: Recording) -> UpsertOutcome {
         let before = recordings
         if let idx = recordings.firstIndex(where: { $0.id == recording.id }) {
-            recordings[idx] = recording
+            // A shared file holds none of these, so only this Mac has them.
+            // What wasn't sent yet is dropped: it would send the other text.
+            var replacement = recording
+            replacement.visuals = recordings[idx].visuals
+            replacement.meetingInvite = recordings[idx].meetingInvite
+            replacement.afterMeeting = recordings[idx].afterMeeting.filter { $0.state != .waiting }
+            recordings[idx] = replacement
         } else {
             // The list is kept newest-first (see `load`); slot the newcomer
             // where its own creation date says it belongs.
@@ -732,7 +759,7 @@ final class RecordingStore: ObservableObject {
         var touched = false
         for recording in updated {
             guard let idx = recordings.firstIndex(where: { $0.id == recording.id }) else { continue }
-            recordings[idx] = recording
+            recordings[idx] = recording.keepingAfterMeeting(of: recordings[idx])
             touched = true
         }
         if touched { persist() }
@@ -755,17 +782,37 @@ final class RecordingStore: ObservableObject {
     /// the store-owned `audioFileName` intact. Returns nil if the recording is
     /// gone.
     func prepareForRetranscription(id: UUID, language: String? = nil) -> Recording? {
+        prepareForRetranscription(ids: [id], language: language).first
+    }
+
+    /// The same for several, in one change. Those that can't be are left out.
+    func prepareForRetranscription(ids: [UUID], language: String? = nil) -> [Recording] {
+        // A local copy, published once — see `assign(ids:toFolder:)`.
+        var updated = recordings
+        let wanted = Set(ids)
+        var prepared: [Recording] = []
+        for idx in updated.indices where wanted.contains(updated[idx].id) {
+            guard prepareForRetranscription(&updated[idx], language: language) else { continue }
+            prepared.append(updated[idx])
+        }
+        guard !prepared.isEmpty else { return [] }
+        recordings = updated
+        persist()
+        return prepared
+    }
+
+    private func prepareForRetranscription(_ row: inout Recording, language: String?) -> Bool {
         // Not while "End Conversation Here" is still cutting this recording's
         // audio (#357): the trim would give up on a `.pending` row and the
         // pass would transcribe the FULL audio, writing the lines the user
         // just removed straight back. Every UI entry point is disabled in
         // that window; this is the chokepoint behind them.
+        let id = row.id
         guard !audioTrimPendingIDs.contains(id) else {
             recStoreLog.log("re-transcription of \(id, privacy: .public) refused — an audio trim is in flight")
-            return nil
+            return false
         }
-        guard let idx = recordings.firstIndex(where: { $0.id == id }) else { return nil }
-        let before = recordings[idx]
+        let before = row
         // Remember what the kept transcript looked like, so a stop
         // (`markTranscriptionDeferred`) undoes the re-run exactly: the
         // transcript goes back to the status, language and model that
@@ -779,32 +826,104 @@ final class RecordingStore: ObservableObject {
         // run, not the transcript, and a row already in flight (the UI never
         // offers Re-transcribe on one) keeps whatever it holds.
         if before.status == .completed || before.status == .failed {
-            recordings[idx].retranscriptionPriorState = before.hasTranscript
+            row.retranscriptionPriorState = before.hasTranscript
                 ? .init(status: before.status,
                         language: before.language,
                         modelName: before.modelName,
-                        transcriptionDeferredAt: before.transcriptionDeferredAt)
+                        transcriptionDeferredAt: before.transcriptionDeferredAt,
+                        pendingOrganizing: before.pendingOrganizing)
                 : nil
         }
-        if let language { recordings[idx].language = language }
-        recordings[idx].status = .pending
+        if let language { row.language = language }
+        row.status = .pending
         // The user is starting the run they earlier put off.
-        recordings[idx].transcriptionDeferredAt = nil
+        row.transcriptionDeferredAt = nil
         // …or retrying the one that failed: its reason no longer describes
         // the row (#376).
-        recordings[idx].transcriptionFailureReason = nil
-        persist()
-        return recordings[idx]
+        row.transcriptionFailureReason = nil
+        return true
+    }
+
+    /// "Re-process": the transcript, the summary and the name are all made
+    /// again. A name the user typed stays. `withAI` is whether one is
+    /// connected; without it only the transcript is made again.
+    func prepareForReprocessing(id: UUID, language: String? = nil, withAI: Bool) -> Recording? {
+        guard let prepared = prepareForRetranscription(id: id, language: language) else { return nil }
+        // Without an earlier transcript this is the first run, and what that
+        // still owes the recording was noted when it was saved.
+        guard withAI else { return prepared }
+        guard prepared.hasTranscript else {
+            setPendingOrganizing(for: id) { pending in
+                pending = pending ?? PendingOrganizing(defaultTitle: prepared.title, wantsName: false, wantsFolder: false)
+                pending?.isAsked = true
+            }
+            return recordings.first { $0.id == id }
+        }
+        setPendingOrganizing(for: id) { pending in
+            pending = PendingOrganizing(defaultTitle: prepared.title, wantsName: !prepared.isNamedByUser,
+                                        wantsFolder: pending?.wantsFolder ?? false, isRedo: true,
+                                        isFirstName: prepared.isNameTemporary ? true : nil)
+        }
+        reprocessingStarted.send(id)
+        return recordings.first { $0.id == id }
     }
 
     /// Rename a recording's user-facing title. No-op if the trimmed title is
     /// empty (we never want a blank entry in the sidebar) or unchanged.
-    func rename(_ recording: Recording, to newTitle: String) {
+    /// `byUser`: they typed it, so it is never replaced by another name.
+    func rename(_ recording: Recording, to newTitle: String, byUser: Bool = true) {
         let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard let idx = recordings.firstIndex(where: { $0.id == recording.id }) else { return }
-        guard recordings[idx].title != trimmed else { return }
+        guard recordings[idx].title != trimmed || recordings[idx].isNamedByUser != byUser else { return }
         recordings[idx].title = trimmed
+        recordings[idx].isNamedByUser = byUser
+        persist()
+    }
+
+    /// Changes what the AI still has to do for a recording.
+    func setPendingOrganizing(for id: UUID, _ change: (inout PendingOrganizing?) -> Void) {
+        guard let idx = recordings.firstIndex(where: { $0.id == id }) else { return }
+        var pending = recordings[idx].pendingOrganizing
+        change(&pending)
+        guard pending != recordings[idx].pendingOrganizing else { return }
+        recordings[idx].pendingOrganizing = pending
+        persist()
+    }
+
+    /// Notes which meeting this is a recording of. Returns the live row.
+    @discardableResult
+    func setMeetingInvite(_ invite: MeetingInvite, recordingID: UUID) -> Recording? {
+        guard let idx = recordings.firstIndex(where: { $0.id == recordingID }) else { return nil }
+        recordings[idx].meetingInvite = invite
+        persist()
+        return recordings[idx]
+    }
+
+    /// The only way to change what was sent for a recording. Written before
+    /// returning: after a crash Mila must still know about a send, or it
+    /// would send twice. Returns whether it is on disk.
+    @discardableResult
+    func setAfterMeeting(_ items: [AfterMeetingItem], recordingID: UUID) -> Bool {
+        guard let idx = recordings.firstIndex(where: { $0.id == recordingID }) else { return false }
+        recordings[idx].afterMeeting = items
+        return persistNow()
+    }
+
+    /// Tick off an action item, or open it again.
+    func setActionItem(_ itemID: ActionItem.ID, done: Bool, recordingID: UUID) {
+        guard let idx = recordings.firstIndex(where: { $0.id == recordingID }),
+              let item = recordings[idx].actionItems?.firstIndex(where: { $0.id == itemID }) else { return }
+        recordings[idx].actionItems?[item].isDone = done ? true : nil
+        persist()
+    }
+
+    /// Save the slides drawn of a recording. A recording deleted while they
+    /// were being drawn stays as it was.
+    func setVisuals(_ visuals: VisualBoard, recordingID: UUID) {
+        guard let idx = recordings.firstIndex(where: { $0.id == recordingID }),
+              !recordings[idx].isTrashed, recordings[idx].visuals != visuals else { return }
+        recordings[idx].visuals = visuals
         persist()
     }
 
@@ -1466,8 +1585,7 @@ final class RecordingStore: ObservableObject {
     /// view captured, which can carry a stale `audioFileName` (see
     /// `prepareForRetranscription`) — and write everything derived from the
     /// segments: `recordings.json` and the `.txt` sidecar (both via
-    /// `update`), the `.srt`, and copies outside the store
-    /// (`onTranscriptLinesRemoved`).
+    /// `update`) and the `.srt`.
     private func applyTranscriptEdit(recordingID: UUID,
                                      _ edit: (Recording) -> Recording?) -> Recording? {
         guard let live = recordings.first(where: { $0.id == recordingID }),
@@ -1477,6 +1595,8 @@ final class RecordingStore: ObservableObject {
         // whose quoted evidence was among the lines just removed, go with
         // them — a deleted line must not live on as a suggestion's quote.
         edited.speakerNameSuggestions = edited.speakerNameSuggestionsSurvivingEdit
+        // Nothing says which line a slide came from, so the slides go too.
+        edited.visuals = edited.visuals?.talksOnly(from: 0)
         // `update` reports whether BOTH the `.txt` sidecar and
         // recordings.json landed. The sidecar is what mila-mcp reads first
         // (`MilaStoreReader.transcriptText`), so a write that failed there
@@ -1492,7 +1612,7 @@ final class RecordingStore: ObservableObject {
             transcript edit on \(recordingID, privacy: .public): \
             \(live.segments.count, privacy: .public) → \(stored.segments.count, privacy: .public) segments
             """)
-        onTranscriptLinesRemoved?(stored)
+        transcriptLinesRemoved.send(recordingID)
         // Not a success when recordings.json did not take it: the caller then
         // skips what follows a saved edit (the audio cut, the summary
         // refresh), and the user has already been told through `trimNotice`.
@@ -1760,6 +1880,28 @@ final class RecordingStore: ObservableObject {
         return count
     }
 
+    /// Moves many recordings, each to its own folder, with one publish and one
+    /// write. New folders are made, and those in `emptied` that no recording
+    /// is in afterwards are removed. For `FolderSorter` and its Undo, which
+    /// give exact names.
+    func refile(_ moves: [(id: UUID, folder: String?)], removing emptied: Set<String> = []) {
+        let target = Dictionary(moves.map { ($0.id, $0.folder) }, uniquingKeysWith: { $1 })
+        var updated = recordings
+        for idx in updated.indices {
+            if let folder = target[updated[idx].id] { updated[idx].folder = folder }
+        }
+        let used = Set(updated.compactMap(\.folder))
+        let names = used.union(folders).subtracting(emptied.subtracting(used))
+        if !moves.isEmpty { recordings = updated }
+        guard names != Set(folders) else {
+            if !moves.isEmpty { persist() }
+            return
+        }
+        folders = names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        persistFolders()
+        persistNow()  // same turn as folders.json, as in `assign(_:toFolder:)`
+    }
+
     /// Persist (or clear) the `.txt` sidecar for a recording. Empty text
     /// removes the file so we never leave a stale transcript around after a
     /// re-transcription that came up silent.
@@ -1832,35 +1974,8 @@ final class RecordingStore: ObservableObject {
         }
     }
 
-    /// Stop a queued/active transcription from the Queue and move the
-    /// recording to "Recently Deleted" rather than leaving a `.failed` row
-    /// cluttering the list. The status also flips to a terminal `.failed` so
-    /// the launch crash-recovery sweep and the Queue don't resurrect it. The
-    /// audio stays on disk (recoverable via Restore), so this is safe for mic
-    /// recordings and re-transcriptions of already-completed recordings — the
-    /// user gets their content back from the trash if they hit Stop by
-    /// mistake. No-op if the recording is already terminal (guards a stale
-    /// click racing a just-finished run).
-    ///
-    /// Paired with `TranscriptionService.cancel(recordingID:)`, which trips the
-    /// engine's abort flag so the in-flight whisper pass unwinds. That path
-    /// deliberately leaves the store status alone (the discard coordinator owns
-    /// the delete), so a Queue-level stop must flip the status itself —
-    /// otherwise a `.running` item would sit in the Queue forever.
-    func stopTranscription(_ recording: Recording) {
-        guard let idx = recordings.firstIndex(where: { $0.id == recording.id }) else { return }
-        guard recordings[idx].status == .pending || recordings[idx].status == .running else { return }
-        recordings[idx].status = .failed
-        recordings[idx].deletedAt = Date()
-        // Settled: nothing left for a stop to undo.
-        recordings[idx].retranscriptionPriorState = nil
-        // A deletion, like `softDelete`: on disk before mila-mcp can list it.
-        persistNow()
-    }
-
     /// "Stop Transcribing": the user stopped a queued/active transcription to
-    /// run it later. Unlike `stopTranscription`, the recording stays in the
-    /// library — this is "not now", not "throw it away".
+    /// run it later, or moved it to the trash.
     ///
     /// The status has to leave `.pending`/`.running`, or the Queue keeps
     /// listing the row and the launch recovery sweep restarts the run — the
@@ -1882,35 +1997,50 @@ final class RecordingStore: ObservableObject {
     ///    marking it `.completed` would skip the completion work (SRT,
     ///    summary, compression) only a finished pass triggers.
     ///
-    /// Applies to a row in Recently Deleted too: a pass keeps running after a
-    /// soft delete, and a stopped pass writes no status itself, so skipping
-    /// the row here would strand it at `.running` — and the launch sweep would
-    /// restart it every launch.
+    /// Applies to a row in Recently Deleted too: moving one there stops its
+    /// run, and a stopped pass writes no status itself, so skipping the row
+    /// here would strand it at `.running`, "Starting" forever once restored.
     ///
     /// No-op unless the row is still `.pending`/`.running`, so a click racing
     /// a just-finished pass leaves the finished row alone. Pair with
-    /// `TranscriptionService.deferTranscription(of:)`, which is the only
-    /// caller — it decides whether there is a run to stop at all.
-    func markTranscriptionDeferred(_ id: UUID) {
-        guard let idx = recordings.firstIndex(where: { $0.id == id }) else { return }
-        let row = recordings[idx]
-        guard row.status == .pending || row.status == .running else { return }
-        if !recordings[idx].restoreRetranscriptionPriorState() {
-            recordings[idx].status = .failed
-            recordings[idx].transcriptionDeferredAt = Date()
+    /// `TranscriptionService.deferTranscription(of:)`, which decides whether
+    /// there is a run to stop at all.
+    ///
+    /// One change for all of `ids`. `savesNow` is false only for a listener of
+    /// `trashed`, whose sender saves. Returns the rows it settled.
+    @discardableResult
+    func markTranscriptionsDeferred(_ ids: [UUID], savesNow: Bool = true) -> [UUID] {
+        let wanted = Set(ids)
+        // A local copy, published once — see `assign(ids:toFolder:)`.
+        var updated = recordings
+        var settled: [UUID] = []
+        for idx in updated.indices where wanted.contains(updated[idx].id)
+            && (updated[idx].status == .pending || updated[idx].status == .running) {
+            if !updated[idx].restoreRetranscriptionPriorState() {
+                updated[idx].status = .failed
+                updated[idx].transcriptionDeferredAt = Date()
+            }
+            // Consumed either way: the row is settled, there is no re-run left
+            // to undo.
+            updated[idx].retranscriptionPriorState = nil
+            settled.append(updated[idx].id)
         }
-        // Consumed either way: the row is settled, there is no re-run left
-        // to undo.
-        recordings[idx].retranscriptionPriorState = nil
-        // On disk now, as in `stopTranscription`: a row still `.pending` or
+        guard !settled.isEmpty else { return [] }
+        recordings = updated
+        // On disk now: a row still `.pending` or
         // `.running` in the file is one the launch sweep restarts.
-        persistNow()
+        if savesNow { persistNow() }
+        settled.forEach { rerunEndedWithoutTranscript.send($0) }
+        return settled
     }
+
+    func markTranscriptionDeferred(_ id: UUID) { markTranscriptionsDeferred([id]) }
 
     /// Move to "Recently Deleted". The audio file stays on disk until permanent delete.
     func softDelete(_ recording: Recording) {
         guard let idx = recordings.firstIndex(where: { $0.id == recording.id }) else { return }
         recordings[idx].deletedAt = Date()
+        trashed.send([recording.id])
         persistNow()
     }
 
@@ -1919,6 +2049,7 @@ final class RecordingStore: ObservableObject {
         guard let idx = recordings.firstIndex(where: { $0.id == recording.id }) else { return }
         recordings[idx].deletedAt = nil
         persist()
+        restored.send([recording.id])
     }
 
     /// Bulk soft-delete for a multi-selection: one persist for the batch.
@@ -1929,15 +2060,16 @@ final class RecordingStore: ObservableObject {
         let now = Date()
         // A local copy, published once — see `assign(ids:toFolder:)`.
         var updated = recordings
-        var count = 0
+        var gone: [UUID] = []
         for idx in updated.indices where ids.contains(updated[idx].id) && !updated[idx].isTrashed {
             updated[idx].deletedAt = now
-            count += 1
+            gone.append(updated[idx].id)
         }
-        guard count > 0 else { return 0 }
+        guard !gone.isEmpty else { return 0 }
         recordings = updated
+        trashed.send(gone)
         persistNow()
-        return count
+        return gone.count
     }
 
     /// Bulk restore from "Recently Deleted". Returns how many were restored.
@@ -1945,15 +2077,16 @@ final class RecordingStore: ObservableObject {
     func restore(ids: Set<UUID>) -> Int {
         // A local copy, published once — see `assign(ids:toFolder:)`.
         var updated = recordings
-        var count = 0
+        var back: [UUID] = []
         for idx in updated.indices where ids.contains(updated[idx].id) && updated[idx].isTrashed {
             updated[idx].deletedAt = nil
-            count += 1
+            back.append(updated[idx].id)
         }
-        guard count > 0 else { return 0 }
+        guard !back.isEmpty else { return 0 }
         recordings = updated
         persist()
-        return count
+        restored.send(back)
+        return back.count
     }
 
     /// Remove the metadata + every on-disk file for a recording: the audio
@@ -2074,17 +2207,9 @@ final class RecordingStore: ObservableObject {
     /// Voice Memos. Returns the number moved to the trash.
     @discardableResult
     func softDeleteVoiceMemos(fromFolderID folderID: String) -> Int {
-        let now = Date()
-        var count = 0
-        for idx in recordings.indices where
-            !recordings[idx].isTrashed
-            && recordings[idx].source == .voiceMemo
-            && recordings[idx].voiceMemoFolderUUID == folderID {
-            recordings[idx].deletedAt = now
-            count += 1
-        }
-        if count > 0 { persistNow() }
-        return count
+        softDelete(ids: Set(recordings.filter {
+            $0.source == .voiceMemo && $0.voiceMemoFolderUUID == folderID
+        }.map(\.id)))
     }
 
     /// Non-trashed recordings that haven't been filed anywhere yet. These
@@ -2143,14 +2268,28 @@ final class RecordingStore: ObservableObject {
     }
 
     /// Delete a folder. Recordings filed under it become unfiled (folder = nil).
-    func deleteFolder(_ name: String) {
-        guard folders.contains(name) else { return }
+    /// Returns which ones, trashed ones too, for `restoreFolder`.
+    @discardableResult
+    func deleteFolder(_ name: String) -> Set<UUID> {
+        guard folders.contains(name) else { return [] }
         folders.removeAll { $0 == name }
-        for i in recordings.indices where recordings[i].folder == name {
-            recordings[i].folder = nil
+        var updated = recordings
+        var members: Set<UUID> = []
+        for i in updated.indices where updated[i].folder == name {
+            updated[i].folder = nil
+            members.insert(updated[i].id)
         }
+        if !members.isEmpty { recordings = updated }
         persistFolders()
         persistNow()  // as in `renameFolder`: a deleted folder stays deleted
+        return members
+    }
+
+    /// Undoes `deleteFolder`. A recording that was put in another folder
+    /// since stays there.
+    func restoreFolder(_ name: String, with members: Set<UUID>) {
+        guard let name = createFolder(name) else { return }
+        refile(recordings.filter { members.contains($0.id) && $0.folder == nil }.map { ($0.id, name) })
     }
 
     private func load() {
@@ -2182,6 +2321,11 @@ final class RecordingStore: ObservableObject {
                     """)
                 libraryLoadIssue = LibraryLoadIssue(kind: .unreadable, droppedRows: 0, backup: nil)
                 storeIsUnreadable = true
+            } else if recordingsDirectory == defaultRecordingsDirectory {
+                // Mila quit during the very first recording. Not in a folder
+                // the user chose, whose library may only be out of reach.
+                let recovered = recoverOrphanRecordings(onlyWithNote: true)
+                if recovered.isEmpty || persistNow() { removeUsedNotes() }
             }
             return
         }
@@ -2265,6 +2409,14 @@ final class RecordingStore: ObservableObject {
                     .joinedFullText(segments: decoded[i].segments)
             }
         }
+        // Names older versions took from an AI's answer as they came:
+        // `**Suggested title:** "Launch plan"`.
+        for i in decoded.indices where !decoded[i].isNamedByUser && RecordingOrganizer.isUncleanedAnswer(decoded[i].title) {
+            let name = RecordingOrganizer.recordingName(from: decoded[i].title)
+            guard !name.isEmpty else { continue }
+            decoded[i].title = name
+            needsMigration = true
+        }
         self.recordings = decoded.sorted { $0.createdAt > $1.createdAt }
         // A row that could not be decoded is not in `recordings`, so its
         // audio counts as an orphan here and comes back as a "Recovered
@@ -2283,8 +2435,9 @@ final class RecordingStore: ObservableObject {
         if needsMigration || !recovered.isEmpty || damage != nil {
             // Re-write JSON without inline fullText / with recovered entries /
             // without the rows that could not be decoded (kept in `backup`).
-            persistNow()
+            guard persistNow() else { return }
         }
+        removeUsedNotes()
     }
 
     /// What `load()` could not read from `recordings.json`. `nil` when
@@ -2412,6 +2565,16 @@ final class RecordingStore: ObservableObject {
         return ids
     }
 
+    /// What the user typed in "Notes for the summary" for them. Not in the
+    /// row: after Stop only `RecordingSummarizer` has it too, and it takes it
+    /// from here.
+    private var recoveredSummaryNotes: [UUID: String] = [:]
+
+    func consumeRecoveredSummaryNotes() -> [UUID: String] {
+        defer { recoveredSummaryNotes = [:] }
+        return recoveredSummaryNotes
+    }
+
     /// Size of a WAV that captured nothing. `AVAudioFile` reserves a 4 KB
     /// header block on open, so a recording that never received a frame is
     /// exactly this big — not the 44 bytes a raw WAV header would suggest.
@@ -2428,6 +2591,10 @@ final class RecordingStore: ObservableObject {
     /// in the list and so the launch-time recovery sweep can enqueue them
     /// for transcription. Returns the list of newly-added recordings so
     /// the caller can decide whether to re-persist.
+    ///
+    /// A recording that was running has a `RecordingNote` beside its audio,
+    /// with its name, folder, language and the rest. Without one it is a
+    /// "Recovered recording".
     ///
     /// Only files Mila named (`isMintedAudioFileName`) or a dropped row names
     /// are taken. A recovered row is transcribed, then compressed, which
@@ -2460,13 +2627,17 @@ final class RecordingStore: ObservableObject {
     /// between saving the `.m4a` and deleting the `.wav`, and recovering it
     /// would add a duplicate sharing that recording's sidecars.
     @discardableResult
-    private func recoverOrphanRecordings(salvaged: [String: Salvage] = [:]) -> [Recording] {
+    private func recoverOrphanRecordings(salvaged: [String: Salvage] = [:],
+                                         onlyWithNote: Bool = false) -> [Recording] {
         let referenced = Set(recordings.map { $0.audioFileName })
         guard let entries = try? fileManager.contentsOfDirectory(
             at: recordingsDirectory,
             includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else { return [] }
+        usedNotes = entries.filter {
+            $0.pathExtension == RecordingNote.fileExtension && Self.isMintedAudioFileName($0.lastPathComponent)
+        }
         // Skip captures that hold no audio. The threshold is a byte count
         // rather than a decoded frame count on purpose: a genuinely crashed
         // recording has an UNFINALIZED header claiming zero frames while
@@ -2502,6 +2673,8 @@ final class RecordingStore: ObservableObject {
             // Same for a dropped row recovered here: the file it names takes
             // the base name, and another file sharing it is a leftover.
             if salvage == nil, salvagedBases.contains(baseName(name)) { continue }
+            let note = salvage == nil ? RecordingNote.load(for: url) : nil
+            if onlyWithNote, note == nil { continue }
             let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
             var recovered = Recording(
                 title: recoveryTitle(at: mtime),
@@ -2512,6 +2685,8 @@ final class RecordingStore: ObservableObject {
                 audioFileName: name,
                 status: .pending
             )
+            note?.apply(to: &recovered)
+            recoveredSummaryNotes[recovered.id] = note?.summaryNotes
             recovered.voiceMemoUniqueID = salvage?.voiceMemoUniqueID
             recovered.voiceMemoFolderUUID = salvage?.voiceMemoFolderUUID
             if let text = try? String(contentsOf: transcriptURL(for: recovered), encoding: .utf8),
@@ -2550,6 +2725,16 @@ final class RecordingStore: ObservableObject {
             recordings.sort { $0.createdAt > $1.createdAt }
         }
         return added
+    }
+
+    /// The notes the last recovery found in the folder. Every one is used or
+    /// useless by then: its recording is saved, or has no audio.
+    private var usedNotes: [URL] = []
+
+    /// Only once `recordings.json` has what was in them.
+    private func removeUsedNotes() {
+        usedNotes.forEach { try? fileManager.removeItem(at: $0) }
+        usedNotes = []
     }
 
     /// Length in seconds of an audio file with a finished header, or 0 when
@@ -2747,5 +2932,15 @@ final class RecordingStore: ObservableObject {
                 \(error.localizedDescription, privacy: .private)
                 """)
         }
+    }
+}
+
+private extension Recording {
+    /// Callers save copies that can be minutes old. One from before a send
+    /// must not make the store forget it.
+    func keepingAfterMeeting(of live: Recording) -> Recording {
+        var copy = self
+        copy.afterMeeting = live.afterMeeting
+        return copy
     }
 }

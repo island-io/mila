@@ -57,8 +57,7 @@ final class FinalizeSpeakerPassTests: XCTestCase {
             languageSettings: RecordingLanguageSettings(
                 defaults: UserDefaults(suiteName: "\(Self.suite).language")!),
             postRecording: PostRecordingCoordinator(
-                store: store, transcription: transcription,
-                llm: LLMSettings(defaults: UserDefaults(suiteName: "\(Self.suite).llm")!)))
+                store: store, transcription: transcription))
         controller.audioReturnPollInterval = .milliseconds(20)
         let liveSettings = LiveAISettings(defaults: UserDefaults(suiteName: "\(Self.suite).live")!)
         liveSettings.enabled = false
@@ -676,6 +675,8 @@ final class FinalizeSpeakerPassTests: XCTestCase {
     /// The missing labels are not made up for: transcribing the recording again
     /// adds them. Everything else is as after quitting at any other time.
     func test_quitting_during_the_pass_leaves_a_finished_recording_that_gets_its_summary() async throws {
+        // Connected before the recording: older ones are left alone.
+        LLMSettings(defaults: UserDefaults(suiteName: "\(Self.suite).llm")!).tool = .claude
         var oldAppIsRunning = true
         controller.speakerPassForTesting = { [self] _ in
             try? await waitUntil("the old app is gone") { !oldAppIsRunning }

@@ -97,6 +97,7 @@ final class MilaConfigImporterTests: XCTestCase {
         let remote: RemoteTranscriptionSettings
         let language: RecordingLanguageSettings
         let liveAI: LiveAISettings
+        let llm: LLMSettings
         let diarization: DiarizationSettings
         let meetingDetection: MeetingDetectionSettings
         let keychainKey: String
@@ -112,15 +113,17 @@ final class MilaConfigImporterTests: XCTestCase {
         let remote = RemoteTranscriptionSettings(defaults: suite, apiKeyKeychainKey: keychainKey)
         let language = RecordingLanguageSettings(defaults: suite)
         let liveAI = LiveAISettings(defaults: suite)
+        let llm = LLMSettings(defaults: suite, apiKeyKeychainKey: keychainKey)
         let diarization = DiarizationSettings(defaults: suite)
         let meetingDetection = MeetingDetectionSettings(defaults: suite)
         let importer = MilaConfigImporter(remote: remote,
                                           language: language,
                                           liveAI: liveAI,
+                                          llm: llm,
                                           diarization: diarization,
                                           meetingDetection: meetingDetection)
         return Harness(importer: importer, remote: remote, language: language,
-                       liveAI: liveAI, diarization: diarization,
+                       liveAI: liveAI, llm: llm, diarization: diarization,
                        meetingDetection: meetingDetection, keychainKey: keychainKey)
     }
 
@@ -186,9 +189,19 @@ final class MilaConfigImporterTests: XCTestCase {
         ))
         XCTAssertEqual(h.language.current, .english)
         XCTAssertTrue(h.liveAI.enabled)
-        XCTAssertEqual(h.liveAI.model, "claude")
+        XCTAssertEqual(h.llm.modelName, "claude", "where Settings shows it")
         XCTAssertTrue(h.diarization.isEnabled)
         XCTAssertFalse(h.meetingDetection.enabled)
+    }
+
+    func test_a_language_the_user_never_added_is_set_and_joins_the_menus() {
+        let h = makeHarness()
+        defer { KeychainHelper.delete(key: h.keychainKey) }
+        let config = MilaConfig(version: 1, recordingLanguage: "fr")
+        XCTAssertEqual(h.importer.plannedChanges(for: config).map(\.value), ["French"])
+        h.importer.apply(config)
+        XCTAssertEqual(h.language.current.rawValue, "fr")
+        XCTAssertEqual(h.language.choices.map(\.rawValue), ["he", "en", "fr"])
     }
 
     func test_plannedChanges_listsOnlyDiffs_andMasksKey() {
@@ -225,6 +238,46 @@ final class MilaConfigImporterTests: XCTestCase {
             recordingLanguage: "he"
         )
         XCTAssertTrue(h.importer.plannedChanges(for: config).isEmpty)
+    }
+
+    /// "english" used to turn the language into Hebrew.
+    func test_a_language_can_be_a_code_or_its_english_name() {
+        for (text, code) in [("english", "en"), ("English", "en"), (" French ", "fr"), ("de-DE", "de")] {
+            let h = makeHarness()
+            defer { KeychainHelper.delete(key: h.keychainKey) }
+            let config = MilaConfig(version: 1, recordingLanguage: text)
+            XCTAssertEqual(h.importer.plannedChanges(for: config).count, 1, text)
+            XCTAssertNil(h.importer.problem(in: config), text)
+            h.importer.apply(config)
+            XCTAssertEqual(h.language.current.rawValue, code, text)
+        }
+    }
+
+    func test_an_unknown_language_changes_nothing_and_says_so() {
+        let h = makeHarness()
+        defer { KeychainHelper.delete(key: h.keychainKey) }
+        h.language.current = .english
+        for text in ["englsh", "auto", ""] {
+            let config = MilaConfig(version: 1, recordingLanguage: text)
+            XCTAssertTrue(h.importer.plannedChanges(for: config).isEmpty, text)
+            XCTAssertEqual(h.importer.problem(in: config),
+                           "“\(text)” isn't a language Mila knows, so your language stays as it is.")
+            h.importer.apply(config)
+            XCTAssertEqual(h.language.current, .english, text)
+        }
+    }
+
+    /// The sheet said "Your settings already match this file."
+    func test_a_file_with_only_unknown_settings_says_so() throws {
+        let h = makeHarness()
+        defer { KeychainHelper.delete(key: h.keychainKey) }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mila-test-\(UUID().uuidString).milaconfig")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try #"{"version": 1, "launchAtLogin": true}"#.write(to: url, atomically: true, encoding: .utf8)
+        h.importer.handleOpen(url)
+        XCTAssertEqual(h.importer.pending?.problem, "Mila doesn't know any of the settings in this file.")
+        XCTAssertNil(h.importer.problem(in: MilaConfig(version: 1, diarization: .init(enabled: false))))
     }
 
     func test_handleOpen_stagesPending_thenConfirmApplies() throws {

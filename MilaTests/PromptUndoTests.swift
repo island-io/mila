@@ -97,7 +97,7 @@ final class PromptUndoTests: XCTestCase {
     func test_undo_restores_custom_prompt_after_picking_an_example() {
         let custom = "Title the recording after the loudest argument in it."
         let editor = makeEditor(custom)
-        let example = LLMSettings.nameExamples[1]
+        let example = "Name it after the customer in the call."
 
         applyExternally(example, to: editor)
         XCTAssertEqual(editor.text, example)

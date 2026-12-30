@@ -45,6 +45,8 @@ final class ModelManagerTests: XCTestCase {
             XCTAssertFalse(model.name.isEmpty)
             XCTAssertFalse(model.displayName.isEmpty)
             XCTAssertGreaterThan(model.sizeBytes, 100_000_000, "\(model.name) size implausibly small")
+            XCTAssertEqual(model.downloadSize, ByteCountFormatter.string(
+                fromByteCount: model.sizeBytes + model.coreMLSizeBytes, countStyle: .file), "with its CoreML part")
             XCTAssertEqual(model.url.scheme, "https")
             XCTAssertTrue(model.url.host?.contains("huggingface.co") == true,
                           "Expected HuggingFace URL for \(model.name)")
@@ -54,6 +56,10 @@ final class ModelManagerTests: XCTestCase {
                            "\(model.name) sha256 should be lowercase hex")
             XCTAssertTrue(CharacterSet(charactersIn: model.sha256).isSubset(of: hex),
                           "\(model.name) sha256 must be hex-only")
+            for url in [model.url, model.coreMLURL].compactMap({ $0 }) {
+                XCTAssertNotNil(url.path.firstMatch(of: /\/resolve\/[0-9a-f]{40}\//),
+                                "A new upload to main would no longer match the pinned hash: \(url)")
+            }
         }
     }
 
@@ -137,6 +143,20 @@ final class ModelManagerTests: XCTestCase {
         // Hebrew best is ivritLarge (not installed) so we should fall back.
         let resolved = mgr.model(for: "he")
         XCTAssertEqual(resolved, .openaiTurbo)
+    }
+
+    /// The Hebrew model writes French down as nonsense, so it never stands in.
+    func test_every_other_language_needs_the_general_model() throws {
+        for language in RecordingLanguage.all where language != .hebrew {
+            XCTAssertEqual(WhisperModel.bestModel(for: language.rawValue), .openaiTurbo)
+        }
+        XCTAssertEqual(WhisperModel.bestModel(for: "he_IL"), .ivritLarge)
+        let mgr = makeManager()
+        try Data("not-a-real-model".utf8).write(to: mgr.url(for: .ivritLarge))
+        mgr.refreshInstalled()
+        mgr.setSelected(.ivritLarge)
+        XCTAssertEqual(mgr.model(for: "fr"), .openaiTurbo)
+        XCTAssertEqual(mgr.model(for: "en"), .ivritLarge, "English keeps the fallback it had")
     }
 
     func test_delete_marks_model_declined() throws {

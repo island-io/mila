@@ -73,8 +73,7 @@ final class TranscribeWhileRecordingTests: XCTestCase {
             engine: stub)
         let postRecording = PostRecordingCoordinator(
             store: store,
-            transcription: service,
-            llm: LLMSettings(defaults: UserDefaults(suiteName: "\(suitePrefix).llm")!))
+            transcription: service)
         controller = QuickActionsController(
             session: RecordingSession(),
             store: store,

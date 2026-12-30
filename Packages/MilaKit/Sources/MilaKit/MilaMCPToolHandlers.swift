@@ -323,6 +323,7 @@ public struct MilaMCPToolHandlers: Sendable {
                     if let seconds = item.timestampSeconds {
                         obj["timestamp_seconds"] = seconds
                     }
+                    if item.isDone == true { obj["done"] = true }
                     return obj
                 }
             }

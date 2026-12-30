@@ -12,13 +12,14 @@ final class RecordingBulkActionsUITests: XCTestCase {
         defer { app.terminate() }
 
         let folder = element(app, "sidebar.folder.default")
-        let inlineRecording = element(app, "sidebar.recording.Seed Recording")
         let historyRecording = element(app, "history.row.Seed Recording")
         let detailTitle = element(app, "detail.title.label")
         let trash = element(app, "sidebar.trash")
 
-        XCTAssertTrue(inlineRecording.waitForExistence(timeout: 10))
-        inlineRecording.click()
+        XCTAssertTrue(folder.waitForExistence(timeout: 10))
+        folder.click()
+        XCTAssertTrue(historyRecording.waitForExistence(timeout: 10))
+        historyRecording.click()
         XCTAssertTrue(detailTitle.waitForExistence(timeout: 10))
         app.typeKey(.delete, modifierFlags: [])
         // An open recording asks before it goes to the trash.
@@ -30,7 +31,7 @@ final class RecordingBulkActionsUITests: XCTestCase {
         app.typeKey(.delete, modifierFlags: [])
         confirmMoveToTrash(app)
         XCTAssertTrue(detailTitle.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(inlineRecording.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(historyRecording.waitForNonExistence(timeout: 5))
 
         XCTAssertTrue(trash.waitForExistence(timeout: 5))
         trash.click()
@@ -42,8 +43,9 @@ final class RecordingBulkActionsUITests: XCTestCase {
         XCTAssertTrue(historyRecording.waitForNonExistence(timeout: 5))
 
         XCTAssertTrue(folder.waitForExistence(timeout: 5))
-        XCTAssertTrue(inlineRecording.waitForExistence(timeout: 5))
-        inlineRecording.click()
+        folder.click()
+        XCTAssertTrue(historyRecording.waitForExistence(timeout: 5))
+        historyRecording.click()
         XCTAssertTrue(detailTitle.waitForExistence(timeout: 5))
         app.typeKey(.delete, modifierFlags: [])
         confirmMoveToTrash(app)
@@ -82,7 +84,10 @@ final class RecordingBulkActionsUITests: XCTestCase {
 
         XCTAssertTrue(app.windows.firstMatch.waitForExistence(timeout: 10),
                       "The main window must open before checking the transcript fixture")
-        let recording = element(app, "sidebar.recording.Seed Recording")
+        let folder = element(app, "sidebar.folder.default")
+        XCTAssertTrue(folder.waitForExistence(timeout: 10))
+        folder.click()
+        let recording = element(app, "history.row.Seed Recording")
         XCTAssertTrue(recording.waitForExistence(timeout: 10))
         recording.click()
         let first = text(app, "First seeded transcript line.")
@@ -96,7 +101,7 @@ final class RecordingBulkActionsUITests: XCTestCase {
         app.typeKey(.delete, modifierFlags: [])
         XCTAssertFalse(app.sheets.firstMatch.waitForExistence(timeout: 2),
                        "Delete with transcript lines selected must not ask to trash the recording")
-        XCTAssertTrue(recording.exists)
+        XCTAssertTrue(element(app, "detail.title.label").exists)
 
         app.typeKey(.delete, modifierFlags: .command)
         let sheet = app.sheets.firstMatch
@@ -108,7 +113,8 @@ final class RecordingBulkActionsUITests: XCTestCase {
         XCTAssertTrue(first.waitForNonExistence(timeout: 5))
         XCTAssertTrue(second.exists)
         XCTAssertTrue(element(app, "detail.title.label").exists)
-        XCTAssertTrue(recording.exists, "Deleting a transcript line must keep the recording out of Trash")
+        folder.click()
+        XCTAssertTrue(recording.waitForExistence(timeout: 5), "Deleting a transcript line must keep the recording out of Trash")
     }
 
     /// The Touch Bar mirrors dialog labels, so match the on-screen sheet.

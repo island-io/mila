@@ -244,6 +244,15 @@ enum SummaryPromptContext {
         return body.isEmpty ? .empty : .ready(body)
     }
 
+    /// What the user wrote in "About you and your work", followed by their
+    /// context file. Nil when there is neither.
+    static func background(aboutMe: String, file: String?) -> String? {
+        let parts = [aboutMe, file ?? ""]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+    }
+
     /// Put the context ahead of the instructions, fenced by labels so the
     /// model can tell the user's background notes from the task itself. A
     /// nil or blank context returns `prompt` untouched, byte for byte.
@@ -261,6 +270,13 @@ enum SummaryPromptContext {
 
         \(prompt)
         """
+    }
+
+    /// Someone else's text as one line of at most `limit` characters.
+    static func oneLine(_ text: String, limit: Int) -> String {
+        let line = text.components(separatedBy: .whitespacesAndNewlines.union(.controlCharacters))
+            .filter { !$0.isEmpty }.joined(separator: " ")
+        return line.count > limit ? line.prefix(limit) + "…" : line
     }
 
     private static func singleLine(_ text: String) -> String {
